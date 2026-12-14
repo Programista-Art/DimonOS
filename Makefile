@@ -74,13 +74,13 @@ baremetal-iso: dimon-baremetal.iso
 
 # ---- QEMU / VirtualBox ----
 qemu: dimon-baremetal.iso
-	qemu-system-i386 -cdrom dimon-baremetal.iso -boot d -m 256M -serial stdio -vga std
+	qemu-system-x86_64 -cdrom dimon-baremetal.iso -boot d -m 256M -serial stdio -vga std
 
 run-qemu-persistent: dimon-baremetal.iso dimon-disk.img
-	qemu-system-i386 -cdrom dimon-baremetal.iso -drive file=dimon-disk.img,format=raw,index=0,media=disk,file.locking=off -boot d -m 256M -serial stdio -vga std
+	qemu-system-x86_64 -cdrom dimon-baremetal.iso -drive file=dimon-disk.img,format=raw,index=0,media=disk,file.locking=off -boot d -m 256M -serial stdio -vga std
 
 kill-qemu:
-	pkill -9 -f qemu-system-i386 || true
+	pkill -9 -f qemu-system-x86_64 || true
 
 data-disk-new: dimon-mkiso apps
 	./dimon-mkiso -o $(DATA_DISK) build/apps/SNAKE.APP:SNAKE.APP
@@ -96,7 +96,7 @@ test: dimon-mkiso apps dimon-disk.img
 	python3 tests/fs_unit_test.py
 	@echo "=== FS unit tests passed ==="
 
-regression: test regression-qemu
+regression: test regression-qemu regression-selftest regression-persistent
 
 $(REG_BUILD):
 	mkdir -p $(REG_BUILD)
@@ -143,6 +143,9 @@ regression-artifacts: $(REG_DISK) $(REG_ISO)
 regression-qemu: regression-artifacts
 	python3 tests/qemu_regression.py --build-dir $(REG_BUILD)
 
+regression-selftest: regression-artifacts
+	python3 tests/qemu_selftest.py --build-dir $(REG_BUILD)
+
 regression-persistent: regression-artifacts
 	python3 tests/qemu_persistent_regression.py --build-dir $(REG_BUILD)
 
@@ -166,5 +169,5 @@ help:
 	@echo "  make run-qemu-persistent  boot ISO + IDE data disk"
 
 .PHONY: all apps disk-new baremetal baremetal-iso qemu kill-qemu run-qemu-persistent \
-        test regression regression-artifacts regression-qemu regression-persistent \
+        test regression regression-artifacts regression-qemu regression-selftest regression-persistent \
         data-disk-new data-disk-new-force data-disk-list clean help

@@ -696,7 +696,7 @@ static void format_clock(char *out, int cap) {
 
 static void os_repaint(void) {
     desktop_draw();
-    for (int i = win_z_count - 1; i >= 0; i--) wm_draw_window(win_z_order[i]);
+    for (int i = 0; i < win_z_count; i++) wm_draw_window(win_z_order[i]);
     if (dlg_active) {
         wm_reset_context();
         /* dialogs drawn in screen space below */
@@ -790,6 +790,7 @@ static void dlg_show_file(int mode) {
     dlg_active = 1;
     dlg_mode = mode;
     dlg_owner = WIN_NOTE;
+    dlg_focus = 2;
     str_copy(dlg_path, "/"); dlg_path_len = 1;
     dlg_name[0] = 0; dlg_name_len = 0;
     dlg_name_caret = 0;
@@ -1868,6 +1869,11 @@ static void handle_key(int key, int mod) {
     }
     if ((mod & KEYMOD_ALT) && key == 9) { wm_alt_tab(); return; }
     if (dlg_active) {
+        if (key == 13) {
+            if (dlg_mode == 1 || dlg_mode == 2) dlg_on_click(120 + 440, 80 + 298);
+            else if (dlg_mode == 3 || dlg_mode == 4) dlg_on_click(200 + 40, 220 + 110);
+            return;
+        }
         if (key == 8) {
             if (dlg_focus == 2 && dlg_name_caret > 0) {
                 for (int i = dlg_name_caret; i < dlg_name_len; i++)

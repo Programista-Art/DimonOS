@@ -126,10 +126,10 @@ def boot_qemu(root,iso,data_or_none,out,extra_wait=0):
     if (out/"monitor.sock").exists(): (out/"monitor.sock").unlink()
     if (out/"serial.log").exists(): (out/"serial.log").unlink()
     log=(out/"qemu.log").open("w")
-    cmd=["qemu-system-i386","-accel","tcg","-cdrom",str(iso),"-boot","d","-m","256M","-vga","std","-display","none","-serial",f"file:{out/'serial.log'}","-monitor",f"unix:{out/'monitor.sock'},server=on,wait=off","-no-reboot"]
+    cmd=["qemu-system-x86_64","-accel","tcg","-cdrom",str(iso),"-boot","d","-m","256M","-vga","std","-display","none","-serial",f"file:{out/'serial.log'}","-monitor",f"unix:{out/'monitor.sock'},server=on,wait=off","-no-reboot"]
     if data_or_none is not None:
         # insert -drive before -boot to match required equivalent command
-        cmd=["qemu-system-i386","-accel","tcg","-cdrom",str(iso),"-drive",f"file={data_or_none},format=raw,if=ide","-boot","d","-m","256M","-vga","std","-display","none","-serial",f"file:{out/'serial.log'}","-monitor",f"unix:{out/'monitor.sock'},server=on,wait=off","-no-reboot"]
+        cmd=["qemu-system-x86_64","-accel","tcg","-cdrom",str(iso),"-drive",f"file={data_or_none},format=raw,if=ide","-boot","d","-m","256M","-vga","std","-display","none","-serial",f"file:{out/'serial.log'}","-monitor",f"unix:{out/'monitor.sock'},server=on,wait=off","-no-reboot"]
     proc=subprocess.Popen(cmd,cwd=root,stdout=log,stderr=subprocess.STDOUT)
     wait_for((out/"monitor.sock").exists,5,"monitor")
     wait_for(lambda: (out/"serial.log").exists() and "Starting DimonOS-64" in (out/"serial.log").read_text(errors="replace"),70,"boot marker")
@@ -148,7 +148,9 @@ def main():
     data=out/"persistent-data.img"
     # fresh disposable data image with bundled files + SNAKE.APP + /DOCS
     if data.exists(): data.unlink()
-    subprocess.run([str(root/"dimon-mkiso"),"-o",str(data),str(root/"apps/snake.app")+":SNAKE.APP"],cwd=root,check=True,capture_output=True)
+    snake_app = root / "build" / "apps" / "SNAKE.APP"
+    assert snake_app.exists(), f"missing {snake_app}; run 'make apps' first"
+    subprocess.run([str(root/"dimon-mkiso"),"-o",str(data),str(snake_app)+":SNAKE.APP"],cwd=root,check=True,capture_output=True)
     subprocess.run([str(root/"dimon-mkiso"),"--mkdir",str(data),"/DOCS"],cwd=root,check=True,capture_output=True)
     (out/"fixtures-sub.txt").write_text("Subdirectory notes content\n")
     subprocess.run([str(root/"dimon-mkiso"),"--add",str(data),str(out/"fixtures-sub.txt")+":/DOCS/NOTES.TXT"],cwd=root,check=True,capture_output=True)
