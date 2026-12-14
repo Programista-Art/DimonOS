@@ -613,6 +613,54 @@ static void pic_remap(void) {
     outb(0xA1, 0xEF); io_wait();
 }
 
+/* --- 64-bit TSS + IST Stacks (IST1 = #DF, IST2 = NMI) --- */
+struct tss64 {
+    uint32_t reserved0;
+    uint64_t rsp0;
+    uint64_t rsp1;
+    uint64_t rsp2;
+    uint64_t reserved1;
+    uint64_t ist[7];
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iomap_base;
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct tss64) == 104, "tss64 must be 104 bytes");
+
+#define IST_STACK_SIZE 16384u
+static uint8_t g_ist1_df_stack[IST_STACK_SIZE]  __attribute__((aligned(4096)));
+static uint8_t g_ist2_nmi_stack[IST_STACK_SIZE] __attribute__((aligned(4096)));
+static struct tss64 g_tss __attribute__((aligned(16)));
+
+extern uint64_t gdt64_high[5];
+extern uint8_t kernel_stack_top[];
+
+static void tss_init(void) {
+    memset(&g_tss, 0, sizeof(g_tss));
+    g_tss.rsp0       = (uint64_t)(uintptr_t)kernel_stack_top;
+    g_tss.ist[0]     = (uint64_t)(uintptr_t)(g_ist1_df_stack + sizeof(g_ist1_df_stack));  /* IST1: #DF */
+    g_tss.ist[1]     = (uint64_t)(uintptr_t)(g_ist2_nmi_stack + sizeof(g_ist2_nmi_stack)); /* IST2: NMI */
+    g_tss.iomap_base = (uint16_t)sizeof(struct tss64);
+
+    uint64_t base  = (uint64_t)(uintptr_t)&g_tss;
+    uint64_t limit = (uint64_t)(sizeof(struct tss64) - 1);
+    uint64_t desc_lo = (limit & 0xFFFFULL)
+                     | ((base & 0xFFFFFFULL) << 16)
+                     | (0x89ULL << 40)              /* P=1, DPL=0, S=0, Type=0x9 (64-bit TSS avail) */
+                     | (((limit >> 16) & 0xFULL) << 48)
+                     | (((base >> 24) & 0xFFULL) << 56);
+    uint64_t desc_hi = (base >> 32) & 0xFFFFFFFFULL;
+
+    gdt64_high[3] = desc_lo;
+    gdt64_high[4] = desc_hi;
+
+    uint16_t tr_sel = 0x18;
+    __asm__ volatile("ltr %0" : : "r"(tr_sel) : "memory");
+    serial_printf("[DimonOS] 64-bit TSS loaded (TR=0x18, IST1=#DF@%p, IST2=NMI@%p)\n",
+                  (void *)(uintptr_t)g_tss.ist[0], (void *)(uintptr_t)g_tss.ist[1]);
+}
+
 /* --- IDT (64-bit Interrupt Descriptor Table) --- */
 struct idt_entry {
     uint16_t offset_low;
@@ -624,16 +672,20 @@ struct idt_entry {
     uint32_t zero;
 } __attribute__((packed));
 
+_Static_assert(sizeof(struct idt_entry) == 16, "64-bit IDT gate must be 16 bytes");
+
 struct idt_ptr {
     uint16_t limit;
     uint64_t base;
 } __attribute__((packed));
 
-static struct idt_entry g_idt[256];
+static struct idt_entry g_idt[256] __attribute__((aligned(16)));
 
 extern void irq0_stub(void);
 extern void irq1_stub(void);
 extern void irq12_stub(void);
+extern void default_pic_master_stub(void);
+extern void default_pic_slave_stub(void);
 extern void default_isr_stub(void);
 extern uintptr_t isr_stub_table[32];
 
@@ -733,10 +785,21 @@ static void idt_set_gate(int num, uintptr_t base, uint16_t sel, uint8_t ist, uin
 }
 
 static void idt_init(void) {
+    tss_init();
+
     for (int i = 0; i < 32; i++) {
-        idt_set_gate(i, isr_stub_table[i], 0x08, 0, 0x8E);
+        uint8_t ist = 0;
+        if (i == 8) ist = 1;       /* #DF -> IST1 */
+        else if (i == 2) ist = 2;  /* NMI -> IST2 */
+        idt_set_gate(i, isr_stub_table[i], 0x08, ist, 0x8E);
     }
-    for (int i = 32; i < 256; i++) {
+    for (int i = 32; i < 40; i++) {
+        idt_set_gate(i, (uintptr_t)default_pic_master_stub, 0x08, 0, 0x8E);
+    }
+    for (int i = 40; i < 48; i++) {
+        idt_set_gate(i, (uintptr_t)default_pic_slave_stub, 0x08, 0, 0x8E);
+    }
+    for (int i = 48; i < 256; i++) {
         idt_set_gate(i, (uintptr_t)default_isr_stub, 0x08, 0, 0x8E);
     }
 
@@ -748,10 +811,20 @@ static void idt_init(void) {
     ptr.limit = (uint16_t)(sizeof(g_idt) - 1);
     ptr.base  = (uint64_t)(uintptr_t)&g_idt;
     __asm__ volatile("lidt %0" : : "m"(ptr));
+    serial_puts("[DimonOS] 64-bit IDT loaded (256 gates, IST1=#DF, IST2=NMI).\n");
+}
+
+void default_pic_master_c_handler(void) {
+    outb(0x20, 0x20);
+}
+
+void default_pic_slave_c_handler(void) {
+    outb(0xA0, 0x20);
+    outb(0x20, 0x20);
 }
 
 void default_isr_c_handler(void) {
-    outb(0x20, 0x20);
+    /* Non-PIC vector: do not issue spurious PIC EOI. */
 }
 
 void thread_tick(void);   /* defined below */

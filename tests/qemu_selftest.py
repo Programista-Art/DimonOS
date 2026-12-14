@@ -219,7 +219,13 @@ def main():
 
     run_panic_test(
         root, kernel_elf, grub_cfg, out, "div0", "test=div0",
-        ["Vector : 0 (Divide Error (#DE))", "System halted."],
+        [
+            "Vector : 0 (Divide Error (#DE))",
+            "RIP    : 0xFFFFFFFF8",
+            "R15:",
+            "CR2    :",
+            "System halted.",
+        ],
     )
     if args.test_pf:
         run_panic_test(

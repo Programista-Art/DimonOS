@@ -192,8 +192,11 @@ gdt64_high:
     .quad 0                    # 0x00: Null
     .quad 0x00AF9A000000FFFF   # 0x08: 64-bit Kernel Code
     .quad 0x00CF92000000FFFF   # 0x10: 64-bit Kernel Data
+    .quad 0                    # 0x18: 64-bit TSS low qword (filled by tss_init)
+    .quad 0                    # 0x20: 64-bit TSS high qword (filled by tss_init)
 gdt64_high_end:
 
+.global gdt64_high_ptr
 gdt64_high_ptr:
     .word gdt64_high_end - gdt64_high - 1
     .quad gdt64_high
@@ -276,6 +279,8 @@ context_switch:
 .extern irq0_c_handler
 .extern irq1_c_handler
 .extern irq12_c_handler
+.extern default_pic_master_c_handler
+.extern default_pic_slave_c_handler
 .extern default_isr_c_handler
 .extern exception_c_handler
 
@@ -412,6 +417,24 @@ irq12_stub:
     PUSH_ALL_GPRS
     cld
     call irq12_c_handler
+    POP_ALL_GPRS
+    iretq
+
+.global default_pic_master_stub
+.type default_pic_master_stub, @function
+default_pic_master_stub:
+    PUSH_ALL_GPRS
+    cld
+    call default_pic_master_c_handler
+    POP_ALL_GPRS
+    iretq
+
+.global default_pic_slave_stub
+.type default_pic_slave_stub, @function
+default_pic_slave_stub:
+    PUSH_ALL_GPRS
+    cld
+    call default_pic_slave_c_handler
     POP_ALL_GPRS
     iretq
 
