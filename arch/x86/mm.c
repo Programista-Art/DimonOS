@@ -15,6 +15,11 @@ extern uint8_t _text_start[];
 extern uint8_t _text_end[];
 extern uint8_t _rodata_start[];
 extern uint8_t _rodata_end[];
+extern uint64_t g_kernel_phys_delta;
+
+static inline uint64_t kernel_va_to_pa(uintptr_t va) {
+    return ((uint64_t)va - KERNEL_VMA_BASE) + g_kernel_phys_delta;
+}
 
 /* ---------------- Physical Frame Allocator (PMM) ----------------
  * Supports up to 4 GiB physical RAM via a 128 KiB bitmap (1 bit per 4 KiB frame).
@@ -108,8 +113,8 @@ void pmm_init(const PhysMemRegion *regions, uint32_t count,
     g_pmm_total_ram  = 0;
     g_pmm_next_hint  = 256;
 
-    uint64_t kstart = (uint64_t)(uintptr_t)_kernel_phys_start;
-    uint64_t kend   = (uint64_t)(uintptr_t)_kernel_phys_end;
+    uint64_t kstart = (uint64_t)(uintptr_t)_kernel_phys_start + g_kernel_phys_delta;
+    uint64_t kend   = (uint64_t)(uintptr_t)_kernel_phys_end   + g_kernel_phys_delta;
 
     /* Collect all usable (type == 1) Multiboot2 memory regions. */
     uint32_t n_usable = 0;
@@ -566,8 +571,8 @@ void vmm_print_region_summary(void) {
     uintptr_t txt_va  = (uintptr_t)_text_start;
     uintptr_t ro_va   = (uintptr_t)_rodata_start;
     uintptr_t rw_va   = (uintptr_t)_rodata_end;
-    uint64_t  txt_pa  = (uint64_t)txt_va - KERNEL_VMA_BASE;
-    uint64_t  ro_pa   = (uint64_t)ro_va  - KERNEL_VMA_BASE;
+    uint64_t  txt_pa  = kernel_va_to_pa(txt_va);
+    uint64_t  ro_pa   = kernel_va_to_pa(ro_va);
 
     serial_printf("[VMM] Final page mapping permissions (from hardware PTEs):\n");
     log_region_perm(".text        ", txt_va);
@@ -604,10 +609,10 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
     uintptr_t ro_start  = (uintptr_t)_rodata_start;
     uintptr_t ro_end    = (uintptr_t)_rodata_end;
 
-    uint64_t txt_phys_start = (uint64_t)txt_start - KERNEL_VMA_BASE;
-    uint64_t txt_phys_end   = (uint64_t)txt_end   - KERNEL_VMA_BASE;
-    uint64_t ro_phys_start  = (uint64_t)ro_start  - KERNEL_VMA_BASE;
-    uint64_t ro_phys_end    = (uint64_t)ro_end    - KERNEL_VMA_BASE;
+    uint64_t txt_phys_start = kernel_va_to_pa(txt_start);
+    uint64_t txt_phys_end   = kernel_va_to_pa(txt_end);
+    uint64_t ro_phys_start  = kernel_va_to_pa(ro_start);
+    uint64_t ro_phys_end    = kernel_va_to_pa(ro_end);
 
     /* 1. Direct Physical Map (HHDM) at 0xFFFF880000000000 covering 0..4 GiB, all NX.
      *    Any 2 MiB chunk overlapping kernel .text or .rodata physical frames is split
@@ -636,7 +641,7 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
             unmapped_guards++;
             continue;
         }
-        uint64_t pa = (uint64_t)va - KERNEL_VMA_BASE;
+        uint64_t pa = kernel_va_to_pa(va);
         uint64_t flags;
         if (va >= txt_start && va < txt_end) {
             flags = 0;                       /* .text: R-X (P=1, W=0, NX=0) */

@@ -330,6 +330,7 @@ void serial_printf(const char *fmt, ...) {
 #define MB2_TAG_BASIC_MEMINFO    4u
 #define MB2_TAG_MMAP             6u
 #define MB2_TAG_FRAMEBUFFER      8u
+#define MB2_TAG_LOAD_BASE_ADDR   21u
 
 struct mb2_info_header {
     uint32_t total_size;
@@ -380,6 +381,12 @@ struct mb2_tag_framebuffer {
     uint16_t reserved;
 } __attribute__((packed));
 
+struct mb2_tag_load_base_addr {
+    uint32_t type;
+    uint32_t size;
+    uint32_t load_base_addr;
+} __attribute__((packed));
+
 /* Linear Framebuffer Global Parameters */
 static uint64_t  g_lfb_base        = 0;
 static uintptr_t g_lfb_virt        = 0;
@@ -395,10 +402,13 @@ static PhysMemRegion g_mb2_regions[MM_MAX_REGIONS];
 static uint32_t      g_mb2_region_count = 0;
 static uint64_t      g_mb2_phys         = 0;
 static uint32_t      g_mb2_total_size   = 0;
+static uint32_t      g_mb2_load_base    = 0;
 
 extern uint32_t g_boot_long_mode_ok;
 extern uint32_t g_boot_efer_lo;
 extern uint32_t g_boot_nx_ok;
+extern uint64_t g_kernel_phys_delta;
+extern uint8_t  _kernel_phys_start[];
 
 #ifdef DIMON_SELFTEST
 static int cmdline_has_token(const char *tok) {
@@ -493,6 +503,9 @@ static void parse_multiboot(uint32_t magic, uintptr_t mb_addr) {
                 serial_printf("[DimonOS] Multiboot2 mmap: %u usable RAM regions (~%u MB)\n",
                               regions, (unsigned)(usable_bytes / (1024ULL * 1024ULL)));
             }
+        } else if (tag->type == MB2_TAG_LOAD_BASE_ADDR && tag->size >= sizeof(struct mb2_tag_load_base_addr)) {
+            const struct mb2_tag_load_base_addr *lb = (const struct mb2_tag_load_base_addr *)tag;
+            g_mb2_load_base = lb->load_base_addr;
         } else if (tag->type == MB2_TAG_FRAMEBUFFER && tag->size >= sizeof(struct mb2_tag_framebuffer)) {
             const struct mb2_tag_framebuffer *fb = (const struct mb2_tag_framebuffer *)tag;
             if (fb->framebuffer_addr != 0) {
@@ -510,6 +523,20 @@ static void parse_multiboot(uint32_t magic, uintptr_t mb_addr) {
         uint32_t step = (tag->size + 7u) & ~7u;
         if (step == 0 || step > total_size - off) break;
         off += step;
+    }
+
+    uint64_t link_base   = (uint64_t)(uintptr_t)_kernel_phys_start;
+    uint64_t actual_base = link_base + g_kernel_phys_delta;
+    serial_printf("[DimonOS] Relocatable load base: phys=0x%llX (link=0x%llX, delta=0x%llX, mb2_tag21=0x%X)\n",
+                  (unsigned long long)actual_base,
+                  (unsigned long long)link_base,
+                  (unsigned long long)g_kernel_phys_delta,
+                  g_mb2_load_base);
+    if (g_mb2_load_base != 0 && (uint64_t)g_mb2_load_base != actual_base) {
+        serial_printf("[PANIC] Multiboot2 Tag 21 load_base_addr 0x%X != runtime base 0x%llX!\n",
+                      g_mb2_load_base, (unsigned long long)actual_base);
+        serial_puts("System halted.\n");
+        for (;;) { cli(); hlt(); }
     }
 
     if (g_lfb_base == 0) {

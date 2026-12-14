@@ -4,6 +4,10 @@
 .set MB2_LENGTH,   mb2_header_end - mb2_header_start
 .set MB2_CHECKSUM, -(MB2_MAGIC + MB2_ARCH + MB2_LENGTH)
 
+#ifndef MB2_RELOC_PREF
+#define MB2_RELOC_PREF 2 /* 2 = MULTIBOOT_LOAD_PREFERENCE_HIGH */
+#endif
+
 .section .multiboot, "a"
 .align 8
 mb2_header_start:
@@ -23,6 +27,18 @@ mb2_fb_tag_start:
     .long 32
 mb2_fb_tag_end:
 
+    # Tag 10: Relocatable header tag (24 bytes, 2 MiB aligned, < 2 GiB)
+    .align 8
+mb2_reloc_tag_start:
+    .word 10                    # MULTIBOOT_HEADER_TAG_RELOCATABLE
+    .word 0                     # flags = 0 (required)
+    .long mb2_reloc_tag_end - mb2_reloc_tag_start
+    .long 0x00200000            # min_addr = 2 MiB (matches KERNEL_LMA)
+    .long 0x7F000000            # max_addr = 2 GiB - 16 MiB
+    .long 0x00200000            # align = 2 MiB
+    .long MB2_RELOC_PREF        # preference
+mb2_reloc_tag_end:
+
     # End tag
     .align 8
     .word 0
@@ -38,10 +54,6 @@ gdt64_low:
     .quad 0x00AF9A000000FFFF   # 0x08: 64-bit Kernel Code
     .quad 0x00CF92000000FFFF   # 0x10: 64-bit Kernel Data
 gdt64_low_end:
-
-gdt64_low_ptr:
-    .word gdt64_low_end - gdt64_low - 1
-    .long gdt64_low
 
 # Low-memory boot page tables and temporary boot stack
 .section .boot.bss, "aw", @nobits
@@ -63,17 +75,65 @@ boot_stack_bottom:
     .skip 4096
 boot_stack_top:
 
-# 32-bit Multiboot2 entry & Long Mode trampoline
+# 32-bit Multiboot2 entry & Position-Independent Long Mode trampoline
 .section .boot.text, "ax"
 .code32
+.extern _kernel_phys_start
 .global _start
 .type _start, @function
 _start:
     cli
-    # Preserve Multiboot2 magic (EAX) and info physical pointer (EBX)
+    # Preserve Multiboot2 magic (EAX) and info physical pointer (EBX).
+    # ESP is undefined on Multiboot2 entry; find Tag 21 (load_base_addr)
+    # using registers only before setting up the relocated boot stack.
     mov %eax, %edi
     mov %ebx, %esi
+
+    xor %edx, %edx              # EDX = phys_delta (default 0 if not relocated)
+    cmp $0x36D76289, %edi
+    jne .Lmb2_reloc_done
+    test %esi, %esi
+    jz .Lmb2_reloc_done
+    mov (%esi), %ecx            # ECX = mb2 total_size
+    cmp $16, %ecx
+    jb .Lmb2_reloc_done
+    cmp $0x100000, %ecx
+    ja .Lmb2_reloc_done
+    lea (%esi,%ecx,1), %ebp     # EBP = mb2_end
+    lea 8(%esi), %ebx           # EBX = first tag
+.Lmb2_tag_loop:
+    lea 8(%ebx), %eax
+    cmp %ebp, %eax
+    ja .Lmb2_reloc_done
+    mov (%ebx), %eax            # tag->type
+    mov 4(%ebx), %ecx           # tag->size
+    cmp $8, %ecx
+    jb .Lmb2_reloc_done
+    test %eax, %eax             # MB2_TAG_END (0)
+    jz .Lmb2_reloc_done
+    cmp $21, %eax               # MB2_TAG_LOAD_BASE_ADDR (21)
+    jne .Lmb2_tag_next
+    cmp $12, %ecx
+    jb .Lmb2_reloc_done
+    mov 8(%ebx), %edx           # actual physical load base
+    sub $_kernel_phys_start, %edx
+    jmp .Lmb2_reloc_done
+.Lmb2_tag_next:
+    add $7, %ecx
+    and $~7, %ecx
+    jz .Lmb2_reloc_done
+    add %ecx, %ebx
+    jmp .Lmb2_tag_loop
+.Lmb2_reloc_done:
+
+    # Point ESP at the relocated boot stack, then verify exact EIP delta.
     mov $boot_stack_top, %esp
+    add %edx, %esp
+    call .Lget_eip
+.Lget_eip:
+    pop %eax
+    sub $.Lget_eip, %eax
+    push %eax                   # 0(%esp) = verified runtime phys_delta
 
     # Verify CPUID extended leaf, Long Mode (EDX bit 29), and NX/XD (EDX bit 20)
     mov $0x80000000, %eax
@@ -90,29 +150,33 @@ _start:
     mov $1, %ebp
 0:
 
-    # Zero boot page tables (PML4 + PDPT_lo + 4 PD_lo + PDPT_hi + PD_hi = 8 pages)
+    # Zero relocated boot page tables (PML4 + PDPT_lo + 4 PD_lo + PDPT_hi + PD_hi = 8 pages)
     push %edi
-    mov $boot_pml4, %edi
+    mov 4(%esp), %edx           # EDX = phys_delta
+    lea boot_pml4(%edx), %edi
     xor %eax, %eax
     mov $(8 * 1024), %ecx
     cld
     rep stosl
     pop %edi
 
-    # PML4[0] -> boot_pdpt_lo | P | RW (identity map 0..4 GiB)
-    mov $boot_pdpt_lo, %eax
-    or $0x03, %eax
-    mov %eax, boot_pml4
+    mov (%esp), %edx            # EDX = phys_delta
 
-    # PML4[511] -> boot_pdpt_hi | P | RW (higher half 0xFFFFFFFF80000000..)
-    mov $boot_pdpt_hi, %eax
+    # PML4[0] -> (boot_pdpt_lo + delta) | P | RW (identity map 0..4 GiB)
+    lea boot_pml4(%edx), %ebx
+    lea boot_pdpt_lo(%edx), %eax
     or $0x03, %eax
-    mov %eax, boot_pml4 + 511 * 8
+    mov %eax, (%ebx)
 
-    # PDPT_lo[0..3] -> boot_pd_lo[0..3] | P | RW
-    mov $boot_pd_lo, %eax
+    # PML4[511] -> (boot_pdpt_hi + delta) | P | RW (higher half 0xFFFFFFFF80000000..)
+    lea boot_pdpt_hi(%edx), %eax
     or $0x03, %eax
-    mov $boot_pdpt_lo, %ebx
+    mov %eax, (511 * 8)(%ebx)
+
+    # PDPT_lo[0..3] -> (boot_pd_lo[0..3] + delta) | P | RW
+    lea boot_pd_lo(%edx), %eax
+    or $0x03, %eax
+    lea boot_pdpt_lo(%edx), %ebx
     mov $4, %ecx
 1:
     mov %eax, (%ebx)
@@ -120,8 +184,8 @@ _start:
     add $8, %ebx
     loop 1b
 
-    # Populate 2048 x 2 MiB identity pages in boot_pd_lo (0 .. 4 GiB)
-    mov $boot_pd_lo, %ebx
+    # Populate 2048 x 2 MiB identity pages in boot_pd_lo (phys 0 .. 4 GiB)
+    lea boot_pd_lo(%edx), %ebx
     mov $0x00000083, %eax      # Present | Writable | PS (2 MiB)
     mov $2048, %ecx
 2:
@@ -131,19 +195,25 @@ _start:
     add $8, %ebx
     loop 2b
 
-    # PDPT_hi[510] -> boot_pd_hi | P | RW (0xFFFFFFFF80000000 .. 0xFFFFFFFFBFFFFFFF -> phys 0..1 GiB)
-    mov $boot_pd_hi, %eax
+    # PDPT_hi[510] -> (boot_pd_hi + delta) | P | RW (0xFFFFFFFF80000000 .. 0xFFFFFFFFBFFFFFFF)
+    lea boot_pd_hi(%edx), %eax
     or $0x03, %eax
-    mov %eax, boot_pdpt_hi + 510 * 8
+    lea boot_pdpt_hi(%edx), %ebx
+    mov %eax, (510 * 8)(%ebx)
 
-    # Populate 512 x 2 MiB pages in boot_pd_hi (0 .. 1 GiB)
-    mov $boot_pd_hi, %ebx
-    mov $0x00000083, %eax      # Present | Writable | PS (2 MiB)
+    # Populate 512 x 2 MiB pages in boot_pd_hi mapping:
+    #   0xFFFFFFFF80000000 + i*2MiB -> phys_delta + i*2MiB
+    # so higher-half kernel VMA (0xFFFFFFFF80200000..) maps to actual_load_base.
+    lea boot_pd_hi(%edx), %ebx
+    mov %edx, %eax             # low 32 bits of phys base = phys_delta
+    or $0x00000083, %eax       # Present | Writable | PS (2 MiB)
+    xor %edx, %edx             # high 32 bits = 0
     mov $512, %ecx
 3:
     mov %eax, (%ebx)
-    movl $0, 4(%ebx)
+    mov %edx, 4(%ebx)
     add $0x00200000, %eax
+    adc $0, %edx
     add $8, %ebx
     loop 3b
 
@@ -151,8 +221,9 @@ _start:
     mov $(1 << 5), %eax
     mov %eax, %cr4
 
-    # Load PML4 physical address into CR3
-    mov $boot_pml4, %eax
+    # Load relocated PML4 physical address into CR3
+    mov (%esp), %edx
+    lea boot_pml4(%edx), %eax
     mov %eax, %cr3
 
     # Enable IA32_EFER.LME (bit 8) and IA32_EFER.NXE (bit 11 if supported)
@@ -172,9 +243,20 @@ _start:
     or $((1 << 31) | (1 << 16)), %eax
     mov %eax, %cr0
 
-    # Load 64-bit GDT and far-jump into 64-bit long mode
-    lgdt gdt64_low_ptr
-    ljmp $0x08, $long_mode_low
+    # Load relocated 64-bit GDT via a 6-byte GDTR built on the boot stack
+    pop %ebx                   # EBX = runtime phys_delta (carried to 64-bit mode)
+    lea gdt64_low(%ebx), %eax
+    sub $8, %esp
+    movw $(gdt64_low_end - gdt64_low - 1), (%esp)
+    movl %eax, 2(%esp)
+    lgdt (%esp)
+    add $8, %esp
+
+    # Indirect far jump to 64-bit CS=0x08 at relocated long_mode_low
+    lea long_mode_low(%ebx), %eax
+    pushl $0x08
+    pushl %eax
+    lret
 
 no_long_mode:
     cli
@@ -190,7 +272,10 @@ long_mode_low:
     mov %ax, %gs
     mov %ax, %ss
 
-    # Jump to higher-half kernel at 0xFFFFFFFF80xxxxxx
+    # Zero-extend 32-bit phys_delta into %r12 before jumping to higher half
+    movl %ebx, %r12d
+
+    # Jump to higher-half kernel at 0xFFFFFFFF802xxxxx
     movabs $long_mode_high, %rax
     jmp *%rax
 
@@ -214,12 +299,16 @@ gdt64_high_ptr:
 .global g_boot_long_mode_ok
 .global g_boot_efer_lo
 .global g_boot_nx_ok
+.global g_kernel_phys_delta
 g_boot_long_mode_ok:
     .long 0
 g_boot_efer_lo:
     .long 0
 g_boot_nx_ok:
     .long 0
+.align 8
+g_kernel_phys_delta:
+    .quad 0
 
 .section .bss
 .align 4096
@@ -252,7 +341,8 @@ long_mode_high:
     # Switch to higher-half 16-byte aligned kernel stack
     leaq kernel_stack_top(%rip), %rsp
 
-    # Record CPUID NX support flag and IA32_EFER in higher-half globals
+    # Record physical relocation delta, CPUID NX support flag, and IA32_EFER
+    movq %r12, g_kernel_phys_delta(%rip)
     movl %ebp, g_boot_nx_ok(%rip)
     xor %rbp, %rbp
     mov $0xC0000080, %ecx

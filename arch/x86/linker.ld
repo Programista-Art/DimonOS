@@ -2,7 +2,7 @@ ENTRY(_start)
 OUTPUT_FORMAT("elf64-x86-64")
 
 KERNEL_VMA = 0xFFFFFFFF80000000;
-KERNEL_LMA = 0x00100000;
+KERNEL_LMA = 0x00200000; /* 2 MiB aligned for Multiboot2 relocatable loading */
 
 PHDRS {
     boot_rx PT_LOAD FLAGS(5); /* R-X: Multiboot2 header + 32-bit trampoline */
