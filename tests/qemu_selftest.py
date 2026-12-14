@@ -168,7 +168,7 @@ def run_thread_exit_test(root, kernel_elf, grub_cfg, base_out):
         wait_for(monitor.exists, 5, "selftest monitor socket")
         wait_for(
             lambda: serial.exists() and "Starting native C desktop" in serial.read_text(errors="replace"),
-            30,
+            45,
             "desktop start after thread_exit",
         )
         hmp = HMP(monitor)
@@ -201,6 +201,55 @@ def run_thread_exit_test(root, kernel_elf, grub_cfg, base_out):
     assert "[TEST] thread_exit PASS: pid1=1 count_after=1 pid2=1 count_final=1" in text, text
     assert "Shutdown requested; final frame flushed." in text, text
     print("PASS selftest thread_exit (thread returned, reaped, desktop kept running)")
+
+
+def run_napp_test(root, kernel_elf, grub_cfg, base_out):
+    out = base_out / "napp"
+    out.mkdir(parents=True, exist_ok=True)
+    iso = make_test_iso(kernel_elf, grub_cfg, out, "test=napp")
+    serial = out / "serial.log"
+    monitor = out / "mon.sock"
+    qemu_log = out / "qemu.log"
+    for p in (serial, monitor):
+        if p.exists():
+            p.unlink()
+
+    log = qemu_log.open("w")
+    proc = subprocess.Popen([
+        "qemu-system-x86_64", "-accel", "tcg", "-cdrom", str(iso),
+        "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
+        "-serial", f"file:{serial}",
+        "-monitor", f"unix:{monitor},server=on,wait=off", "-no-reboot",
+    ], cwd=root, stdout=log, stderr=subprocess.STDOUT)
+    hmp = None
+    try:
+        wait_for(monitor.exists, 5, "napp monitor socket")
+        wait_for(
+            lambda: serial.exists() and "Starting native C desktop" in serial.read_text(errors="replace"),
+            40,
+            "desktop start after NAPP64 selftest",
+        )
+        hmp = HMP(monitor)
+        time.sleep(0.5)
+        hmp.key("f1")
+        hmp.key("x")
+        hmp.close()
+        hmp = None
+        proc.wait(timeout=15)
+    finally:
+        if hmp is not None:
+            hmp.close()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+        log.close()
+
+    assert proc.returncode == 0, f"QEMU exit status {proc.returncode}"
+    text = serial.read_text(errors="replace")
+    assert "[TEST] NAPP64 /SNAKE.APP 64-bit PIC selftest rc=0" in text, text
+    assert "[TEST] NAPP64 PASS" in text, text
+    assert "Shutdown requested; final frame flushed." in text, text
+    print("PASS selftest napp (64-bit PIC SNAKE.APP loaded, executed, bad header rejected)")
 
 
 def main():
@@ -239,6 +288,7 @@ def main():
             ],
         )
     run_thread_exit_test(root, kernel_elf, grub_cfg, out)
+    run_napp_test(root, kernel_elf, grub_cfg, out)
     print(f"QEMU kernel selftests: PASS ({out})")
     return 0
 

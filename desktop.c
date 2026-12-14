@@ -2189,6 +2189,21 @@ static int napp_load_file(const char *path) {
     return 0;
 }
 
+int desktop_selftest_napp(VM *vm, const char *path) {
+    g_vm = vm;
+    /* Reject non-NAPP file (bad magic) before loading real app. */
+    if (napp_load_file("/NOTES.TXT") != -3) return -10;
+    int rc = napp_load_file(path);
+    if (rc != 0) return rc;
+    AppAPI api;
+    fill_api(&api);
+    if (g_app_key)   g_app_key(&api, 259);
+    if (g_app_timer) g_app_timer(&api);
+    if (g_app_draw)  g_app_draw(&api);
+    g_app_loaded = 0;
+    return 0;
+}
+
 static void desktop_init(VM *vm) {
     g_vm = vm;
     for (int i = 1; i <= WIN_COUNT; i++) {

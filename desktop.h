@@ -52,5 +52,6 @@
 #define PAINT_H 400
 
 void desktop_run(VM *vm);
+int  desktop_selftest_napp(VM *vm, const char *path);
 
 #endif /* DIMON_DESKTOP_H */

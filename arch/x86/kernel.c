@@ -1936,6 +1936,11 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
 
     /* Launch the native C desktop (Window Manager + 7 apps).
      * No os.bin / vm_step: all guest logic lives in desktop.c. */
+    if (cmdline_has_token("test=napp")) {
+        int nrc = desktop_selftest_napp(&vm, "/SNAKE.APP");
+        serial_printf("[TEST] NAPP64 /SNAKE.APP 64-bit PIC selftest rc=%d\n", nrc);
+        if (nrc == 0) serial_puts("[TEST] NAPP64 PASS\n");
+    }
     serial_puts("[DimonOS] Starting native C desktop (no vm_step)...\n");
     desktop_run(&vm);
 

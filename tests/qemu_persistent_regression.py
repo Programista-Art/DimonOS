@@ -132,7 +132,7 @@ def boot_qemu(root,iso,data_or_none,out,extra_wait=0):
         cmd=["qemu-system-x86_64","-accel","tcg","-cdrom",str(iso),"-drive",f"file={data_or_none},format=raw,if=ide","-boot","d","-m","256M","-vga","std","-display","none","-serial",f"file:{out/'serial.log'}","-monitor",f"unix:{out/'monitor.sock'},server=on,wait=off","-no-reboot"]
     proc=subprocess.Popen(cmd,cwd=root,stdout=log,stderr=subprocess.STDOUT)
     wait_for((out/"monitor.sock").exists,5,"monitor")
-    wait_for(lambda: (out/"serial.log").exists() and "Starting DimonOS-64" in (out/"serial.log").read_text(errors="replace"),70,"boot marker")
+    wait_for(lambda: (out/"serial.log").exists() and "Starting native C desktop" in (out/"serial.log").read_text(errors="replace"),70,"desktop ready marker")
     if extra_wait: time.sleep(extra_wait)
     return proc,log
 
