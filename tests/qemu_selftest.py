@@ -9,6 +9,7 @@ Builds tiny disposable GRUB ISOs with Multiboot command-line arguments to test:
 """
 
 import argparse
+import os
 import shutil
 import socket
 import subprocess
@@ -18,6 +19,12 @@ from pathlib import Path
 
 WIDTH = 800
 TITLE = (0x25, 0x63, 0xEB)
+
+
+def qemu_debug_args(out):
+    if os.environ.get("DIMON_QEMU_DEBUG") == "1" or os.environ.get("CI", "").lower() in ("1", "true", "yes"):
+        return ["-d", "int,cpu_reset", "-D", str(out / "qemu-debug.log")]
+    return []
 
 
 def wait_for(predicate, timeout, description):
@@ -120,7 +127,7 @@ def run_panic_test(root, kernel_elf, grub_cfg, base_out, name, cmdline, expected
         "qemu-system-x86_64", "-accel", "tcg", "-cdrom", str(iso),
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
         "-monitor", "none", "-serial", f"file:{serial}", "-no-reboot",
-    ], cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    ] + qemu_debug_args(out), cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     try:
         wait_for(
             lambda: serial.exists() and "System halted." in serial.read_text(errors="replace"),
@@ -162,7 +169,7 @@ def run_thread_exit_test(root, kernel_elf, grub_cfg, base_out):
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
         "-serial", f"file:{serial}",
         "-monitor", f"unix:{monitor},server=on,wait=off", "-no-reboot",
-    ], cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    ] + qemu_debug_args(out), cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     hmp = None
     try:
         wait_for(monitor.exists, 5, "selftest monitor socket")
@@ -220,7 +227,7 @@ def run_napp_test(root, kernel_elf, grub_cfg, base_out):
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
         "-serial", f"file:{serial}",
         "-monitor", f"unix:{monitor},server=on,wait=off", "-no-reboot",
-    ], cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    ] + qemu_debug_args(out), cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     hmp = None
     try:
         wait_for(monitor.exists, 5, "napp monitor socket")
@@ -247,12 +254,15 @@ def run_napp_test(root, kernel_elf, grub_cfg, base_out):
     assert proc.returncode == 0, f"QEMU exit status {proc.returncode}"
     text = serial.read_text(errors="replace")
     assert "[TEST] NAPP64 /SNAKE.APP 64-bit PIC selftest rc=0" in text, text
+    assert "[TEST] NAPP64 /BIGCODE.APP >4KB code selftest rc=0" in text, text
     assert "[TEST] NAPP64 PASS" in text, text
     assert "NAPP(code)    @ 0xFFFFC00000000000  R-X  (P=1 W=0 NX=0)" in text, text
     assert "NAPP(data)    @ 0xFFFFC00000001000  RW-  (P=1 W=1 NX=1)" in text, text
+    assert "NAPP(codeHi)  @ 0xFFFFC00000002000  R-X  (P=1 W=0 NX=0)" in text, text
+    assert "NAPP(data)    @ 0xFFFFC00000003000  RW-  (P=1 W=1 NX=1)" in text, text
     assert "HHDM(ktext)   @" in text and "R--  (P=1 W=0 NX=1)" in text, text
     assert "Shutdown requested; final frame flushed." in text, text
-    print("PASS selftest napp (64-bit PIC SNAKE.APP W^X RX/RW- verified, bad header rejected)")
+    print("PASS selftest napp (SNAKE.APP + >4KB BIGCODE.APP W^X RX/RW- verified, bad magic & v1 rejected)")
 
 
 def run_release_ignores_test_cmdline(root, release_elf, grub_cfg, base_out):
@@ -269,7 +279,7 @@ def run_release_ignores_test_cmdline(root, release_elf, grub_cfg, base_out):
         "qemu-system-x86_64", "-accel", "tcg", "-cdrom", str(iso),
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
         "-monitor", "none", "-serial", f"file:{serial}", "-no-reboot",
-    ], cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    ] + qemu_debug_args(out), cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     try:
         wait_for(
             lambda: serial.exists() and "Starting native C desktop" in serial.read_text(errors="replace"),

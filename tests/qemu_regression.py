@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 import socket
 import struct
 import subprocess
@@ -14,6 +15,12 @@ from pathlib import Path
 WIDTH = 800
 TITLE = (0x25, 0x63, 0xEB)
 BG = (0x1E, 0x24, 0x30)
+
+
+def qemu_debug_args(out):
+    if os.environ.get("DIMON_QEMU_DEBUG") == "1" or os.environ.get("CI", "").lower() in ("1", "true", "yes"):
+        return ["-d", "int,cpu_reset", "-D", str(out / "qemu-debug.log")]
+    return []
 
 
 def wait_for(predicate, timeout, description):
@@ -123,21 +130,36 @@ def main():
         serial.unlink()
 
     log = qemu_log.open("w")
-    proc = subprocess.Popen([
+    cmd = [
         "qemu-system-x86_64", "-accel", "tcg", "-cdrom", str(iso),
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
         "-serial", f"file:{serial}",
         "-monitor", f"unix:{monitor},server=on,wait=off", "-no-reboot",
-    ], cwd=root, stdout=log, stderr=subprocess.STDOUT)
+    ] + qemu_debug_args(out)
+    proc = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     hmp = None
     shutdown_succeeded = False
     try:
-        wait_for(monitor.exists, 5, "QEMU monitor socket")
-        wait_for(lambda: serial.exists() and
-                 "Starting DimonOS-64" in serial.read_text(errors="replace"),
-                 40, "fresh kernel boot marker")
+        def wait_boot(pred, timeout, desc):
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                if pred():
+                    return
+                if proc.poll() is not None:
+                    ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+                    raise AssertionError(
+                        f"QEMU exited prematurely (rc={proc.returncode}) while waiting for {desc}.\n"
+                        f"--- serial.log ---\n{ser}"
+                    )
+                time.sleep(0.05)
+            raise AssertionError(f"timeout waiting for {desc}")
+
+        wait_boot(monitor.exists, 5, "QEMU monitor socket")
+        wait_boot(lambda: serial.exists() and
+                  "Starting native C desktop" in serial.read_text(errors="replace"),
+                  40, "fresh kernel desktop ready marker")
         hmp = HMP(monitor)
-        time.sleep(0.8)
+        time.sleep(0.5)
 
         hmp.key("1")
         wait_for(lambda: pixel(hmp.screenshot(out / "01-calculator-open.ppm"), 245, 75) == TITLE, 4, "calculator open")
