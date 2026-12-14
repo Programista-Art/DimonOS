@@ -3,6 +3,7 @@ CC      = gcc
 CFLAGS  = -std=c11 -Wall -Wextra -Werror -O2
 BM_CC   = gcc -m64
 BM_CFLAGS = -std=c11 -Wall -Wextra -Werror -Wframe-larger-than=1024 -O2 -ffreestanding -nostdlib -DBAREMETAL -mno-red-zone -mcmodel=kernel -mno-mmx -mno-sse -mno-sse2 -fno-pic -fno-pie -fno-stack-protector -I.
+REG_CFLAGS = $(BM_CFLAGS) -DDIMON_SELFTEST
 BM_LD   = ld -m elf_x86_64 -z noexecstack -z max-page-size=0x1000
 APP_CC  = gcc -m64
 APP_CFLAGS = -std=c11 -Wall -Wextra -Werror -ffreestanding -nostdlib -fpie -fvisibility=hidden -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -fno-stack-protector -O2
@@ -119,25 +120,25 @@ $(REG_DISK): dimon-mkiso apps | $(REG_BUILD)
 	./dimon-mkiso --add $@ $(REG_BUILD)/fixtures/sub_notes.txt:/DOCS/NOTES.TXT >> $(REG_BUILD)/mkiso.log
 
 $(REG_BUILD)/boot.o: arch/x86/boot.S $(REG_DISK) | $(REG_BUILD)
-	$(BM_CC) -DDISK_IMAGE_PATH='"$(abspath $(REG_DISK))"' -c -o $@ arch/x86/boot.S
+	$(BM_CC) -DDIMON_SELFTEST -DDISK_IMAGE_PATH='"$(abspath $(REG_DISK))"' -c -o $@ arch/x86/boot.S
 
 $(REG_BUILD)/kernel.o: arch/x86/kernel.c | $(REG_BUILD)
-	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/kernel.c
+	$(BM_CC) $(REG_CFLAGS) -c -o $@ arch/x86/kernel.c
 
 $(REG_BUILD)/ata.o: arch/x86/ata.c | $(REG_BUILD)
-	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/ata.c
+	$(BM_CC) $(REG_CFLAGS) -c -o $@ arch/x86/ata.c
 
 $(REG_BUILD)/mm.o: arch/x86/mm.c arch/x86/mm.h | $(REG_BUILD)
-	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/mm.c
+	$(BM_CC) $(REG_CFLAGS) -c -o $@ arch/x86/mm.c
 
 $(REG_BUILD)/desktop.o: desktop.c | $(REG_BUILD)
-	$(BM_CC) $(BM_CFLAGS) -c -o $@ desktop.c
+	$(BM_CC) $(REG_CFLAGS) -c -o $@ desktop.c
 
 $(REG_BUILD)/kernel_runtime.o: kernel_runtime.c | $(REG_BUILD)
-	$(BM_CC) $(BM_CFLAGS) -c -o $@ kernel_runtime.c
+	$(BM_CC) $(REG_CFLAGS) -c -o $@ kernel_runtime.c
 
 $(REG_BUILD)/dimonfs.o: dimonfs.c | $(REG_BUILD)
-	$(BM_CC) $(BM_CFLAGS) -c -o $@ dimonfs.c
+	$(BM_CC) $(REG_CFLAGS) -c -o $@ dimonfs.c
 
 $(REG_KERNEL): $(REG_BUILD)/boot.o $(REG_BUILD)/kernel.o $(REG_BUILD)/ata.o $(REG_BUILD)/mm.o \
                $(REG_BUILD)/desktop.o $(REG_BUILD)/kernel_runtime.o $(REG_BUILD)/dimonfs.o arch/x86/linker.ld

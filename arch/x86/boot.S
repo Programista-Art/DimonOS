@@ -292,6 +292,7 @@ context_switch:
     popq %rbx
     retq
 
+#ifdef DIMON_SELFTEST
 # int sysv_abi_check_yield(void);
 # Verifies 16-byte SysV ABI alignment at entry (RSP % 16 == 8) and that all
 # callee-saved registers (rbx, rbp, r12-r15) survive a full context_switch.
@@ -356,6 +357,7 @@ sysv_abi_check_yield:
 .Labi_fail_early:
     xorl %eax, %eax
     retq
+#endif /* DIMON_SELFTEST */
 
 # --- 64-bit Interrupt / Exception Stubs ---
 .extern irq0_c_handler

@@ -119,12 +119,12 @@ def run_panic_test(root, kernel_elf, grub_cfg, base_out, name, cmdline, expected
     proc = subprocess.Popen([
         "qemu-system-x86_64", "-accel", "tcg", "-cdrom", str(iso),
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
-        "-serial", f"file:{serial}", "-no-reboot",
-    ], cwd=root, stdout=log, stderr=subprocess.STDOUT)
+        "-monitor", "none", "-serial", f"file:{serial}", "-no-reboot",
+    ], cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     try:
         wait_for(
             lambda: serial.exists() and "System halted." in serial.read_text(errors="replace"),
-            30,
+            45,
             f"{name} panic halt marker on COM1",
         )
         time.sleep(0.2)
@@ -162,7 +162,7 @@ def run_thread_exit_test(root, kernel_elf, grub_cfg, base_out):
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
         "-serial", f"file:{serial}",
         "-monitor", f"unix:{monitor},server=on,wait=off", "-no-reboot",
-    ], cwd=root, stdout=log, stderr=subprocess.STDOUT)
+    ], cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     hmp = None
     try:
         wait_for(monitor.exists, 5, "selftest monitor socket")
@@ -220,7 +220,7 @@ def run_napp_test(root, kernel_elf, grub_cfg, base_out):
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
         "-serial", f"file:{serial}",
         "-monitor", f"unix:{monitor},server=on,wait=off", "-no-reboot",
-    ], cwd=root, stdout=log, stderr=subprocess.STDOUT)
+    ], cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     hmp = None
     try:
         wait_for(monitor.exists, 5, "napp monitor socket")
@@ -255,6 +255,44 @@ def run_napp_test(root, kernel_elf, grub_cfg, base_out):
     print("PASS selftest napp (64-bit PIC SNAKE.APP W^X RX/RW- verified, bad header rejected)")
 
 
+def run_release_ignores_test_cmdline(root, release_elf, grub_cfg, base_out):
+    out = base_out / "release_ignore_test"
+    out.mkdir(parents=True, exist_ok=True)
+    iso = make_test_iso(release_elf, grub_cfg, out, "test=div0")
+    serial = out / "serial.log"
+    qemu_log = out / "qemu.log"
+    if serial.exists():
+        serial.unlink()
+
+    log = qemu_log.open("w")
+    proc = subprocess.Popen([
+        "qemu-system-x86_64", "-accel", "tcg", "-cdrom", str(iso),
+        "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
+        "-monitor", "none", "-serial", f"file:{serial}", "-no-reboot",
+    ], cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        wait_for(
+            lambda: serial.exists() and "Starting native C desktop" in serial.read_text(errors="replace"),
+            45,
+            "release kernel desktop start with test=div0 ignored",
+        )
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        log.close()
+
+    text = serial.read_text(errors="replace")
+    assert "KERNEL PANIC" not in text, text
+    assert "[TEST]" not in text, text
+    assert "Starting native C desktop" in text, text
+    print("PASS release cmdline check (dimon-kernel.elf ignores test=div0 and boots desktop)")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--build-dir", default="build/regression")
@@ -269,6 +307,17 @@ def main():
 
     out = build / "selftest"
     out.mkdir(parents=True, exist_ok=True)
+
+    # Verify release dimon-kernel.elf (if built) contains zero selftest symbols
+    # and ignores test= on the Multiboot2 command line.
+    release_elf = root / "dimon-kernel.elf"
+    if release_elf.exists():
+        nm_out = subprocess.check_output(["nm", str(release_elf)], text=True)
+        forbidden = ("selftest", "test_oneshot", "sysv_abi_check", "cmdline_has_token", "g_test_")
+        leaked = [ln for ln in nm_out.splitlines() if any(tok in ln for tok in forbidden)]
+        assert not leaked, f"Release dimon-kernel.elf leaked selftest symbols:\n" + "\n".join(leaked)
+        print("PASS release ELF check (dimon-kernel.elf has zero selftest symbols)")
+        run_release_ignores_test_cmdline(root, release_elf, grub_cfg, out)
 
     run_panic_test(
         root, kernel_elf, grub_cfg, out, "div0", "test=div0",

@@ -2208,6 +2208,7 @@ static int napp_load_file(const char *path) {
     return 0;
 }
 
+#ifdef DIMON_SELFTEST
 int desktop_selftest_napp(VM *vm, const char *path) {
     g_vm = vm;
     /* Reject non-NAPP file (bad magic) before loading real app. */
@@ -2222,6 +2223,7 @@ int desktop_selftest_napp(VM *vm, const char *path) {
     g_app_loaded = 0;
     return 0;
 }
+#endif
 
 static void desktop_init(VM *vm) {
     g_vm = vm;

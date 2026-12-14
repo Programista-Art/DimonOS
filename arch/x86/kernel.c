@@ -402,6 +402,7 @@ extern uint32_t g_boot_long_mode_ok;
 extern uint32_t g_boot_efer_lo;
 extern uint32_t g_boot_nx_ok;
 
+#ifdef DIMON_SELFTEST
 static int cmdline_has_token(const char *tok) {
     size_t tlen = strlen(tok);
     if (tlen == 0) return 0;
@@ -415,6 +416,7 @@ static int cmdline_has_token(const char *tok) {
     }
     return 0;
 }
+#endif
 
 static void parse_multiboot(uint32_t magic, uintptr_t mb_addr) {
     g_cmdline[0] = '\0';
@@ -1004,7 +1006,9 @@ void irq0_c_handler(void) {
 
 /* --- Preemptive threads (round-robin on the PIT timer) --- */
 extern void context_switch(uintptr_t **old_rsp, uintptr_t *new_rsp);
+#ifdef DIMON_SELFTEST
 extern int  sysv_abi_check_yield(void);
+#endif
 
 /* Initial thread context frame matching context_switch push/pop order in boot.S.
  * Stack top is 16-byte aligned; sizeof(struct thread_ctx) == 64 (multiple of 16).
@@ -1264,6 +1268,7 @@ static void worker_uptime_fn(void) {
     }
 }
 
+#ifdef DIMON_SELFTEST
 static volatile int g_test_oneshot_ran = 0;
 static volatile int g_test_abi_ok = 0;
 static void test_oneshot_thread_fn(void) {
@@ -1272,8 +1277,10 @@ static void test_oneshot_thread_fn(void) {
     serial_printf("[TEST] SysV ABI check: ok=%d\n", g_test_abi_ok);
     g_test_oneshot_ran = 1;
 }
+#endif
 
 void thread_start_workers(void) {
+#ifdef DIMON_SELFTEST
     if (cmdline_has_token("test=thread_exit")) {
         /* Test returning from a thread when ONLY desktop + oneshot exist
          * (drops to 1 runnable thread on exit, exercising bug #4). */
@@ -1298,6 +1305,7 @@ void thread_start_workers(void) {
         serial_printf("[TEST] thread_exit PASS: pid1=%d count_after=%d pid2=%d count_final=%d\n",
                       pid, cnt_after, pid2, cnt_final);
     }
+#endif
     thread_create("uptime", worker_uptime_fn);
 }
 
@@ -1857,7 +1865,8 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     sti();
     serial_puts("[DimonOS] Hardware initialized (PIC, IDT, PIT 1000Hz, PS/2 Kbd, PS/2 Mouse 800x600).\n");
 
-    /* Deliberate exception self-tests (requested via Multiboot2 cmdline). */
+#ifdef DIMON_SELFTEST
+    /* Deliberate exception self-tests (only built when DIMON_SELFTEST is set). */
     if (cmdline_has_token("test=div0")) {
         serial_puts("[TEST] Triggering deliberate division by zero (#DE)...\n");
         volatile uint32_t zero = 0;
@@ -1887,6 +1896,7 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
         void (*heap_fn)(void) = (void (*)(void))(uintptr_t)buf;
         heap_fn();
     }
+#endif
 
     /* Preemptive threads + background worker */
     thread_init();
@@ -1959,11 +1969,13 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
 
     /* Launch the native C desktop (Window Manager + 7 apps).
      * No os.bin / vm_step: all guest logic lives in desktop.c. */
+#ifdef DIMON_SELFTEST
     if (cmdline_has_token("test=napp")) {
         int nrc = desktop_selftest_napp(&vm, "/SNAKE.APP");
         serial_printf("[TEST] NAPP64 /SNAKE.APP 64-bit PIC selftest rc=%d\n", nrc);
         if (nrc == 0) serial_puts("[TEST] NAPP64 PASS\n");
     }
+#endif
     serial_puts("[DimonOS] Starting native C desktop (no vm_step)...\n");
     desktop_run(&vm);
 
