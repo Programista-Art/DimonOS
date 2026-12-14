@@ -256,6 +256,7 @@ long_mode_high:
 
 # --- Hardware context switch (SysV x86_64 ABI) ---
 # void context_switch(uintptr_t **old_rsp, uintptr_t *new_rsp);
+# Saves callee-saved registers (rbx, rbp, r12-r15) and switches stacks.
 .global context_switch
 .type context_switch, @function
 context_switch:
@@ -273,6 +274,71 @@ context_switch:
     popq %r12
     popq %rbp
     popq %rbx
+    retq
+
+# int sysv_abi_check_yield(void);
+# Verifies 16-byte SysV ABI alignment at entry (RSP % 16 == 8) and that all
+# callee-saved registers (rbx, rbp, r12-r15) survive a full context_switch.
+.extern thread_yield
+.global sysv_abi_check_yield
+.type sysv_abi_check_yield, @function
+sysv_abi_check_yield:
+    movq %rsp, %rax
+    andq $15, %rax
+    cmpq $8, %rax
+    jne .Labi_fail_early
+
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $8, %rsp
+
+    movabs $0x1122334455667788, %rbx
+    movabs $0x2233445566778899, %rbp
+    movabs $0x33445566778899AA, %r12
+    movabs $0x445566778899AABB, %r13
+    movabs $0x5566778899AABBCC, %r14
+    movabs $0x66778899AABBCCDD, %r15
+
+    call thread_yield
+
+    xorq %rcx, %rcx
+    movabs $0x1122334455667788, %rax
+    cmpq %rax, %rbx
+    jne .Labi_done
+    movabs $0x2233445566778899, %rax
+    cmpq %rax, %rbp
+    jne .Labi_done
+    movabs $0x33445566778899AA, %rax
+    cmpq %rax, %r12
+    jne .Labi_done
+    movabs $0x445566778899AABB, %rax
+    cmpq %rax, %r13
+    jne .Labi_done
+    movabs $0x5566778899AABBCC, %rax
+    cmpq %rax, %r14
+    jne .Labi_done
+    movabs $0x66778899AABBCCDD, %rax
+    cmpq %rax, %r15
+    jne .Labi_done
+    movq $1, %rcx
+
+.Labi_done:
+    movq %rcx, %rax
+    addq $8, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    retq
+
+.Labi_fail_early:
+    xorl %eax, %eax
     retq
 
 # --- 64-bit Interrupt / Exception Stubs ---

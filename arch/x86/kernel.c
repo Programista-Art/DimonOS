@@ -916,6 +916,24 @@ void irq0_c_handler(void) {
 
 /* --- Preemptive threads (round-robin on the PIT timer) --- */
 extern void context_switch(uintptr_t **old_rsp, uintptr_t *new_rsp);
+extern int  sysv_abi_check_yield(void);
+
+/* Initial thread context frame matching context_switch push/pop order in boot.S.
+ * Stack top is 16-byte aligned; sizeof(struct thread_ctx) == 64 (multiple of 16).
+ * After context_switch pops r15..rbx (+48) and retq pops rip (+8), RSP sits on
+ * dummy_ret at (stack_top - 8), so RSP % 16 == 8 on entry to thread_trampoline. */
+struct thread_ctx {
+    uint64_t r15;
+    uint64_t r14;
+    uint64_t r13;
+    uint64_t r12;
+    uint64_t rbp;
+    uint64_t rbx;
+    uint64_t rip;
+    uint64_t dummy_ret;
+};
+
+_Static_assert(sizeof(struct thread_ctx) == 64, "thread_ctx must be 64 bytes");
 
 #define MAX_THREADS   8
 #define TH_STACK_BYTES (16384u)  /* 16 KB per thread */
@@ -1068,19 +1086,12 @@ int thread_create(const char *name, void (*entry)(void)) {
         t->entry = entry;
         snprintf(t->name, sizeof(t->name), "%s", name ? name : "worker");
         t->stack = g_th_stacks[i - 1];
-        /* Build the initial SysV x86_64 context_switch frame at stack top.
-         * Stack top is 16-byte aligned; push a dummy return address first so
-         * thread_trampoline is entered with RSP % 16 == 8 (SysV ABI). */
-        uintptr_t *top = t->stack + TH_STACK_WORDS;
-        *--top = 0;                                       /* dummy ret addr */
-        *--top = (uintptr_t)thread_trampoline;            /* context_switch retq */
-        *--top = 0;                                       /* rbx */
-        *--top = 0;                                       /* rbp */
-        *--top = 0;                                       /* r12 */
-        *--top = 0;                                       /* r13 */
-        *--top = 0;                                       /* r14 */
-        *--top = 0;                                       /* r15 */
-        t->rsp = top;
+        /* Build the initial SysV x86_64 context_switch frame at stack top. */
+        uintptr_t stack_top = (uintptr_t)(t->stack + TH_STACK_WORDS) & ~(uintptr_t)15u;
+        struct thread_ctx *ctx = (struct thread_ctx *)(stack_top - sizeof(struct thread_ctx));
+        memset(ctx, 0, sizeof(*ctx));
+        ctx->rip = (uint64_t)(uintptr_t)thread_trampoline;
+        t->rsp = (uintptr_t *)ctx;
         int pid = t->pid;
         irq_restore(flags);
         return pid;
@@ -1164,8 +1175,11 @@ static void worker_uptime_fn(void) {
 }
 
 static volatile int g_test_oneshot_ran = 0;
+static volatile int g_test_abi_ok = 0;
 static void test_oneshot_thread_fn(void) {
-    serial_puts("[TEST] oneshot thread running, returning now...\n");
+    serial_puts("[TEST] oneshot thread running, verifying SysV ABI...\n");
+    g_test_abi_ok = sysv_abi_check_yield();
+    serial_printf("[TEST] SysV ABI check: ok=%d\n", g_test_abi_ok);
     g_test_oneshot_ran = 1;
 }
 

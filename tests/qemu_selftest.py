@@ -197,6 +197,7 @@ def run_thread_exit_test(root, kernel_elf, grub_cfg, base_out):
     assert proc.returncode == 0, f"QEMU exit status {proc.returncode}"
     text = serial.read_text(errors="replace")
     assert "[TEST] oneshot thread running" in text, text
+    assert "[TEST] SysV ABI check: ok=1" in text, text
     assert "[TEST] thread_exit PASS: pid1=1 count_after=1 pid2=1 count_final=1" in text, text
     assert "Shutdown requested; final frame flushed." in text, text
     print("PASS selftest thread_exit (thread returned, reaped, desktop kept running)")
