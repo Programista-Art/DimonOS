@@ -7,6 +7,9 @@
 
 #ifndef BAREMETAL
 #include <stdio.h>
+#else
+void *kmalloc(size_t size);
+void  kfree(void *ptr);
 #endif
 
 #define ATTR_DIR 0x10u
@@ -46,19 +49,23 @@ static void dirty_set(uint32_t lba, uint32_t count) {
     }
 }
 
+#ifdef BAREMETAL
 static int dirty_get(uint32_t lba) {
     if (lba >= FS_MAX_SECTORS) return 0;
     return (g_dirty[lba >> 3] >> (lba & 7u)) & 1;
 }
+#endif
 
 /* Mark every sector touched by [p, p+n) of the cached image as dirty. */
 static void dirty_ptr(Fat *f, const void *p, size_t n) {
     if (!f || !f->image || !p || n == 0) return;
     const uint8_t *b = (const uint8_t *)p;
-    if (b < f->image) return;
-    uint32_t off = (uint32_t)(b - f->image);
-    uint32_t lba = off / 512u;
-    uint32_t count = (uint32_t)((off % 512u + (uint32_t)n + 511u) / 512u);
+    size_t img_bytes = (size_t)f->sectors * 512u;
+    if (b < f->image || (size_t)(b - f->image) >= img_bytes) return;
+    size_t off = (size_t)(b - f->image);
+    if (n > img_bytes - off) n = img_bytes - off;
+    uint32_t lba = (uint32_t)(off / 512u);
+    uint32_t count = (uint32_t)(((off % 512u) + n + 511u) / 512u);
     dirty_set(lba, count);
 }
 
@@ -81,25 +88,35 @@ static int mount_fs(DimonDisk *dk, Fat *f) {
     f->image = b; f->sectors = total; f->reserved = rd16(b + 14);
     f->fats = b[16]; f->spc = b[13]; f->spf = rd16(b + 22);
     f->root_entries = rd16(b + 17);
-    f->root_sectors = ((uint32_t)f->root_entries * 32u + 511u) / 512u;
-    f->root_lba = f->reserved + (uint32_t)f->fats * f->spf;
-    f->data_lba = f->root_lba + f->root_sectors;
-    if (f->data_lba >= total) return DFS_ERR_INVALID;
+    if (!f->root_entries) return DFS_ERR_INVALID;
+    uint64_t root_sectors = ((uint64_t)f->root_entries * 32ULL + 511ULL) / 512ULL;
+    uint64_t root_lba = (uint64_t)f->reserved + (uint64_t)f->fats * (uint64_t)f->spf;
+    uint64_t data_lba = root_lba + root_sectors;
+    if (root_lba >= total || data_lba >= total) return DFS_ERR_INVALID;
+    f->root_sectors = (uint32_t)root_sectors;
+    f->root_lba = (uint32_t)root_lba;
+    f->data_lba = (uint32_t)data_lba;
     f->clusters = (total - f->data_lba) / f->spc;
     f->cluster_bytes = (uint32_t)f->spc * 512u;
-    if (!f->clusters || (uint32_t)f->spf * 256u < f->clusters + 2u) return DFS_ERR_INVALID;
+    if (!f->clusters || f->clusters > 0xFFEDu ||
+        (uint64_t)f->spf * 256ULL < (uint64_t)f->clusters + 2ULL)
+        return DFS_ERR_INVALID;
     dirty_clear();
     return DFS_OK;
 }
 
 static uint16_t fat_get(Fat *f, uint16_t c) {
     if (c >= f->clusters + 2u) return 0xffff;
-    return rd16(f->image + (uint32_t)f->reserved * 512u + (uint32_t)c * 2u);
+    uint64_t off = (uint64_t)f->reserved * 512ULL + (uint64_t)c * 2ULL;
+    if (off + 2ULL > (uint64_t)f->sectors * 512ULL) return 0xffff;
+    return rd16(f->image + off);
 }
 
 static void fat_set(Fat *f, uint16_t c, uint16_t value) {
+    if (c < 2 || c >= f->clusters + 2u) return;
     for (uint8_t n = 0; n < f->fats; n++) {
-        uint32_t off = ((uint32_t)f->reserved + (uint32_t)n * f->spf) * 512u + (uint32_t)c * 2u;
+        uint64_t off = ((uint64_t)f->reserved + (uint64_t)n * (uint64_t)f->spf) * 512ULL + (uint64_t)c * 2ULL;
+        if (off + 2ULL > (uint64_t)f->sectors * 512ULL) continue;
         wr16(f->image + off, value);
         dirty_ptr(f, f->image + off, 2);
     }
@@ -107,9 +124,9 @@ static void fat_set(Fat *f, uint16_t c, uint16_t value) {
 
 static uint8_t *cluster_ptr(Fat *f, uint16_t c) {
     if (c < 2 || c >= f->clusters + 2u) return NULL;
-    uint32_t lba = f->data_lba + ((uint32_t)c - 2u) * f->spc;
-    if (lba + f->spc > f->sectors) return NULL;
-    return f->image + lba * 512u;
+    uint64_t lba = (uint64_t)f->data_lba + ((uint64_t)c - 2ULL) * (uint64_t)f->spc;
+    if (lba >= f->sectors || (uint64_t)f->spc > (uint64_t)f->sectors - lba) return NULL;
+    return f->image + (size_t)lba * 512u;
 }
 
 static int valid_char(unsigned char c) {
@@ -162,13 +179,16 @@ static int entry_usable(const uint8_t *e) {
 static int dir_entry_at(Fat *f, Dir d, uint32_t slot, uint8_t **out) {
     if (d.root) {
         if (slot >= f->root_entries) return DFS_ERR_NOT_FOUND;
-        *out = f->image + f->root_lba * 512u + slot * 32u;
+        uint64_t off = (uint64_t)f->root_lba * 512ULL + (uint64_t)slot * 32ULL;
+        if (off + 32ULL > (uint64_t)f->sectors * 512ULL) return DFS_ERR_INVALID;
+        *out = f->image + off;
         return DFS_OK;
     }
     uint32_t per = f->cluster_bytes / 32u;
     uint32_t clus_idx = slot / per;
     uint32_t rem = slot % per;
     uint16_t c = d.cluster;
+    if (c < 2 || c >= f->clusters + 2u) return DFS_ERR_INVALID;
     uint32_t guard = 0;
     while (clus_idx--) {
         uint16_t next = fat_get(f, c);
@@ -327,16 +347,18 @@ int dimonfs_read(DimonDisk *dk, const char *path, uint32_t offset, void *buf, ui
     if (e[11] & ATTR_DIR) return DFS_ERR_IS_DIR;
     uint32_t len = rd32(e + 28); *size = len; if (offset >= len) return 0;
     uint32_t take = len - offset; if (take > cap) take = cap;
+    if (take == 0) return 0;
     uint16_t c = rd16(e + 26); uint32_t skip = offset, done = 0, guard = 0;
+    if (c < 2 || c >= f.clusters + 2u) return DFS_ERR_INVALID;
     while (skip >= f.cluster_bytes) {
         c = fat_get(&f, c); skip -= f.cluster_bytes;
-        if (c < 2 || c >= FAT_EOC || ++guard > f.clusters) return DFS_ERR_INVALID;
+        if (c < 2 || c >= f.clusters + 2u || c >= FAT_EOC || ++guard > f.clusters) return DFS_ERR_INVALID;
     }
     while (done < take) {
         uint8_t *p = cluster_ptr(&f, c); if (!p) return DFS_ERR_INVALID;
         uint32_t chunk = f.cluster_bytes - skip; if (chunk > take - done) chunk = take - done;
         memcpy((uint8_t *)buf + done, p + skip, chunk); done += chunk; skip = 0;
-        if (done < take) { c = fat_get(&f, c); if (c < 2 || c >= FAT_EOC || ++guard > f.clusters) return DFS_ERR_INVALID; }
+        if (done < take) { c = fat_get(&f, c); if (c < 2 || c >= f.clusters + 2u || c >= FAT_EOC || ++guard > f.clusters) return DFS_ERR_INVALID; }
     }
     return (int)done;
 }
@@ -354,7 +376,7 @@ int dimonfs_write(DimonDisk *dk, const char *path, const void *buf, uint32_t len
         memset(e, 0, 32); memcpy(e, n, 11); e[11] = 0x20; dirty_ptr(&f, e, 32);
     } else if (rc) return rc;
     if (e[11] & ATTR_DIR) return DFS_ERR_IS_DIR;
-    uint32_t need = len ? (len + f.cluster_bytes - 1u) / f.cluster_bytes : 0;
+    uint32_t need = len ? (uint32_t)(((uint64_t)len + (uint64_t)f.cluster_bytes - 1ULL) / (uint64_t)f.cluster_bytes) : 0;
     uint32_t free_count = 0; for (uint32_t c = 2; c < f.clusters + 2u; c++) if (fat_get(&f, (uint16_t)c) == 0) free_count++;
     uint16_t old = rd16(e + 26); uint32_t old_count = 0, guard = 0;
     for (uint16_t c = old; c >= 2 && c < FAT_EOC && guard++ <= f.clusters; c = fat_get(&f, c)) old_count++;
@@ -472,13 +494,16 @@ int dimonfs_copy(DimonDisk *dk, const char *src, const char *dst) {
     free(buf);
     return rc;
 #else
-    /* The advertised disk is at most 4 MiB. Use free guest-independent RAM as a
-       bounded staging area, never silently truncating. */
-    const uint32_t staging = 0x03000000u, limit = 0x00800000u;
-    if (len > limit || (uint64_t)staging + len > dk->memsize) return DFS_ERR_TOO_LARGE;
-    uint32_t size = 0; rc = dimonfs_read(dk, src, 0, dk->mem + staging, len, &size);
-    if (rc < 0) return rc;
-    return dimonfs_write(dk, dst, dk->mem + staging, size, 1, 1);
+    /* Bare-metal: stage through kmalloc (backed by paged kernel heap). */
+    if (len > 0x00400000u) return DFS_ERR_TOO_LARGE;
+    uint8_t *buf = (uint8_t *)kmalloc(len ? len : 1u);
+    if (!buf) return DFS_ERR_NO_SPACE;
+    uint32_t size = 0;
+    rc = dimonfs_read(dk, src, 0, buf, len, &size);
+    if (rc < 0) { kfree(buf); return rc; }
+    rc = dimonfs_write(dk, dst, buf, size, 1, 1);
+    kfree(buf);
+    return rc;
 #endif
 }
 

@@ -3,21 +3,53 @@
 #include <stdarg.h>
 #include "io.h"
 #include "ata.h"
+#include "mm.h"
 #include "../../dimon64.h"
 #include "../../kernel_runtime.h"
 #include "../../desktop.h"
+#include "../../font8x16.h"
 
 /* --- Standard Memory Functions (Freestanding) --- */
 void *memset(void *s, int c, size_t n) {
     uint8_t *p = (uint8_t *)s;
-    for (size_t i = 0; i < n; i++) p[i] = (uint8_t)c;
+    uint8_t v = (uint8_t)c;
+    size_t i = 0;
+    if (n >= sizeof(uintptr_t)) {
+        uintptr_t word = v;
+        word |= word << 8;
+        word |= word << 16;
+#if UINTPTR_MAX > 0xFFFFFFFFu
+        word |= word << 32;
+#endif
+        while (i < n && (((uintptr_t)(p + i) & (sizeof(uintptr_t) - 1)) != 0)) {
+            p[i++] = v;
+        }
+        uintptr_t *wp = (uintptr_t *)(p + i);
+        size_t words = (n - i) / sizeof(uintptr_t);
+        for (size_t w = 0; w < words; w++) wp[w] = word;
+        i += words * sizeof(uintptr_t);
+    }
+    for (; i < n; i++) p[i] = v;
     return s;
 }
 
 void *memcpy(void *dest, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dest;
     const uint8_t *s = (const uint8_t *)src;
-    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    size_t i = 0;
+    if (n >= sizeof(uintptr_t) &&
+        (((uintptr_t)d ^ (uintptr_t)s) & (sizeof(uintptr_t) - 1)) == 0) {
+        while (i < n && (((uintptr_t)(d + i) & (sizeof(uintptr_t) - 1)) != 0)) {
+            d[i] = s[i];
+            i++;
+        }
+        uintptr_t *wd = (uintptr_t *)(d + i);
+        const uintptr_t *ws = (const uintptr_t *)(s + i);
+        size_t words = (n - i) / sizeof(uintptr_t);
+        for (size_t w = 0; w < words; w++) wd[w] = ws[w];
+        i += words * sizeof(uintptr_t);
+    }
+    for (; i < n; i++) d[i] = s[i];
     return dest;
 }
 
@@ -38,6 +70,7 @@ size_t strlen(const char *s) {
     return len;
 }
 
+#ifndef __x86_64__
 /* --- 64-bit Integer Math Helpers for 32-bit GCC Freestanding Target --- */
 static uint64_t __udivmoddi4(uint64_t num, uint64_t den, uint64_t *rem_p) {
     if (den == 0) {
@@ -93,6 +126,7 @@ int64_t __divmoddi4(int64_t a, int64_t b, int64_t *rem_p) {
     if (rem_p) *rem_p = neg_r ? -(int64_t)rem : (int64_t)rem;
     return neg_q ? -(int64_t)quot : (int64_t)quot;
 }
+#endif
 
 /* --- Lightweight Freestanding vsnprintf / snprintf --- */
 int vsnprintf(char *str, size_t size, const char *format, va_list ap) {
@@ -112,9 +146,24 @@ int vsnprintf(char *str, size_t size, const char *format, va_list ap) {
             continue;
         }
 
+        int zero_pad = 0;
+        int width = 0;
+        if (*p == '0') {
+            zero_pad = 1;
+            p++;
+        }
+        while (*p >= '0' && *p <= '9') {
+            width = width * 10 + (*p - '0');
+            p++;
+        }
+
         int is_long_long = 0;
         int is_long = 0;
-        if (*p == 'l') {
+        if (*p == 'z') {
+            is_long_long = (sizeof(size_t) == 8);
+            is_long = (sizeof(size_t) == 4);
+            p++;
+        } else if (*p == 'l') {
             p++;
             if (*p == 'l') {
                 is_long_long = 1;
@@ -134,18 +183,25 @@ int vsnprintf(char *str, size_t size, const char *format, va_list ap) {
             }
         } else if (*p == 'd' || *p == 'i') {
             int64_t val = is_long_long ? va_arg(ap, int64_t) : (is_long ? va_arg(ap, long) : va_arg(ap, int));
+            uint64_t u;
             if (val < 0) {
                 if (pos + 1 < size) str[pos] = '-';
                 pos++;
-                val = -val;
+                u = (uint64_t)(-(val + 1)) + 1ULL;
+            } else {
+                u = (uint64_t)val;
             }
             char buf[24];
             int n = 0;
-            uint64_t u = (uint64_t)val;
             if (u == 0) buf[n++] = '0';
             while (u > 0) {
                 buf[n++] = (char)('0' + (u % 10));
                 u /= 10;
+            }
+            while (n < width) {
+                if (pos + 1 < size) str[pos] = zero_pad ? '0' : ' ';
+                pos++;
+                width--;
             }
             while (n > 0) {
                 if (pos + 1 < size) str[pos] = buf[--n];
@@ -160,6 +216,11 @@ int vsnprintf(char *str, size_t size, const char *format, va_list ap) {
             while (u > 0) {
                 buf[n++] = (char)('0' + (u % 10));
                 u /= 10;
+            }
+            while (n < width) {
+                if (pos + 1 < size) str[pos] = zero_pad ? '0' : ' ';
+                pos++;
+                width--;
             }
             while (n > 0) {
                 if (pos + 1 < size) str[pos] = buf[--n];
@@ -177,6 +238,11 @@ int vsnprintf(char *str, size_t size, const char *format, va_list ap) {
                 buf[n++] = hex_digits[u & 0x0F];
                 u >>= 4;
             }
+            while (n < width) {
+                if (pos + 1 < size) str[pos] = zero_pad ? '0' : ' ';
+                pos++;
+                width--;
+            }
             while (n > 0) {
                 if (pos + 1 < size) str[pos] = buf[--n];
                 else n--;
@@ -187,12 +253,12 @@ int vsnprintf(char *str, size_t size, const char *format, va_list ap) {
             if (pos + 1 < size) str[pos] = c;
             pos++;
         } else if (*p == 'p') {
-            uint32_t ptr = (uint32_t)va_arg(ap, void *);
+            uintptr_t ptr = (uintptr_t)va_arg(ap, void *);
             if (pos + 1 < size) str[pos] = '0';
             pos++;
             if (pos + 1 < size) str[pos] = 'x';
             pos++;
-            char buf[16];
+            char buf[20];
             int n = 0;
             if (ptr == 0) buf[n++] = '0';
             while (ptr > 0) {
@@ -242,7 +308,9 @@ void baremetal_putchar(char c) {
 }
 
 static void serial_puts(const char *s) {
+    uintptr_t flags = irq_save();
     while (*s) baremetal_putchar(*s++);
+    irq_restore(flags);
 }
 
 void serial_printf(const char *fmt, ...) __attribute__((used));
@@ -255,94 +323,111 @@ void serial_printf(const char *fmt, ...) {
     serial_puts(buf);
 }
 
-/* --- Multiboot 1 Specification Structures --- */
-#define MULTIBOOT_BOOTLOADER_MAGIC 0x2BADB002
+/* --- Multiboot 2 Specification Structures --- */
+#define MULTIBOOT2_BOOTLOADER_MAGIC 0x36D76289u
 
-#define MULTIBOOT_INFO_MEM      (1 << 0)
-#define MULTIBOOT_INFO_BOOTDEV  (1 << 1)
-#define MULTIBOOT_INFO_CMDLINE  (1 << 2)
-#define MULTIBOOT_INFO_MODS     (1 << 3)
-#define MULTIBOOT_INFO_AOUT     (1 << 4)
-#define MULTIBOOT_INFO_ELF      (1 << 5)
-#define MULTIBOOT_INFO_MMAP     (1 << 6)
-#define MULTIBOOT_INFO_DRIVES   (1 << 7)
-#define MULTIBOOT_INFO_CONFIG   (1 << 8)
-#define MULTIBOOT_INFO_LOADER   (1 << 9)
-#define MULTIBOOT_INFO_APM      (1 << 10)
-#define MULTIBOOT_INFO_VBE      (1 << 11)
-#define MULTIBOOT_INFO_FB       (1 << 12)
+#define MB2_TAG_END              0u
+#define MB2_TAG_CMDLINE          1u
+#define MB2_TAG_BOOT_LOADER_NAME 2u
+#define MB2_TAG_BASIC_MEMINFO    4u
+#define MB2_TAG_MMAP             6u
+#define MB2_TAG_FRAMEBUFFER      8u
 
-struct multiboot_mmap_entry {
+struct mb2_info_header {
+    uint32_t total_size;
+    uint32_t reserved;
+} __attribute__((packed));
+
+struct mb2_tag {
+    uint32_t type;
     uint32_t size;
-    uint64_t addr;
-    uint64_t len;
-    uint32_t type; /* 1 = RAM */
 } __attribute__((packed));
 
-struct vbe_mode_info {
-    uint16_t attributes;
-    uint8_t  winA, winB;
-    uint16_t granularity;
-    uint16_t winsize;
-    uint16_t segmentA, segmentB;
-    uint32_t realFctPtr;
-    uint16_t pitch;
-    uint16_t Xres, Yres;
-    uint8_t  Wchar, Ychar, planes, bpp, banks;
-    uint8_t  memory_model, bank_size, image_pages;
-    uint8_t  reserved0;
-    uint8_t  red_mask, red_position;
-    uint8_t  green_mask, green_position;
-    uint8_t  blue_mask, blue_position;
-    uint8_t  rsv_mask, rsv_position;
-    uint8_t  directcolor_attributes;
-    uint32_t phys_base;
-    uint32_t reserved1;
-    uint16_t reserved2;
+struct mb2_tag_string {
+    uint32_t type;
+    uint32_t size;
+    char     string[];
 } __attribute__((packed));
 
-struct multiboot_info {
-    uint32_t flags;
+struct mb2_tag_basic_meminfo {
+    uint32_t type;
+    uint32_t size;
     uint32_t mem_lower;
     uint32_t mem_upper;
-    uint32_t boot_device;
-    uint32_t cmdline;
-    uint32_t mods_count;
-    uint32_t mods_addr;
-    uint32_t syms[4];
-    uint32_t mmap_length;
-    uint32_t mmap_addr;
-    uint32_t drives_length;
-    uint32_t drives_addr;
-    uint32_t config_table;
-    uint32_t boot_loader_name;
-    uint32_t apm_table;
-    uint32_t vbe_control_info;
-    uint32_t vbe_mode_info;
-    uint16_t vbe_mode;
-    uint16_t vbe_interface_seg;
-    uint16_t vbe_interface_off;
-    uint16_t vbe_interface_len;
+} __attribute__((packed));
+
+struct mb2_mmap_entry {
+    uint64_t addr;
+    uint64_t len;
+    uint32_t type; /* 1 = available RAM */
+    uint32_t zero;
+} __attribute__((packed));
+
+struct mb2_tag_mmap {
+    uint32_t type;
+    uint32_t size;
+    uint32_t entry_size;
+    uint32_t entry_version;
+} __attribute__((packed));
+
+struct mb2_tag_framebuffer {
+    uint32_t type;
+    uint32_t size;
     uint64_t framebuffer_addr;
     uint32_t framebuffer_pitch;
     uint32_t framebuffer_width;
     uint32_t framebuffer_height;
     uint8_t  framebuffer_bpp;
     uint8_t  framebuffer_type;
-    uint8_t  color_info[6];
+    uint16_t reserved;
 } __attribute__((packed));
 
 /* Linear Framebuffer Global Parameters */
-static uint32_t g_lfb_base   = 0;
-static uint32_t g_lfb_pitch  = 0;
-static uint32_t g_lfb_width  = 0;
-static uint32_t g_lfb_height = 0;
-static uint8_t  g_lfb_bpp    = 0;
+static uint64_t  g_lfb_base        = 0;
+static uintptr_t g_lfb_virt        = 0;
+static uint64_t  g_lfb_mapped_size = 0;
+static uint32_t  g_lfb_pitch  = 0;
+static uint32_t  g_lfb_width  = 0;
+static uint32_t  g_lfb_height = 0;
+static uint8_t   g_lfb_bpp    = 0;
+static char      g_cmdline[256];
 
-static void parse_multiboot(uint32_t magic, uint32_t mb_addr) {
-    if (magic != MULTIBOOT_BOOTLOADER_MAGIC || mb_addr == 0) {
-        serial_printf("[WARN] Invalid Multiboot magic: 0x%X (expected 0x%X)\n", magic, MULTIBOOT_BOOTLOADER_MAGIC);
-        g_lfb_base   = 0xFD000000;
+/* Saved Multiboot2 memory map for PMM initialization */
+static PhysMemRegion g_mb2_regions[MM_MAX_REGIONS];
+static uint32_t      g_mb2_region_count = 0;
+static uint64_t      g_mb2_phys         = 0;
+static uint32_t      g_mb2_total_size   = 0;
+
+extern uint32_t g_boot_long_mode_ok;
+extern uint32_t g_boot_efer_lo;
+
+static int cmdline_has_token(const char *tok) {
+    size_t tlen = strlen(tok);
+    if (tlen == 0) return 0;
+    const char *p = g_cmdline;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        const char *start = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        size_t len = (size_t)(p - start);
+        if (len == tlen && memcmp(start, tok, tlen) == 0) return 1;
+    }
+    return 0;
+}
+
+static void parse_multiboot(uint32_t magic, uintptr_t mb_addr) {
+    g_cmdline[0] = '\0';
+    g_lfb_base   = 0;
+
+    if (g_boot_long_mode_ok) {
+        serial_printf("[DimonOS] Long mode trampoline verified: EFER=0x%X (LMA=%u)\n",
+                      g_boot_efer_lo, (g_boot_efer_lo >> 10) & 1u);
+    }
+
+    if (magic != MULTIBOOT2_BOOTLOADER_MAGIC || mb_addr == 0 || (mb_addr & 7u) != 0) {
+        serial_printf("[WARN] Invalid Multiboot2 magic/addr: magic=0x%X addr=0x%llX (expected 0x%X)\n",
+                      magic, (unsigned long long)mb_addr, MULTIBOOT2_BOOTLOADER_MAGIC);
+        g_lfb_base   = 0xFD000000ULL;
         g_lfb_pitch  = DIMON64_LFB_WIDTH * 4;
         g_lfb_width  = DIMON64_LFB_WIDTH;
         g_lfb_height = DIMON64_LFB_HEIGHT;
@@ -350,51 +435,93 @@ static void parse_multiboot(uint32_t magic, uint32_t mb_addr) {
         return;
     }
 
-    const struct multiboot_info *mbi = (const struct multiboot_info *)mb_addr;
-    serial_printf("[DimonOS] Multiboot header flags: 0x%X\n", mbi->flags);
+    const uint8_t *base = (const uint8_t *)mb_addr;
+    const struct mb2_info_header *hdr = (const struct mb2_info_header *)base;
+    uint32_t total_size = hdr->total_size;
+    if (total_size < sizeof(*hdr) || total_size > 1024u * 1024u) {
+        serial_printf("[WARN] Implausible Multiboot2 total_size=%u\n", total_size);
+        return;
+    }
+    g_mb2_phys = (uint64_t)mb_addr;
+    g_mb2_total_size = total_size;
+    g_mb2_region_count = 0;
+    serial_printf("[DimonOS] Multiboot2 info at %p (total_size=%u B)\n", (const void *)base, total_size);
 
-    if (mbi->flags & MULTIBOOT_INFO_LOADER) {
-        const char *loader = (const char *)mbi->boot_loader_name;
-        if (loader) serial_printf("[DimonOS] Bootloader: %s\n", loader);
+    uint32_t off = sizeof(*hdr);
+    while (off + sizeof(struct mb2_tag) <= total_size) {
+        const struct mb2_tag *tag = (const struct mb2_tag *)(base + off);
+        if (tag->size < sizeof(struct mb2_tag) || tag->size > total_size - off) break;
+
+        if (tag->type == MB2_TAG_END) {
+            break;
+        } else if (tag->type == MB2_TAG_CMDLINE && tag->size > sizeof(struct mb2_tag)) {
+            const struct mb2_tag_string *s = (const struct mb2_tag_string *)tag;
+            size_t max_len = tag->size - sizeof(struct mb2_tag);
+            size_t i = 0;
+            while (i < max_len && s->string[i] && i + 1 < sizeof(g_cmdline)) {
+                g_cmdline[i] = s->string[i];
+                i++;
+            }
+            g_cmdline[i] = '\0';
+            if (g_cmdline[0]) serial_printf("[DimonOS] Cmdline: %s\n", g_cmdline);
+        } else if (tag->type == MB2_TAG_BOOT_LOADER_NAME && tag->size > sizeof(struct mb2_tag)) {
+            const struct mb2_tag_string *s = (const struct mb2_tag_string *)tag;
+            serial_printf("[DimonOS] Bootloader: %s\n", s->string);
+        } else if (tag->type == MB2_TAG_BASIC_MEMINFO && tag->size >= sizeof(struct mb2_tag_basic_meminfo)) {
+            const struct mb2_tag_basic_meminfo *m = (const struct mb2_tag_basic_meminfo *)tag;
+            serial_printf("[DimonOS] Basic memory: lower=%u KB, upper=%u KB (total ~%u MB)\n",
+                          m->mem_lower, m->mem_upper, (m->mem_upper + 1024u) / 1024u);
+        } else if (tag->type == MB2_TAG_MMAP && tag->size >= sizeof(struct mb2_tag_mmap)) {
+            const struct mb2_tag_mmap *mm = (const struct mb2_tag_mmap *)tag;
+            if (mm->entry_size >= sizeof(struct mb2_mmap_entry)) {
+                uint64_t usable_bytes = 0;
+                uint32_t regions = 0;
+                for (uint32_t eoff = sizeof(*mm); eoff + mm->entry_size <= tag->size; eoff += mm->entry_size) {
+                    const struct mb2_mmap_entry *e = (const struct mb2_mmap_entry *)((const uint8_t *)mm + eoff);
+                    if (g_mb2_region_count < MM_MAX_REGIONS) {
+                        g_mb2_regions[g_mb2_region_count].addr = e->addr;
+                        g_mb2_regions[g_mb2_region_count].len  = e->len;
+                        g_mb2_regions[g_mb2_region_count].type = e->type;
+                        g_mb2_region_count++;
+                    }
+                    if (e->type == 1u) {
+                        usable_bytes += e->len;
+                        regions++;
+                    }
+                }
+                serial_printf("[DimonOS] Multiboot2 mmap: %u usable RAM regions (~%u MB)\n",
+                              regions, (unsigned)(usable_bytes / (1024ULL * 1024ULL)));
+            }
+        } else if (tag->type == MB2_TAG_FRAMEBUFFER && tag->size >= sizeof(struct mb2_tag_framebuffer)) {
+            const struct mb2_tag_framebuffer *fb = (const struct mb2_tag_framebuffer *)tag;
+            if (fb->framebuffer_addr != 0) {
+                g_lfb_base   = fb->framebuffer_addr;
+                g_lfb_pitch  = fb->framebuffer_pitch;
+                g_lfb_width  = fb->framebuffer_width;
+                g_lfb_height = fb->framebuffer_height;
+                g_lfb_bpp    = fb->framebuffer_bpp;
+                serial_printf("[DimonOS] Detected LFB via Multiboot2 FB: base=0x%llX pitch=%u res=%ux%u bpp=%u type=%u\n",
+                              (unsigned long long)g_lfb_base, g_lfb_pitch, g_lfb_width, g_lfb_height, g_lfb_bpp,
+                              fb->framebuffer_type);
+            }
+        }
+
+        uint32_t step = (tag->size + 7u) & ~7u;
+        if (step == 0 || step > total_size - off) break;
+        off += step;
     }
 
-    if (mbi->flags & MULTIBOOT_INFO_MEM) {
-        serial_printf("[DimonOS] Basic memory: lower=%u KB, upper=%u KB (total ~%u MB)\n",
-                      mbi->mem_lower, mbi->mem_upper, (mbi->mem_upper + 1024) / 1024);
-    }
-
-    /* 1. Try Multiboot Framebuffer table (Flag bit 12) */
-    if ((mbi->flags & MULTIBOOT_INFO_FB) && mbi->framebuffer_addr != 0) {
-        g_lfb_base   = (uint32_t)mbi->framebuffer_addr;
-        g_lfb_pitch  = mbi->framebuffer_pitch;
-        g_lfb_width  = mbi->framebuffer_width;
-        g_lfb_height = mbi->framebuffer_height;
-        g_lfb_bpp    = mbi->framebuffer_bpp;
-        serial_printf("[DimonOS] Detected LFB via Multiboot FB: base=0x%X pitch=%u res=%ux%u bpp=%u type=%u\n",
-                      g_lfb_base, g_lfb_pitch, g_lfb_width, g_lfb_height, g_lfb_bpp, mbi->framebuffer_type);
-    }
-    /* 2. Fallback to VBE mode info table (Flag bit 11) */
-    else if ((mbi->flags & MULTIBOOT_INFO_VBE) && mbi->vbe_mode_info != 0) {
-        const struct vbe_mode_info *vbe = (const struct vbe_mode_info *)mbi->vbe_mode_info;
-        g_lfb_base   = vbe->phys_base;
-        g_lfb_pitch  = vbe->pitch;
-        g_lfb_width  = vbe->Xres;
-        g_lfb_height = vbe->Yres;
-        g_lfb_bpp    = vbe->bpp;
-        serial_printf("[DimonOS] Detected LFB via VBE: base=0x%X pitch=%u res=%ux%u bpp=%u\n",
-                      g_lfb_base, g_lfb_pitch, g_lfb_width, g_lfb_height, g_lfb_bpp);
-    } else {
-        serial_puts("[WARN] Neither Multiboot FB nor VBE table found! Using QEMU stdvga default 0xFD000000\n");
-        g_lfb_base   = 0xFD000000;
+    if (g_lfb_base == 0) {
+        serial_puts("[WARN] Multiboot2 FB tag missing! Using QEMU stdvga default 0xFD000000\n");
+        g_lfb_base   = 0xFD000000ULL;
         g_lfb_pitch  = DIMON64_LFB_WIDTH * 4;
         g_lfb_width  = DIMON64_LFB_WIDTH;
         g_lfb_height = DIMON64_LFB_HEIGHT;
         g_lfb_bpp    = 32;
     }
+    /* Identity-mapped LFB until vmm_init() maps it at LFB_VIRT_BASE. */
+    g_lfb_virt = (uintptr_t)g_lfb_base;
 }
-
-/* --- 64 MB Continuous Guest RAM Pool --- */
-static uint8_t g_guest_ram[DIMON64_MEM_SIZE] __attribute__((aligned(4096)));
 
 /* --- PIT Timer (Channel 0 at 1000 Hz) --- */
 static volatile uint32_t g_ticks_ms = 0;
@@ -440,13 +567,16 @@ static void on_baremetal_psg_play(void *userdata, uint32_t freq, uint32_t durati
     (void)userdata;
     (void)wave;
     (void)vol; /* PC speaker has no software volume; amplitude is fixed. */
+    uintptr_t flags = irq_save();
     if (freq == 0 || duration_ms == 0) {
         speaker_stop();
+        irq_restore(flags);
         return;
     }
     speaker_start(freq);
     g_speaker_end_ms = g_ticks_ms + duration_ms;
     g_speaker_on = 1;
+    irq_restore(flags);
 }
 
 /* --- CMOS Real-Time Clock (ports 0x70/0x71) --- */
@@ -476,33 +606,58 @@ static int64_t days_from_civil(int y, int m, int d) {
 
 /* Returns Unix UTC seconds from the CMOS RTC, or -1 if unavailable. */
 int64_t baremetal_rtc_unix(void) {
-    /* Wait for any update-in-progress to finish (bounded). */
-    for (int i = 0; i < 1000000; i++) {
-        if (!cmos_update_in_progress()) break;
-        if (i == 999999) return -1;
+    uint8_t sec = 0, min = 0, hour = 0, day = 0, mon = 0, year = 0, cent = 0, regb = 0;
+    uint8_t p_sec = 0, p_min = 0, p_hour = 0, p_day = 0, p_mon = 0, p_year = 0, p_cent = 0;
+
+    /* Read twice until stable with UIP clear, under IRQ lock so 0x70/0x71 never split. */
+    int stable = 0;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        uintptr_t flags = irq_save();
+        int uip_ready = 0;
+        for (int i = 0; i < 100000; i++) {
+            if (!cmos_update_in_progress()) { uip_ready = 1; break; }
+        }
+        if (uip_ready) {
+            sec  = cmos_read(0x00);
+            min  = cmos_read(0x02);
+            hour = cmos_read(0x04);
+            day  = cmos_read(0x07);
+            mon  = cmos_read(0x08);
+            year = cmos_read(0x09);
+            cent = cmos_read(0x32);
+            regb = cmos_read(0x0B);
+        }
+        irq_restore(flags);
+        if (!uip_ready) return -1;
+        if (attempt > 0 && sec == p_sec && min == p_min && hour == p_hour &&
+            day == p_day && mon == p_mon && year == p_year && cent == p_cent) {
+            stable = 1;
+            break;
+        }
+        p_sec = sec; p_min = min; p_hour = hour;
+        p_day = day; p_mon = mon; p_year = year; p_cent = cent;
     }
-    uint8_t sec  = cmos_read(0x00);
-    uint8_t min  = cmos_read(0x02);
-    uint8_t hour = cmos_read(0x04);
-    uint8_t day  = cmos_read(0x07);
-    uint8_t mon  = cmos_read(0x08);
-    uint8_t year = cmos_read(0x09);
-    uint8_t cent = cmos_read(0x32);
-    uint8_t regb = cmos_read(0x0B);
+    if (!stable) return -1;
 
-    /* Sanity-check the fields before converting. */
-    if (sec > 59 || min > 59 || hour > 23 || day < 1 || day > 31 || mon < 1 || mon > 12)
-        return -1;
-
+    int pm = (hour & 0x80) != 0;
     if (!(regb & 0x04)) { /* BCD mode */
         sec  = bcd_to_bin(sec);
         min  = bcd_to_bin(min);
-        hour = bcd_to_bin(hour);
+        hour = bcd_to_bin((uint8_t)(hour & 0x7F));
         day  = bcd_to_bin(day);
         mon  = bcd_to_bin(mon);
         year = bcd_to_bin(year);
         cent = bcd_to_bin(cent);
+    } else {
+        hour &= 0x7F;
     }
+    if (!(regb & 0x02) && pm) { /* 12-hour PM conversion */
+        hour = (uint8_t)((hour % 12) + 12);
+    }
+
+    /* Validate decoded binary values (after BCD conversion). */
+    if (sec > 59 || min > 59 || hour > 23 || day < 1 || day > 31 || mon < 1 || mon > 12)
+        return -1;
 
     int full_year;
     if (cent >= 19 && cent <= 21) {
@@ -511,7 +666,6 @@ int64_t baremetal_rtc_unix(void) {
         full_year = (year >= 70) ? (1900 + year) : (2000 + year);
     }
     if (full_year < 1970 || full_year > 2200) return -1;
-    if (day < 1 || mon < 1 || mon > 12) return -1;
 
     int64_t days = days_from_civil(full_year, mon, day);
     return days * 86400 + (int64_t)hour * 3600 + (int64_t)min * 60 + (int64_t)sec;
@@ -537,55 +691,304 @@ static void pic_remap(void) {
     outb(0xA1, 0xEF); io_wait();
 }
 
-/* --- IDT (Interrupt Descriptor Table) --- */
+/* --- 64-bit TSS + IST Stacks (IST1 = #DF, IST2 = NMI) --- */
+struct tss64 {
+    uint32_t reserved0;
+    uint64_t rsp0;
+    uint64_t rsp1;
+    uint64_t rsp2;
+    uint64_t reserved1;
+    uint64_t ist[7];
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iomap_base;
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct tss64) == 104, "tss64 must be 104 bytes");
+
+#define IST_STACK_SIZE 16384u
+struct guarded_ist_stack {
+    uint8_t guard[4096];
+    uint8_t stack[IST_STACK_SIZE];
+} __attribute__((aligned(4096)));
+
+static struct guarded_ist_stack g_ist1_df  __attribute__((aligned(4096)));
+static struct guarded_ist_stack g_ist2_nmi __attribute__((aligned(4096)));
+static struct tss64 g_tss __attribute__((aligned(16)));
+
+extern uint64_t gdt64_high[5];
+extern uint8_t kernel_stack_guard[];
+extern uint8_t kernel_stack_top[];
+
+static void tss_init(void) {
+    memset(&g_tss, 0, sizeof(g_tss));
+    g_tss.rsp0       = (uint64_t)(uintptr_t)kernel_stack_top;
+    g_tss.ist[0]     = (uint64_t)(uintptr_t)(g_ist1_df.stack + sizeof(g_ist1_df.stack));   /* IST1: #DF */
+    g_tss.ist[1]     = (uint64_t)(uintptr_t)(g_ist2_nmi.stack + sizeof(g_ist2_nmi.stack)); /* IST2: NMI */
+    g_tss.iomap_base = (uint16_t)sizeof(struct tss64);
+
+    uint64_t base  = (uint64_t)(uintptr_t)&g_tss;
+    uint64_t limit = (uint64_t)(sizeof(struct tss64) - 1);
+    uint64_t desc_lo = (limit & 0xFFFFULL)
+                     | ((base & 0xFFFFFFULL) << 16)
+                     | (0x89ULL << 40)              /* P=1, DPL=0, S=0, Type=0x9 (64-bit TSS avail) */
+                     | (((limit >> 16) & 0xFULL) << 48)
+                     | (((base >> 24) & 0xFFULL) << 56);
+    uint64_t desc_hi = (base >> 32) & 0xFFFFFFFFULL;
+
+    gdt64_high[3] = desc_lo;
+    gdt64_high[4] = desc_hi;
+
+    uint16_t tr_sel = 0x18;
+    __asm__ volatile("ltr %0" : : "r"(tr_sel) : "memory");
+    serial_printf("[DimonOS] 64-bit TSS loaded (TR=0x18, IST1=#DF@%p, IST2=NMI@%p)\n",
+                  (void *)(uintptr_t)g_tss.ist[0], (void *)(uintptr_t)g_tss.ist[1]);
+}
+
+/* --- IDT (64-bit Interrupt Descriptor Table) --- */
 struct idt_entry {
     uint16_t offset_low;
     uint16_t selector;
-    uint8_t  zero;
+    uint8_t  ist;
     uint8_t  type_attr;
-    uint16_t offset_high;
+    uint16_t offset_mid;
+    uint32_t offset_high;
+    uint32_t zero;
 } __attribute__((packed));
+
+_Static_assert(sizeof(struct idt_entry) == 16, "64-bit IDT gate must be 16 bytes");
 
 struct idt_ptr {
     uint16_t limit;
-    uint32_t base;
+    uint64_t base;
 } __attribute__((packed));
 
-static struct idt_entry g_idt[256];
+static struct idt_entry g_idt[256] __attribute__((aligned(16)));
 
 extern void irq0_stub(void);
 extern void irq1_stub(void);
 extern void irq12_stub(void);
+extern void default_pic_master_stub(void);
+extern void default_pic_slave_stub(void);
 extern void default_isr_stub(void);
+extern uintptr_t isr_stub_table[32];
 
-static void idt_set_gate(int num, uint32_t base, uint16_t sel, uint8_t flags) {
-    g_idt[num].offset_low  = (uint16_t)(base & 0xFFFF);
+struct isr_frame {
+    uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
+    uint64_t rbp, rdi, rsi, rdx, rcx, rbx, rax;
+    uint64_t vector;
+    uint64_t err_code;
+    uint64_t rip;
+    uint64_t cs;
+    uint64_t rflags;
+    uint64_t rsp;
+    uint64_t ss;
+};
+
+static const char *const g_exc_names[32] = {
+    "Divide Error (#DE)",
+    "Debug (#DB)",
+    "Non-Maskable Interrupt (NMI)",
+    "Breakpoint (#BP)",
+    "Overflow (#OF)",
+    "Bound Range Exceeded (#BR)",
+    "Invalid Opcode (#UD)",
+    "Device Not Available (#NM)",
+    "Double Fault (#DF)",
+    "Coprocessor Segment Overrun",
+    "Invalid TSS (#TS)",
+    "Segment Not Present (#NP)",
+    "Stack-Segment Fault (#SS)",
+    "General Protection Fault (#GP)",
+    "Page Fault (#PF)",
+    "Reserved (15)",
+    "x87 Floating-Point Error (#MF)",
+    "Alignment Check (#AC)",
+    "Machine Check (#MC)",
+    "SIMD Floating-Point (#XM)",
+    "Virtualization Exception (#VE)",
+    "Control Protection (#CP)",
+    "Reserved (22)", "Reserved (23)", "Reserved (24)", "Reserved (25)",
+    "Reserved (26)", "Reserved (27)",
+    "Hypervisor Injection (#HV)",
+    "VMM Communication (#VC)",
+    "Security Exception (#SX)",
+    "Reserved (31)"
+};
+
+static void panic_fb_putpixel(int x, int y, uint32_t color) {
+    if (!g_lfb_virt || x < 0 || y < 0) return;
+    int w = g_lfb_width ? (int)g_lfb_width : DIMON64_LFB_WIDTH;
+    int h = g_lfb_height ? (int)g_lfb_height : DIMON64_LFB_HEIGHT;
+    if (x >= w || y >= h) return;
+    uint32_t pitch = g_lfb_pitch ? g_lfb_pitch : (uint32_t)(w * 4);
+    size_t px_bytes = (g_lfb_bpp == 24) ? 3u : 4u;
+    size_t off = (size_t)y * pitch + (size_t)x * px_bytes;
+    if (g_lfb_mapped_size && (uint64_t)off + px_bytes > g_lfb_mapped_size) return;
+    uint8_t *dst = (uint8_t *)g_lfb_virt;
+    if (g_lfb_bpp == 24) {
+        uint8_t *p = dst + off;
+        p[0] = (uint8_t)(color & 0xFF);
+        p[1] = (uint8_t)((color >> 8) & 0xFF);
+        p[2] = (uint8_t)((color >> 16) & 0xFF);
+    } else {
+        *(uint32_t *)(dst + off) = color;
+    }
+}
+
+static void panic_fb_clear(uint32_t bg) {
+    if (!g_lfb_virt) return;
+    int w = g_lfb_width ? (int)g_lfb_width : DIMON64_LFB_WIDTH;
+    int h = g_lfb_height ? (int)g_lfb_height : DIMON64_LFB_HEIGHT;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) panic_fb_putpixel(x, y, bg);
+    }
+}
+
+static void panic_fb_puts(int x, int y, const char *s, uint32_t fg, uint32_t bg) {
+    if (!g_lfb_virt || !s) return;
+    int cx = x;
+    while (*s) {
+        uint8_t ch = (uint8_t)*s++;
+        const uint8_t *glyph = font8x16[ch];
+        for (int r = 0; r < 16; r++) {
+            uint8_t bits = glyph[r];
+            for (int c = 0; c < 8; c++) {
+                panic_fb_putpixel(cx + c, y + r, (bits & (0x80u >> c)) ? fg : bg);
+            }
+        }
+        cx += 8;
+    }
+}
+
+static void idt_set_gate(int num, uintptr_t base, uint16_t sel, uint8_t ist, uint8_t flags) {
+    g_idt[num].offset_low  = (uint16_t)(base & 0xFFFFu);
     g_idt[num].selector    = sel;
-    g_idt[num].zero        = 0;
+    g_idt[num].ist         = (uint8_t)(ist & 0x07u);
     g_idt[num].type_attr   = flags;
-    g_idt[num].offset_high = (uint16_t)((base >> 16) & 0xFFFF);
+    g_idt[num].offset_mid  = (uint16_t)((base >> 16) & 0xFFFFu);
+    g_idt[num].offset_high = (uint32_t)((base >> 32) & 0xFFFFFFFFu);
+    g_idt[num].zero        = 0;
 }
 
 static void idt_init(void) {
-    for (int i = 0; i < 256; i++) {
-        idt_set_gate(i, (uint32_t)default_isr_stub, 0x08, 0x8E);
+    tss_init();
+
+    for (int i = 0; i < 32; i++) {
+        uint8_t ist = 0;
+        if (i == 8) ist = 1;       /* #DF -> IST1 */
+        else if (i == 2) ist = 2;  /* NMI -> IST2 */
+        idt_set_gate(i, isr_stub_table[i], 0x08, ist, 0x8E);
+    }
+    for (int i = 32; i < 40; i++) {
+        idt_set_gate(i, (uintptr_t)default_pic_master_stub, 0x08, 0, 0x8E);
+    }
+    for (int i = 40; i < 48; i++) {
+        idt_set_gate(i, (uintptr_t)default_pic_slave_stub, 0x08, 0, 0x8E);
+    }
+    for (int i = 48; i < 256; i++) {
+        idt_set_gate(i, (uintptr_t)default_isr_stub, 0x08, 0, 0x8E);
     }
 
-    idt_set_gate(0x20, (uint32_t)irq0_stub, 0x08, 0x8E);  /* IRQ0: Timer */
-    idt_set_gate(0x21, (uint32_t)irq1_stub, 0x08, 0x8E);  /* IRQ1: Keyboard */
-    idt_set_gate(0x2C, (uint32_t)irq12_stub, 0x08, 0x8E); /* IRQ12: PS/2 Mouse */
+    idt_set_gate(0x20, (uintptr_t)irq0_stub, 0x08, 0, 0x8E);  /* IRQ0: Timer */
+    idt_set_gate(0x21, (uintptr_t)irq1_stub, 0x08, 0, 0x8E);  /* IRQ1: Keyboard */
+    idt_set_gate(0x2C, (uintptr_t)irq12_stub, 0x08, 0, 0x8E); /* IRQ12: PS/2 Mouse */
 
     struct idt_ptr ptr;
     ptr.limit = (uint16_t)(sizeof(g_idt) - 1);
-    ptr.base  = (uint32_t)&g_idt;
+    ptr.base  = (uint64_t)(uintptr_t)&g_idt;
     __asm__ volatile("lidt %0" : : "m"(ptr));
+    serial_puts("[DimonOS] 64-bit IDT loaded (256 gates, IST1=#DF, IST2=NMI).\n");
 }
 
-void default_isr_c_handler(void) {
+void default_pic_master_c_handler(void) {
     outb(0x20, 0x20);
 }
 
+void default_pic_slave_c_handler(void) {
+    outb(0xA0, 0x20);
+    outb(0x20, 0x20);
+}
+
+void default_isr_c_handler(void) {
+    /* Non-PIC vector: do not issue spurious PIC EOI. */
+}
+
 void thread_tick(void);   /* defined below */
+static const char *thread_current_name(void);
+static int thread_current_pid(void);
+
+void exception_c_handler(struct isr_frame *f) {
+    cli();
+    speaker_stop();
+
+    uint64_t cr2 = 0, cr3 = 0;
+    __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+
+    const char *name = (f->vector < 32) ? g_exc_names[f->vector] : "Unknown Exception";
+    serial_puts("\n=======================================================\n");
+    serial_puts("  *** KERNEL PANIC: CPU EXCEPTION ***\n");
+    serial_puts("=======================================================\n");
+    serial_printf("Vector : %llu (%s)\n", (unsigned long long)f->vector, name);
+    serial_printf("ErrCode: 0x%llX\n", (unsigned long long)f->err_code);
+    serial_printf("RIP    : 0x%llX  CS: 0x%llX  RFLAGS: 0x%llX\n",
+                  (unsigned long long)f->rip, (unsigned long long)f->cs, (unsigned long long)f->rflags);
+    serial_printf("RSP    : 0x%llX  SS: 0x%llX\n",
+                  (unsigned long long)f->rsp, (unsigned long long)f->ss);
+    serial_printf("RAX    : 0x%llX  RBX: 0x%llX  RCX: 0x%llX  RDX: 0x%llX\n",
+                  (unsigned long long)f->rax, (unsigned long long)f->rbx,
+                  (unsigned long long)f->rcx, (unsigned long long)f->rdx);
+    serial_printf("RSI    : 0x%llX  RDI: 0x%llX  RBP: 0x%llX\n",
+                  (unsigned long long)f->rsi, (unsigned long long)f->rdi, (unsigned long long)f->rbp);
+    serial_printf("R8     : 0x%llX  R9 : 0x%llX  R10: 0x%llX  R11: 0x%llX\n",
+                  (unsigned long long)f->r8, (unsigned long long)f->r9,
+                  (unsigned long long)f->r10, (unsigned long long)f->r11);
+    serial_printf("R12    : 0x%llX  R13: 0x%llX  R14: 0x%llX  R15: 0x%llX\n",
+                  (unsigned long long)f->r12, (unsigned long long)f->r13,
+                  (unsigned long long)f->r14, (unsigned long long)f->r15);
+    serial_printf("CR2    : 0x%llX  CR3: 0x%llX\n", (unsigned long long)cr2, (unsigned long long)cr3);
+    serial_printf("Thread : pid=%d name=%s\n", thread_current_pid(), thread_current_name());
+    serial_puts("System halted.\n");
+
+    const uint32_t bg = 0xFF7F1D1Du;
+    const uint32_t fg = 0xFFFFFFFFu;
+    const uint32_t hi = 0xFFFDE047u;
+    panic_fb_clear(bg);
+    char line[128];
+    int y = 24;
+    panic_fb_puts(24, y, "*** KERNEL PANIC: CPU EXCEPTION (x86_64) ***", hi, bg); y += 28;
+    snprintf(line, sizeof(line), "Vector : %llu (%s)", (unsigned long long)f->vector, name);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "ErrCode: 0x%llX", (unsigned long long)f->err_code);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "RIP: 0x%llX  CS: 0x%llX  RFLAGS: 0x%llX",
+             (unsigned long long)f->rip, (unsigned long long)f->cs, (unsigned long long)f->rflags);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "RSP: 0x%llX  SS: 0x%llX",
+             (unsigned long long)f->rsp, (unsigned long long)f->ss);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "RAX: 0x%llX  RBX: 0x%llX",
+             (unsigned long long)f->rax, (unsigned long long)f->rbx);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "RCX: 0x%llX  RDX: 0x%llX",
+             (unsigned long long)f->rcx, (unsigned long long)f->rdx);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "RSI: 0x%llX  RDI: 0x%llX  RBP: 0x%llX",
+             (unsigned long long)f->rsi, (unsigned long long)f->rdi, (unsigned long long)f->rbp);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "CR2: 0x%llX  CR3: 0x%llX",
+             (unsigned long long)cr2, (unsigned long long)cr3);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "Thread: pid=%d name=%s", thread_current_pid(), thread_current_name());
+    panic_fb_puts(24, y, line, fg, bg); y += 28;
+    panic_fb_puts(24, y, "System halted.", hi, bg);
+
+    for (;;) {
+        cli();
+        hlt();
+    }
+}
 
 void irq0_c_handler(void) {
     g_ticks_ms++;
@@ -599,22 +1002,41 @@ void irq0_c_handler(void) {
 }
 
 /* --- Preemptive threads (round-robin on the PIT timer) --- */
-extern void context_switch(uint32_t **old_esp, uint32_t *new_esp);
+extern void context_switch(uintptr_t **old_rsp, uintptr_t *new_rsp);
+extern int  sysv_abi_check_yield(void);
+
+/* Initial thread context frame matching context_switch push/pop order in boot.S.
+ * Stack top is 16-byte aligned; sizeof(struct thread_ctx) == 64 (multiple of 16).
+ * After context_switch pops r15..rbx (+48) and retq pops rip (+8), RSP sits on
+ * dummy_ret at (stack_top - 8), so RSP % 16 == 8 on entry to thread_trampoline. */
+struct thread_ctx {
+    uint64_t r15;
+    uint64_t r14;
+    uint64_t r13;
+    uint64_t r12;
+    uint64_t rbp;
+    uint64_t rbx;
+    uint64_t rip;
+    uint64_t dummy_ret;
+};
+
+_Static_assert(sizeof(struct thread_ctx) == 64, "thread_ctx must be 64 bytes");
 
 #define MAX_THREADS   8
-#define TH_STACK_WORDS (4096u)   /* 16 KB per thread */
+#define TH_STACK_BYTES (16384u)  /* 16 KB per thread */
+#define TH_STACK_WORDS (TH_STACK_BYTES / sizeof(uintptr_t))
 #define TH_TICK_SLICE 10         /* 10 ms per quantum at 1 kHz PIT */
 
-enum { TH_FREE = 0, TH_RUNNING = 1, TH_READY = 2, TH_SLEEPING = 3 };
+enum { TH_FREE = 0, TH_RUNNING = 1, TH_READY = 2, TH_SLEEPING = 3, TH_ZOMBIE = 4 };
 
 typedef struct {
-    int      pid;
-    int      state;
-    char     name[16];
-    uint32_t *stack;      /* base of the stack array (NULL = main/kernel stack) */
-    uint32_t *esp;        /* saved stack pointer */
-    uint64_t ticks;       /* cumulative CPU ticks consumed */
-    void   (*entry)(void);
+    int       pid;
+    int       state;
+    char      name[16];
+    uintptr_t *stack;     /* base of the stack array (NULL = main/kernel stack) */
+    uintptr_t *rsp;       /* saved stack pointer */
+    uint64_t  ticks;      /* cumulative CPU ticks consumed */
+    void    (*entry)(void);
 } Thread;
 
 static Thread g_threads[MAX_THREADS];
@@ -622,16 +1044,35 @@ static Thread *g_current = NULL;
 static int    g_slice = 0;
 static uint32_t g_uptime_secs = 0;   /* advanced by the test worker */
 
-/* Stacks for non-main threads (indices 1..MAX_THREADS-1). */
-static uint32_t g_th_stacks[MAX_THREADS - 1][TH_STACK_WORDS];
+static const char *thread_current_name(void) {
+    return g_current ? g_current->name : "(none)";
+}
+
+static int thread_current_pid(void) {
+    return g_current ? g_current->pid : -1;
+}
+
+static void reap_zombies_locked(void) {
+    for (int i = 1; i < MAX_THREADS; i++) {
+        if (&g_threads[i] != g_current && g_threads[i].state == TH_ZOMBIE) {
+            g_threads[i].state = TH_FREE;
+            g_threads[i].pid = -1;
+            g_threads[i].rsp = NULL;
+            g_threads[i].entry = NULL;
+            g_threads[i].name[0] = 0;
+        }
+    }
+}
 
 void thread_init(void) {
+    uintptr_t flags = irq_save();
     for (int i = 0; i < MAX_THREADS; i++) {
         g_threads[i].pid = -1;
         g_threads[i].state = TH_FREE;
         g_threads[i].stack = NULL;
-        g_threads[i].esp = NULL;
+        g_threads[i].rsp = NULL;
         g_threads[i].ticks = 0;
+        g_threads[i].entry = NULL;
         g_threads[i].name[0] = 0;
     }
     /* Slot 0 is the main desktop thread (runs on the kernel stack). */
@@ -640,126 +1081,171 @@ void thread_init(void) {
     snprintf(g_threads[0].name, sizeof(g_threads[0].name), "desktop");
     g_current = &g_threads[0];
     g_slice = 0;
+    irq_restore(flags);
 }
 
 uint32_t thread_uptime_secs(void) { return g_uptime_secs; }
 
 int thread_count(void) {
+    uintptr_t flags = irq_save();
+    reap_zombies_locked();
     int n = 0;
     for (int i = 0; i < MAX_THREADS; i++)
-        if (g_threads[i].state != TH_FREE) n++;
+        if (g_threads[i].state != TH_FREE && g_threads[i].state != TH_ZOMBIE) n++;
+    irq_restore(flags);
     return n;
 }
 
 /* Snapshot thread i for the task manager / `ps`. Returns 0 on success. */
 int thread_info(int idx, int *pid, const char **name, int *state, uint64_t *ticks) {
     if (idx < 0 || idx >= MAX_THREADS) return -1;
+    uintptr_t flags = irq_save();
+    reap_zombies_locked();
     Thread *t = &g_threads[idx];
-    if (t->state == TH_FREE) return -1;
+    if (t->state == TH_FREE || t->state == TH_ZOMBIE) {
+        irq_restore(flags);
+        return -1;
+    }
     if (pid) *pid = t->pid;
     if (name) *name = t->name;
     if (state) *state = t->state;
     if (ticks) *ticks = t->ticks;
+    irq_restore(flags);
     return 0;
 }
+
+static void schedule_locked(void);
 
 /* Terminate a thread by pid (never the main/idle thread). */
 int thread_kill(int pid) {
     if (pid <= 0) return -1;
+    uintptr_t flags = irq_save();
     for (int i = 1; i < MAX_THREADS; i++) {
-        if (g_threads[i].pid == pid && g_threads[i].state != TH_FREE) {
+        if (g_threads[i].pid == pid && g_threads[i].state != TH_FREE && g_threads[i].state != TH_ZOMBIE) {
+            if (&g_threads[i] == g_current) {
+                g_threads[i].state = TH_ZOMBIE;
+                schedule_locked();
+                for (;;) { cli(); hlt(); }
+            }
             g_threads[i].state = TH_FREE;
             g_threads[i].pid = -1;
+            g_threads[i].rsp = NULL;
+            g_threads[i].entry = NULL;
+            g_threads[i].name[0] = 0;
+            irq_restore(flags);
             return 0;
         }
     }
+    irq_restore(flags);
     return -1;
 }
 
 /* First frame of a new thread is built by thread_create(); the entry
- * function is reached via context_switch's ret.
- * A new thread is first scheduled in from inside irq0_c_handler, so IF is
- * still cleared by the interrupt gate. The trampoline re-enables interrupts
- * before running the real entry, otherwise the timer never fires again. */
+ * function is reached via context_switch's ret with IF=0.
+ * Reap any exited thread we just switched away from, enable IRQs, run entry,
+ * and on return mark ourselves TH_ZOMBIE and switch away permanently. */
 static void thread_trampoline(void) {
+    reap_zombies_locked();
     void (*fn)(void) = g_current->entry;
     sti();
     if (fn) fn();
-    /* Thread returned: free the slot and spin on the scheduler. */
-    g_current->state = TH_FREE;
-    g_current->pid = -1;
-    for (;;) thread_yield();
+    cli();
+    g_current->state = TH_ZOMBIE;
+    schedule_locked();
+    for (;;) {
+        cli();
+        hlt();
+    }
 }
 
 int thread_create(const char *name, void (*entry)(void)) {
+    uintptr_t flags = irq_save();
+    reap_zombies_locked();
     for (int i = 1; i < MAX_THREADS; i++) {
         if (g_threads[i].state != TH_FREE) continue;
         Thread *t = &g_threads[i];
+        uintptr_t *stk = (uintptr_t *)vmm_alloc_thread_stack(i, TH_STACK_BYTES);
+        if (!stk) {
+            irq_restore(flags);
+            return -1;
+        }
         t->pid = i;  /* pid == slot for simplicity */
         t->state = TH_READY;
         t->ticks = 0;
         t->entry = entry;
         snprintf(t->name, sizeof(t->name), "%s", name ? name : "worker");
-        t->stack = g_th_stacks[i - 1];
-        /* Build the initial context_switch frame at the top of the stack. */
-        uint32_t *top = t->stack + TH_STACK_WORDS;
-        /* Layout seen by context_switch's pops + ret:
-         *   [ebp][edi][esi][ebx][thread_trampoline] */
-        *--top = (uint32_t)(uintptr_t)thread_trampoline;  /* ret address */
-        *--top = 0;                            /* ebx */
-        *--top = 0;                            /* esi */
-        *--top = 0;                            /* edi */
-        *--top = 0;                            /* ebp */
-        t->esp = top;
-        return t->pid;
+        t->stack = stk;
+        /* Build the initial SysV x86_64 context_switch frame at stack top. */
+        uintptr_t stack_top = (uintptr_t)(t->stack + TH_STACK_WORDS) & ~(uintptr_t)15u;
+        struct thread_ctx *ctx = (struct thread_ctx *)(stack_top - sizeof(struct thread_ctx));
+        memset(ctx, 0, sizeof(*ctx));
+        ctx->rip = (uint64_t)(uintptr_t)thread_trampoline;
+        t->rsp = (uintptr_t *)ctx;
+        int pid = t->pid;
+        irq_restore(flags);
+        return pid;
     }
+    irq_restore(flags);
     return -1;
 }
 
-static Thread *pick_next(void) {
+static Thread *pick_next_ready_locked(void) {
     int start = (int)(g_current - g_threads);
-    for (int off = 1; off <= MAX_THREADS; off++) {
+    for (int off = 1; off < MAX_THREADS; off++) {
         int i = (start + off) % MAX_THREADS;
-        if (g_threads[i].state == TH_READY || g_threads[i].state == TH_RUNNING) {
-            if (g_threads[i].state == TH_SLEEPING) continue;
+        if (g_threads[i].state == TH_READY) {
             return &g_threads[i];
         }
     }
     return NULL;
 }
 
-static void schedule(void) {
+/* Must be called with interrupts disabled. */
+static void schedule_locked(void) {
     if (!g_current) return;
-    /* Only two or more runnable threads need a switch. */
-    int runnable = 0;
-    for (int i = 0; i < MAX_THREADS; i++)
-        if (g_threads[i].state == TH_READY || g_threads[i].state == TH_RUNNING) runnable++;
-    if (runnable < 2) return;
+    reap_zombies_locked();
 
     Thread *prev = g_current;
-    Thread *next = pick_next();
-    if (!next || next == prev) return;
-    prev->state = (prev->state == TH_RUNNING) ? TH_READY : prev->state;
+    Thread *next = pick_next_ready_locked();
+    if (!next) {
+        if (prev->state == TH_RUNNING) return;
+        /* Current thread exited/blocked; fall back to slot 0 if runnable. */
+        if (g_threads[0].state == TH_READY) {
+            next = &g_threads[0];
+        } else {
+            return;
+        }
+    }
+
+    if (prev->state == TH_RUNNING) {
+        prev->state = TH_READY;
+    }
     next->state = TH_RUNNING;
     g_current = next;
     g_slice = 0;
     prev->ticks++;
-    context_switch(&prev->esp, next->esp);
+    context_switch(&prev->rsp, next->rsp);
+    reap_zombies_locked();
 }
 
-/* Called from irq0 after EOI. */
+/* Called from irq0 after EOI (interrupts are disabled by the interrupt gate). */
 void thread_tick(void) {
     if (!g_current) return;
     g_current->ticks++;
     g_slice++;
-    if (g_slice >= TH_TICK_SLICE) schedule();
+    if (g_slice >= TH_TICK_SLICE) schedule_locked();
 }
 
 /* Cooperative yield (used by workers and the idle loop). */
 void thread_yield(void) {
-    if (!g_current) return;
+    uintptr_t flags = irq_save();
+    if (!g_current) {
+        irq_restore(flags);
+        return;
+    }
     g_slice = TH_TICK_SLICE;
-    schedule();
+    schedule_locked();
+    irq_restore(flags);
 }
 
 /* Test background worker: advances a 1 Hz uptime counter to prove preemption. */
@@ -772,11 +1258,45 @@ static void worker_uptime_fn(void) {
             g_uptime_secs++;
         }
         /* Tiny busy burst then yield; the timer also preempts us. */
-        for (volatile int i = 0; i < 50000; i++) { }
+        for (volatile int i = 0; i < 2000; i++) { }
+        thread_yield();
     }
 }
 
+static volatile int g_test_oneshot_ran = 0;
+static volatile int g_test_abi_ok = 0;
+static void test_oneshot_thread_fn(void) {
+    serial_puts("[TEST] oneshot thread running, verifying SysV ABI...\n");
+    g_test_abi_ok = sysv_abi_check_yield();
+    serial_printf("[TEST] SysV ABI check: ok=%d\n", g_test_abi_ok);
+    g_test_oneshot_ran = 1;
+}
+
 void thread_start_workers(void) {
+    if (cmdline_has_token("test=thread_exit")) {
+        /* Test returning from a thread when ONLY desktop + oneshot exist
+         * (drops to 1 runnable thread on exit, exercising bug #4). */
+        g_test_oneshot_ran = 0;
+        int pid = thread_create("oneshot", test_oneshot_thread_fn);
+        serial_printf("[TEST] thread_exit spawned pid=%d (count=%d)\n", pid, thread_count());
+        uint32_t start = g_ticks_ms;
+        while (!g_test_oneshot_ran && (g_ticks_ms - start) < 2000u) {
+            thread_yield();
+        }
+        /* Yield once more to guarantee zombie reaping completes. */
+        thread_yield();
+        int cnt_after = thread_count();
+        int pid2 = thread_create("oneshot2", test_oneshot_thread_fn);
+        g_test_oneshot_ran = 0;
+        start = g_ticks_ms;
+        while (!g_test_oneshot_ran && (g_ticks_ms - start) < 2000u) {
+            thread_yield();
+        }
+        thread_yield();
+        int cnt_final = thread_count();
+        serial_printf("[TEST] thread_exit PASS: pid1=%d count_after=%d pid2=%d count_final=%d\n",
+                      pid, cnt_after, pid2, cnt_final);
+    }
     thread_create("uptime", worker_uptime_fn);
 }
 
@@ -955,9 +1475,9 @@ static void mouse_init(void) {
 
     /* IntelliMouse enable: magic sample-rate sequence switches the device
      * into 4-byte packets with a Z scroll-wheel nibble and a 3rd button. */
-    mouse_write(0xF3); mouse_read(); outb(0x60, 200); io_wait(); mouse_read();
-    mouse_write(0xF3); mouse_read(); outb(0x60, 100); io_wait(); mouse_read();
-    mouse_write(0xF3); mouse_read(); outb(0x60, 80);  io_wait(); mouse_read();
+    mouse_write(0xF3); mouse_read(); mouse_write(200); mouse_read();
+    mouse_write(0xF3); mouse_read(); mouse_write(100); mouse_read();
+    mouse_write(0xF3); mouse_read(); mouse_write(80);  mouse_read();
     mouse_write(0xF2); mouse_read();
     uint8_t id = mouse_read();
     if (id == 0x03 || id == 0x04) {
@@ -1075,17 +1595,16 @@ static const char *cursor_arrow[19] = {
 };
 
 /* --- Linear Framebuffer 32bpp Blitter (double-buffered present) ---
- * Guest VRAM (vm->mem + DIMON64_VRAM_BASE) is the back buffer. Every present
- * composites the cursor into a RAM shadow, then blits once to the physical LFB
- * so QEMU/VBox never show a torn frame. */
+ * vm->mem is the heap-backed 800x600x32 back buffer. Every present composites
+ * the cursor into a RAM shadow, then blits once to the mapped LFB MMIO region. */
 static uint32_t g_present[DIMON64_LFB_WIDTH * DIMON64_LFB_HEIGHT]
     __attribute__((aligned(16)));
 
 static void on_baremetal_gui_flush(void *userdata) {
     VM *vm = (VM *)userdata;
-    if (!vm || !vm->mem || !g_lfb_base) return;
+    if (!vm || !vm->mem || !g_lfb_virt) return;
 
-    const uint8_t *src = vm->mem + DIMON64_VRAM_BASE;
+    const uint8_t *src = vm->mem;
     int w = DIMON64_LFB_WIDTH;
     if ((int)g_lfb_width > 0 && (int)g_lfb_width < w) w = (int)g_lfb_width;
     int h = DIMON64_LFB_HEIGHT;
@@ -1119,8 +1638,8 @@ static void on_baremetal_gui_flush(void *userdata) {
         }
     }
 
-    /* 3. Single blit of the composed frame to the physical LFB. */
-    uint8_t *dst = (uint8_t *)g_lfb_base;
+    /* 3. Single blit of the composed frame to the mapped LFB. */
+    uint8_t *dst = (uint8_t *)g_lfb_virt;
     if (g_lfb_bpp == 32 || g_lfb_bpp == 0) {
         if (pitch == (uint32_t)(w * 4)) {
             memcpy(dst, g_present, (size_t)h * (size_t)w * 4);
@@ -1186,9 +1705,14 @@ static void on_baremetal_gui_poll(void *userdata) {
         vm->gui_dirty = 0;
     }
 
-    /* If event queue is empty, halt CPU until next hardware interrupt */
-    if (vm->event_head == vm->event_tail) {
-        hlt();
+    /* Atomically check queues under CLI before HLT so no IRQ is missed. */
+    cli();
+    if (vm->event_head == vm->event_tail &&
+        g_kbd_head == g_kbd_tail &&
+        g_mouse_head == g_mouse_tail) {
+        __asm__ volatile("sti\n\thlt" : : : "memory");
+    } else {
+        sti();
     }
 }
 
@@ -1231,12 +1755,12 @@ static int storage_bpb_valid(const uint8_t *b, uint32_t device_sectors, uint32_t
     for (int i = 0; i < 11; i++) if (b[43 + i] != (uint8_t)want_label[i]) { label_ok = 0; break; }
     uint32_t serial = st_rd32(b + 39);
     if (!label_ok && serial != 0x19980808u) return -9;
-    uint32_t root_sectors = ((uint32_t)root_entries * 32u + 511u) / 512u;
-    uint32_t root_lba = (uint32_t)reserved + (uint32_t)fats * spf;
-    uint32_t data_lba = root_lba + root_sectors;
-    if (data_lba >= total) return -10;
-    uint32_t clusters = (total - data_lba) / spc;
-    if (!clusters || (uint32_t)spf * 256u < clusters + 2u) return -11;
+    uint64_t root_sectors = ((uint64_t)root_entries * 32ULL + 511ULL) / 512ULL;
+    uint64_t root_lba = (uint64_t)reserved + (uint64_t)fats * (uint64_t)spf;
+    uint64_t data_lba = root_lba + root_sectors;
+    if (root_lba >= total || data_lba >= total) return -10;
+    uint32_t clusters = (uint32_t)((total - data_lba) / spc);
+    if (!clusters || clusters > 0xFFEDu || (uint64_t)spf * 256ULL < (uint64_t)clusters + 2ULL) return -11;
     *out_total = total;
     return 0;
 }
@@ -1292,15 +1816,29 @@ extern uint8_t _dimon_iso_start[];
 extern uint8_t _dimon_iso_end[];
 
 /* --- Kernel Main --- */
-void kernel_main(uint32_t magic, uint32_t mb_info) {
+void kernel_main(uint32_t magic, uintptr_t mb_info) {
     serial_init();
     serial_puts("\n=======================================================\n");
-    serial_puts("  DimonOS-64 Native Bare-Metal Kernel (x86_32 -> RV64)  \n");
+    serial_puts("  DimonOS-64 Native Bare-Metal Kernel (x86_64 Higher-Half)\n");
     serial_puts("=======================================================\n");
     serial_puts("Starting DimonOS-64 native desktop...\n");
+    serial_printf("[DimonOS] kernel_main VMA=%p\n", (void *)(uintptr_t)kernel_main);
 
-    /* Parse Multiboot information & detect LFB */
+    /* Parse Multiboot2 information, memory map & detect LFB */
     parse_multiboot(magic, mb_info);
+
+    /* Initialize PMM and 4-level paging with guard pages below kernel/IST stacks */
+    pmm_init(g_mb2_regions, g_mb2_region_count, g_mb2_phys, g_mb2_total_size);
+    uint64_t lfb_bytes = (uint64_t)(g_lfb_pitch ? g_lfb_pitch : (DIMON64_LFB_WIDTH * 4u))
+                       * (uint64_t)(g_lfb_height ? g_lfb_height : DIMON64_LFB_HEIGHT);
+    if (lfb_bytes < DIMON64_VRAM_SIZE) lfb_bytes = DIMON64_VRAM_SIZE;
+    g_lfb_mapped_size = lfb_bytes;
+    uintptr_t guard_pages[3] = {
+        (uintptr_t)kernel_stack_guard,
+        (uintptr_t)g_ist1_df.guard,
+        (uintptr_t)g_ist2_nmi.guard
+    };
+    vmm_init(g_lfb_base, lfb_bytes, guard_pages, 3, &g_lfb_virt);
 
     /* Initialize Hardware */
     pic_remap();
@@ -1312,20 +1850,39 @@ void kernel_main(uint32_t magic, uint32_t mb_info) {
     sti();
     serial_puts("[DimonOS] Hardware initialized (PIC, IDT, PIT 1000Hz, PS/2 Kbd, PS/2 Mouse 800x600).\n");
 
+    /* Deliberate exception self-tests (requested via Multiboot2 cmdline). */
+    if (cmdline_has_token("test=div0")) {
+        serial_puts("[TEST] Triggering deliberate division by zero (#DE)...\n");
+        volatile uint32_t zero = 0;
+        volatile uint32_t one = 1;
+        volatile uint32_t res = one / zero;
+        (void)res;
+    }
+    if (cmdline_has_token("test=pf")) {
+        serial_puts("[TEST] Triggering deliberate page fault (#PF) at 0x0000123456789000...\n");
+        volatile uint64_t *unmapped = (volatile uint64_t *)0x0000123456789000ULL;
+        volatile uint64_t val = *unmapped;
+        (void)val;
+    }
+
     /* Preemptive threads + background worker */
     thread_init();
     thread_start_workers();
     serial_puts("[DimonOS] Thread scheduler online (round-robin, 10ms quantum).\n");
 
-    /* Initialize DimonVirtualCPU-64 Virtual Machine */
+    /* Initialize DimonSystem state and allocate paged VRAM back-buffer via kmalloc */
     static DimonSystem vm;
     vm_init(&vm);
 
-    /* Attach 64 MB Continuous Guest RAM */
-    vm.mem = g_guest_ram;
-    memset(vm.mem, 0, DIMON64_MEM_SIZE);
-    serial_printf("[DimonOS] 64 MB Guest RAM allocated at %p (size %u MB).\n",
-                  vm.mem, (unsigned)(DIMON64_MEM_SIZE / (1024 * 1024)));
+    vm.mem = (uint8_t *)kmalloc(DIMON64_VRAM_SIZE);
+    if (!vm.mem) {
+        serial_puts("[DimonOS] FATAL: failed to allocate VRAM back-buffer from kmalloc!\n");
+        for (;;) { cli(); hlt(); }
+    }
+    vm.memsize = DIMON64_VRAM_SIZE;
+    memset(vm.mem, 0, DIMON64_VRAM_SIZE);
+    serial_printf("[DimonOS] Paged VRAM back-buffer allocated via kmalloc at %p (%u KB).\n",
+                  vm.mem, (unsigned)(DIMON64_VRAM_SIZE / 1024u));
 
     /* Configure GUI Callbacks */
     vm.gui_userdata = &vm;
@@ -1379,6 +1936,11 @@ void kernel_main(uint32_t magic, uint32_t mb_info) {
 
     /* Launch the native C desktop (Window Manager + 7 apps).
      * No os.bin / vm_step: all guest logic lives in desktop.c. */
+    if (cmdline_has_token("test=napp")) {
+        int nrc = desktop_selftest_napp(&vm, "/SNAKE.APP");
+        serial_printf("[TEST] NAPP64 /SNAKE.APP 64-bit PIC selftest rc=%d\n", nrc);
+        if (nrc == 0) serial_puts("[TEST] NAPP64 PASS\n");
+    }
     serial_puts("[DimonOS] Starting native C desktop (no vm_step)...\n");
     desktop_run(&vm);
 

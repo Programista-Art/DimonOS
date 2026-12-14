@@ -124,7 +124,7 @@ def main():
 
     log = qemu_log.open("w")
     proc = subprocess.Popen([
-        "qemu-system-i386", "-accel", "tcg", "-cdrom", str(iso),
+        "qemu-system-x86_64", "-accel", "tcg", "-cdrom", str(iso),
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
         "-serial", f"file:{serial}",
         "-monitor", f"unix:{monitor},server=on,wait=off", "-no-reboot",

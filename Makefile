@@ -1,9 +1,12 @@
 # DimonOS native bare-metal build
 CC      = gcc
-CFLAGS  = -std=c11 -Wall -Wextra -O2
-BM_CC   = gcc -m32
-BM_CFLAGS = -std=c11 -Wall -Wextra -O2 -ffreestanding -nostdlib -DBAREMETAL -fno-pie -fno-stack-protector -I.
-BM_LD   = ld -m elf_i386 -z noexecstack
+CFLAGS  = -std=c11 -Wall -Wextra -Werror -O2
+BM_CC   = gcc -m64
+BM_CFLAGS = -std=c11 -Wall -Wextra -Werror -Wframe-larger-than=1024 -O2 -ffreestanding -nostdlib -DBAREMETAL -mno-red-zone -mcmodel=kernel -mno-mmx -mno-sse -mno-sse2 -fno-pic -fno-pie -fno-stack-protector -I.
+BM_LD   = ld -m elf_x86_64 -z noexecstack -z max-page-size=0x1000
+APP_CC  = gcc -m64
+APP_CFLAGS = -std=c11 -Wall -Wextra -Werror -ffreestanding -nostdlib -fpie -fvisibility=hidden -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -fno-stack-protector -O2
+APP_LD  = ld -m elf_x86_64 -z noexecstack
 
 REG_BUILD ?= build/regression
 REG_DISK  = $(REG_BUILD)/test-disk.img
@@ -32,24 +35,28 @@ dimonfs_baremetal.o: dimonfs.c dimonfs.h dimon64.h
 arch/x86/ata.o: arch/x86/ata.c arch/x86/ata.h arch/x86/io.h dimon64.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/ata.c
 
-arch/x86/kernel.o: arch/x86/kernel.c arch/x86/io.h arch/x86/ata.h dimon64.h desktop.h kernel_runtime.h
+arch/x86/mm.o: arch/x86/mm.c arch/x86/mm.h arch/x86/io.h
+	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/mm.c
+
+arch/x86/kernel.o: arch/x86/kernel.c arch/x86/io.h arch/x86/ata.h arch/x86/mm.h dimon64.h desktop.h kernel_runtime.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/kernel.c
 
 arch/x86/boot.o: arch/x86/boot.S dimon-disk.img
 	$(BM_CC) -DDISK_IMAGE_PATH='"dimon-disk.img"' -c -o arch/x86/boot.o arch/x86/boot.S
 
-dimon-kernel.elf: arch/x86/boot.o arch/x86/kernel.o arch/x86/ata.o \
+dimon-kernel.elf: arch/x86/boot.o arch/x86/kernel.o arch/x86/ata.o arch/x86/mm.o \
                   desktop_baremetal.o kernel_runtime_baremetal.o dimonfs_baremetal.o arch/x86/linker.ld
 	$(BM_LD) -T arch/x86/linker.ld -nostdlib -o dimon-kernel.elf \
-	  arch/x86/boot.o arch/x86/kernel.o arch/x86/ata.o \
+	  arch/x86/boot.o arch/x86/kernel.o arch/x86/ata.o arch/x86/mm.o \
 	  desktop_baremetal.o kernel_runtime_baremetal.o dimonfs_baremetal.o
 
-# ---- Raw FAT16 disk image with native Snake app (not an ISO) ----
-build/apps/SNAKE.APP: apps/snake.c napp.h
+# ---- Raw FAT16 disk image with native 64-bit PIC Snake app (not an ISO) ----
+build/apps/SNAKE.APP: apps/snake.c apps/napp.ld napp.h tools/mknapp.py
 	mkdir -p build/apps
-	$(BM_CC) -ffreestanding -nostdlib -fno-pic -fno-stack-protector -O2 -c apps/snake.c -o build/snake_app.o
-	$(BM_LD) -Ttext=0 -e app_main --oformat binary -o build/snake_app.bin build/snake_app.o
-	python3 tools/mknapp.py build/snake_app.o build/snake_app.bin build/apps/SNAKE.APP SNAKE
+	$(APP_CC) $(APP_CFLAGS) -c apps/snake.c -o build/snake_app.o
+	$(APP_LD) -T apps/napp.ld -nostdlib -o build/snake_app.elf build/snake_app.o
+	objcopy -O binary build/snake_app.elf build/snake_app.bin
+	python3 tools/mknapp.py build/snake_app.elf build/snake_app.bin build/apps/SNAKE.APP SNAKE
 
 apps: build/apps/SNAKE.APP
 
@@ -74,13 +81,13 @@ baremetal-iso: dimon-baremetal.iso
 
 # ---- QEMU / VirtualBox ----
 qemu: dimon-baremetal.iso
-	qemu-system-i386 -cdrom dimon-baremetal.iso -boot d -m 256M -serial stdio -vga std
+	qemu-system-x86_64 -cdrom dimon-baremetal.iso -boot d -m 256M -serial stdio -vga std
 
 run-qemu-persistent: dimon-baremetal.iso dimon-disk.img
-	qemu-system-i386 -cdrom dimon-baremetal.iso -drive file=dimon-disk.img,format=raw,index=0,media=disk,file.locking=off -boot d -m 256M -serial stdio -vga std
+	qemu-system-x86_64 -cdrom dimon-baremetal.iso -drive file=dimon-disk.img,format=raw,index=0,media=disk,file.locking=off -boot d -m 256M -serial stdio -vga std
 
 kill-qemu:
-	pkill -9 -f qemu-system-i386 || true
+	pkill -9 -f qemu-system-x86_64 || true
 
 data-disk-new: dimon-mkiso apps
 	./dimon-mkiso -o $(DATA_DISK) build/apps/SNAKE.APP:SNAKE.APP
@@ -96,7 +103,7 @@ test: dimon-mkiso apps dimon-disk.img
 	python3 tests/fs_unit_test.py
 	@echo "=== FS unit tests passed ==="
 
-regression: test regression-qemu
+regression: test regression-qemu regression-selftest regression-persistent
 
 $(REG_BUILD):
 	mkdir -p $(REG_BUILD)
@@ -117,6 +124,9 @@ $(REG_BUILD)/kernel.o: arch/x86/kernel.c | $(REG_BUILD)
 $(REG_BUILD)/ata.o: arch/x86/ata.c | $(REG_BUILD)
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/ata.c
 
+$(REG_BUILD)/mm.o: arch/x86/mm.c arch/x86/mm.h | $(REG_BUILD)
+	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/mm.c
+
 $(REG_BUILD)/desktop.o: desktop.c | $(REG_BUILD)
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ desktop.c
 
@@ -126,10 +136,10 @@ $(REG_BUILD)/kernel_runtime.o: kernel_runtime.c | $(REG_BUILD)
 $(REG_BUILD)/dimonfs.o: dimonfs.c | $(REG_BUILD)
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ dimonfs.c
 
-$(REG_KERNEL): $(REG_BUILD)/boot.o $(REG_BUILD)/kernel.o $(REG_BUILD)/ata.o \
+$(REG_KERNEL): $(REG_BUILD)/boot.o $(REG_BUILD)/kernel.o $(REG_BUILD)/ata.o $(REG_BUILD)/mm.o \
                $(REG_BUILD)/desktop.o $(REG_BUILD)/kernel_runtime.o $(REG_BUILD)/dimonfs.o arch/x86/linker.ld
 	$(BM_LD) -T arch/x86/linker.ld -nostdlib -o $@ \
-	  $(REG_BUILD)/boot.o $(REG_BUILD)/kernel.o $(REG_BUILD)/ata.o \
+	  $(REG_BUILD)/boot.o $(REG_BUILD)/kernel.o $(REG_BUILD)/ata.o $(REG_BUILD)/mm.o \
 	  $(REG_BUILD)/desktop.o $(REG_BUILD)/kernel_runtime.o $(REG_BUILD)/dimonfs.o
 
 $(REG_ISO): $(REG_KERNEL) arch/x86/grub.cfg
@@ -142,6 +152,9 @@ regression-artifacts: $(REG_DISK) $(REG_ISO)
 
 regression-qemu: regression-artifacts
 	python3 tests/qemu_regression.py --build-dir $(REG_BUILD)
+
+regression-selftest: regression-artifacts
+	python3 tests/qemu_selftest.py --build-dir $(REG_BUILD) --test-pf
 
 regression-persistent: regression-artifacts
 	python3 tests/qemu_persistent_regression.py --build-dir $(REG_BUILD)
@@ -166,5 +179,5 @@ help:
 	@echo "  make run-qemu-persistent  boot ISO + IDE data disk"
 
 .PHONY: all apps disk-new baremetal baremetal-iso qemu kill-qemu run-qemu-persistent \
-        test regression regression-artifacts regression-qemu regression-persistent \
+        test regression regression-artifacts regression-qemu regression-selftest regression-persistent \
         data-disk-new data-disk-new-force data-disk-list clean help
