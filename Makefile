@@ -6,7 +6,7 @@ BM_CFLAGS = -std=c11 -Wall -Wextra -Werror -Wframe-larger-than=1024 -O2 -ffreest
 BM_LD   = ld -m elf_x86_64 -z noexecstack -z max-page-size=0x1000
 APP_CC  = gcc -m64
 APP_CFLAGS = -std=c11 -Wall -Wextra -Werror -ffreestanding -nostdlib -fpie -fvisibility=hidden -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -fno-stack-protector -O2
-APP_LD  = ld -m elf_x86_64 -z noexecstack
+APP_LD  = ld -m elf_x86_64 -z noexecstack --emit-relocs
 
 REG_BUILD ?= build/regression
 REG_DISK  = $(REG_BUILD)/test-disk.img
@@ -103,7 +103,10 @@ test: dimon-mkiso apps dimon-disk.img
 	python3 tests/fs_unit_test.py
 	@echo "=== FS unit tests passed ==="
 
-regression: test regression-qemu regression-selftest regression-persistent
+regression: test test-mknapp regression-qemu regression-selftest regression-persistent
+
+test-mknapp: apps
+	python3 tests/mknapp_test.py --build-dir $(REG_BUILD)
 
 $(REG_BUILD):
 	mkdir -p $(REG_BUILD)
@@ -179,5 +182,5 @@ help:
 	@echo "  make run-qemu-persistent  boot ISO + IDE data disk"
 
 .PHONY: all apps disk-new baremetal baremetal-iso qemu kill-qemu run-qemu-persistent \
-        test regression regression-artifacts regression-qemu regression-selftest regression-persistent \
+        test test-mknapp regression regression-artifacts regression-qemu regression-selftest regression-persistent \
         data-disk-new data-disk-new-force data-disk-list clean help
