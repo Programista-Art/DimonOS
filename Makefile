@@ -26,7 +26,7 @@ dimon-mkiso: mkiso.c dimonfs.c dimonfs.h dimon64.h
 kernel_runtime_baremetal.o: kernel_runtime.c kernel_runtime.h dimon64.h dimonfs.h font8x16.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ kernel_runtime.c
 
-desktop_baremetal.o: desktop.c desktop.h kernel_runtime.h dimon64.h dimonfs.h napp.h
+desktop_baremetal.o: desktop.c desktop.h kernel_runtime.h dimon64.h dimonfs.h napp.h arch/x86/mm.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ desktop.c
 
 dimonfs_baremetal.o: dimonfs.c dimonfs.h dimon64.h

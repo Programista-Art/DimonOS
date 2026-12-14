@@ -4,6 +4,9 @@
 #include "kernel_runtime.h"
 #include "napp.h"
 #include "dimonfs.h"
+#ifdef BAREMETAL
+#include "arch/x86/mm.h"
+#endif
 #include <stdint.h>
 #include <stddef.h>
 
@@ -2094,7 +2097,6 @@ static void handle_release(int x, int y, int btn) {
 /* ------------------------------------------------------------------ */
 /* Native NAPP64 application loader (FAT16 .APP)                       */
 /* ------------------------------------------------------------------ */
-static uint8_t g_app_region[256 * 1024] __attribute__((aligned(16)));
 static int g_app_loaded;
 static NAppMainFn g_app_main;
 static NAppKeyFn g_app_key;
@@ -2161,27 +2163,44 @@ static int napp_load_file(const char *path) {
         return -5;
     }
     uint32_t payload_sz = sz - (uint32_t)sizeof(NAppHeader);
-    if (h.image_size == 0 || h.image_size > payload_sz || h.image_size > sizeof(g_app_region)) {
+    if (h.image_size == 0 || h.image_size > payload_sz || h.image_size > NAPP_MAX_SIZE) {
         kfree(raw);
         return -5;
     }
-    if (h.entry_main >= h.image_size ||
-        h.entry_key >= h.image_size ||
-        h.entry_timer >= h.image_size ||
-        h.entry_draw >= h.image_size) {
+    /* Code+rodata reside in the first code window [0, code_bytes); data/BSS follow at 4K. */
+    uint32_t code_bytes = (h.image_size > NAPP_CODE_SIZE) ? (uint32_t)NAPP_CODE_SIZE : h.image_size;
+    if (h.entry_main >= code_bytes ||
+        h.entry_key >= code_bytes ||
+        h.entry_timer >= code_bytes ||
+        h.entry_draw >= code_bytes) {
         kfree(raw);
         return -6;
     }
 
     g_app_loaded = 0;
-    memset(g_app_region, 0, sizeof(g_app_region));
-    memcpy(g_app_region, raw + sizeof(NAppHeader), h.image_size);
+#ifdef BAREMETAL
+    uint8_t *app_base = (uint8_t *)vmm_napp_begin_load(h.image_size);
+    if (!app_base) {
+        kfree(raw);
+        return -7;
+    }
+    size_t mapped_bytes = ((size_t)h.image_size + (size_t)PAGE_SIZE - 1u) & ~(size_t)(PAGE_SIZE - 1u);
+    memset(app_base, 0, mapped_bytes);
+    memcpy(app_base, raw + sizeof(NAppHeader), h.image_size);
     kfree(raw);
+    if (vmm_napp_finish_load(code_bytes, h.image_size) != 0) {
+        vmm_napp_unload();
+        return -8;
+    }
+#else
+    kfree(raw);
+    return -7;
+#endif
 
-    g_app_main  = (NAppMainFn)(uintptr_t)(g_app_region + h.entry_main);
-    g_app_key   = (NAppKeyFn)(uintptr_t)(g_app_region + h.entry_key);
-    g_app_timer = (NAppVoidFn)(uintptr_t)(g_app_region + h.entry_timer);
-    g_app_draw  = (NAppVoidFn)(uintptr_t)(g_app_region + h.entry_draw);
+    g_app_main  = (NAppMainFn)(uintptr_t)(app_base + h.entry_main);
+    g_app_key   = (NAppKeyFn)(uintptr_t)(app_base + h.entry_key);
+    g_app_timer = (NAppVoidFn)(uintptr_t)(app_base + h.entry_timer);
+    g_app_draw  = (NAppVoidFn)(uintptr_t)(app_base + h.entry_draw);
     g_app_loaded = 1;
     AppAPI api;
     fill_api(&api);

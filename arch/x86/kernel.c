@@ -400,6 +400,7 @@ static uint32_t      g_mb2_total_size   = 0;
 
 extern uint32_t g_boot_long_mode_ok;
 extern uint32_t g_boot_efer_lo;
+extern uint32_t g_boot_nx_ok;
 
 static int cmdline_has_token(const char *tok) {
     size_t tlen = strlen(tok);
@@ -420,8 +421,8 @@ static void parse_multiboot(uint32_t magic, uintptr_t mb_addr) {
     g_lfb_base   = 0;
 
     if (g_boot_long_mode_ok) {
-        serial_printf("[DimonOS] Long mode trampoline verified: EFER=0x%X (LMA=%u)\n",
-                      g_boot_efer_lo, (g_boot_efer_lo >> 10) & 1u);
+        serial_printf("[DimonOS] Long mode trampoline verified: EFER=0x%X (LMA=%u, NXE=%u)\n",
+                      g_boot_efer_lo, (g_boot_efer_lo >> 10) & 1u, (g_boot_efer_lo >> 11) & 1u);
     }
 
     if (magic != MULTIBOOT2_BOOTLOADER_MAGIC || mb_addr == 0 || (mb_addr & 7u) != 0) {
@@ -1824,6 +1825,12 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     serial_puts("Starting DimonOS-64 native desktop...\n");
     serial_printf("[DimonOS] kernel_main VMA=%p\n", (void *)(uintptr_t)kernel_main);
 
+    if (!g_boot_nx_ok || !(g_boot_efer_lo & (1u << 11))) {
+        serial_puts("[PANIC] CPU lacks NX/XD support (CPUID 0x80000001 EDX bit 20 missing); W^X cannot be enforced.\n");
+        serial_puts("System halted.\n");
+        for (;;) { cli(); hlt(); }
+    }
+
     /* Parse Multiboot2 information, memory map & detect LFB */
     parse_multiboot(magic, mb_info);
 
@@ -1863,6 +1870,22 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
         volatile uint64_t *unmapped = (volatile uint64_t *)0x0000123456789000ULL;
         volatile uint64_t val = *unmapped;
         (void)val;
+    }
+    if (cmdline_has_token("test=wx_write")) {
+        serial_puts("[TEST] Triggering deliberate W^X write to .text (#PF expected, ErrCode=0x3)...\n");
+        volatile uint8_t *code_ptr = (volatile uint8_t *)(uintptr_t)kernel_main;
+        *code_ptr = 0x90;
+    }
+    if (cmdline_has_token("test=wx_exec")) {
+        serial_puts("[TEST] Triggering deliberate W^X exec on NX heap (#PF expected, ErrCode=0x11)...\n");
+        uint8_t *buf = (uint8_t *)kmalloc(64);
+        if (!buf) {
+            serial_puts("[TEST] FAIL: kmalloc returned NULL\n");
+            for (;;) { cli(); hlt(); }
+        }
+        buf[0] = 0xC3; /* retq */
+        void (*heap_fn)(void) = (void (*)(void))(uintptr_t)buf;
+        heap_fn();
     }
 
     /* Preemptive threads + background worker */

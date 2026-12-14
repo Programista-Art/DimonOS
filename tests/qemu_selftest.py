@@ -248,8 +248,11 @@ def run_napp_test(root, kernel_elf, grub_cfg, base_out):
     text = serial.read_text(errors="replace")
     assert "[TEST] NAPP64 /SNAKE.APP 64-bit PIC selftest rc=0" in text, text
     assert "[TEST] NAPP64 PASS" in text, text
+    assert "NAPP(code)    @ 0xFFFFC00000000000  R-X  (P=1 W=0 NX=0)" in text, text
+    assert "NAPP(data)    @ 0xFFFFC00000001000  RW-  (P=1 W=1 NX=1)" in text, text
+    assert "HHDM(ktext)   @" in text and "R--  (P=1 W=0 NX=1)" in text, text
     assert "Shutdown requested; final frame flushed." in text, text
-    print("PASS selftest napp (64-bit PIC SNAKE.APP loaded, executed, bad header rejected)")
+    print("PASS selftest napp (64-bit PIC SNAKE.APP W^X RX/RW- verified, bad header rejected)")
 
 
 def main():
@@ -284,6 +287,24 @@ def main():
                 "Vector : 14 (Page Fault (#PF))",
                 "CR2    : 0x123456789000",
                 "RIP    : 0xFFFFFFFF8",
+                "System halted.",
+            ],
+        )
+        run_panic_test(
+            root, kernel_elf, grub_cfg, out, "wx_write", "test=wx_write",
+            [
+                "Vector : 14 (Page Fault (#PF))",
+                "ErrCode: 0x3",
+                "CR2    : 0xFFFFFFFF8",
+                "System halted.",
+            ],
+        )
+        run_panic_test(
+            root, kernel_elf, grub_cfg, out, "wx_exec", "test=wx_exec",
+            [
+                "Vector : 14 (Page Fault (#PF))",
+                "ErrCode: 0x11",
+                "CR2    : 0xFFFFB",
                 "System halted.",
             ],
         )

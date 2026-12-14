@@ -166,8 +166,11 @@ void pmm_free_frame(uint64_t phys_addr) {
 uint64_t pmm_free_frames(void)  { return g_pmm_total_free; }
 uint64_t pmm_total_frames(void) { return g_pmm_total_ram; }
 
-/* ---------------- 4-Level Paging (VMM) ---------------- */
-static uint64_t g_pml4_phys = 0;
+/* ---------------- 4-Level Paging (VMM) with NX & W^X ---------------- */
+static uint64_t  g_pml4_phys = 0;
+static uintptr_t g_guard_saved[8];
+static size_t    g_guard_saved_count = 0;
+static uintptr_t g_lfb_virt_saved    = 0;
 
 static uint64_t alloc_zero_table(void) {
     uint64_t pa = pmm_alloc_frame();
@@ -215,6 +218,10 @@ static uint64_t *vmm_get_pte(uintptr_t virt, int create) {
 }
 
 int vmm_map_page(uintptr_t virt, uint64_t phys, uint64_t flags) {
+    /* Enforce W^X invariant: never map a page both writable and executable. */
+    if ((flags & PTE_WRITABLE) && !(flags & PTE_NX)) {
+        flags |= PTE_NX;
+    }
     uintptr_t irq = irq_save();
     uint64_t *pte = vmm_get_pte(virt, 1);
     if (!pte) {
@@ -237,13 +244,36 @@ void vmm_unmap_page(uintptr_t virt) {
     irq_restore(irq);
 }
 
+uint64_t vmm_query_pte(uintptr_t virt) {
+    if (!g_pml4_phys) return 0;
+    uint64_t v = (uint64_t)virt;
+    uint64_t idx4 = (v >> 39) & 0x1FFu;
+    uint64_t idx3 = (v >> 30) & 0x1FFu;
+    uint64_t idx2 = (v >> 21) & 0x1FFu;
+    uint64_t idx1 = (v >> 12) & 0x1FFu;
+
+    uint64_t *pml4 = (uint64_t *)phys_to_virt(g_pml4_phys);
+    if (!(pml4[idx4] & PTE_PRESENT)) return 0;
+    uint64_t *pdpt = (uint64_t *)phys_to_virt(pml4[idx4] & PTE_ADDR_MASK);
+    if (!(pdpt[idx3] & PTE_PRESENT)) return 0;
+    if (pdpt[idx3] & PTE_PS) return pdpt[idx3];
+    uint64_t *pd = (uint64_t *)phys_to_virt(pdpt[idx3] & PTE_ADDR_MASK);
+    if (!(pd[idx2] & PTE_PRESENT)) return 0;
+    if (pd[idx2] & PTE_PS) return pd[idx2];
+    uint64_t *pt = (uint64_t *)phys_to_virt(pd[idx2] & PTE_ADDR_MASK);
+    return pt[idx1];
+}
+
 uint64_t vmm_virt_to_phys(uintptr_t virt) {
-    uint64_t *pte = vmm_get_pte(virt, 0);
-    if (!pte || !(*pte & PTE_PRESENT)) return 0;
-    return (*pte & PTE_ADDR_MASK) | ((uint64_t)virt & (PAGE_SIZE - 1ULL));
+    uint64_t pte = vmm_query_pte(virt);
+    if (!(pte & PTE_PRESENT)) return 0;
+    return (pte & PTE_ADDR_MASK) | ((uint64_t)virt & (PAGE_SIZE - 1ULL));
 }
 
 static void vmm_map_2m(uintptr_t virt, uint64_t phys, uint64_t flags) {
+    if ((flags & PTE_WRITABLE) && !(flags & PTE_NX)) {
+        flags |= PTE_NX;
+    }
     uint64_t v = (uint64_t)virt;
     uint64_t idx4 = (v >> 39) & 0x1FFu;
     uint64_t idx3 = (v >> 30) & 0x1FFu;
@@ -258,7 +288,7 @@ static void vmm_map_2m(uintptr_t virt, uint64_t phys, uint64_t flags) {
         pdpt[idx3] = alloc_zero_table() | PTE_PRESENT | PTE_WRITABLE;
     }
     uint64_t *pd = (uint64_t *)phys_to_virt(pdpt[idx3] & PTE_ADDR_MASK);
-    pd[idx2] = (phys & ~0x1FFFFFULL) | flags | PTE_PS | PTE_PRESENT;
+    pd[idx2] = (phys & ~0x1FFFFFULL) | (flags & ~PTE_ADDR_MASK) | PTE_PS | PTE_PRESENT;
 }
 
 static int is_guard_page(uintptr_t va, const uintptr_t *guards, size_t n) {
@@ -268,7 +298,34 @@ static int is_guard_page(uintptr_t va, const uintptr_t *guards, size_t n) {
     return 0;
 }
 
-/* ---------------- Paged Kernel Heap Backend ---------------- */
+static void format_perm_str(uint64_t pte, char out[4]) {
+    if (!(pte & PTE_PRESENT)) {
+        out[0] = '-'; out[1] = '-'; out[2] = '-'; out[3] = '\0';
+        return;
+    }
+    out[0] = 'R';
+    out[1] = (pte & PTE_WRITABLE) ? 'W' : '-';
+    out[2] = (pte & PTE_NX) ? '-' : 'X';
+    out[3] = '\0';
+}
+
+static void log_region_perm(const char *label, uintptr_t va) {
+    uint64_t pte = vmm_query_pte(va);
+    char perm[4];
+    format_perm_str(pte, perm);
+    if (!(pte & PTE_PRESENT)) {
+        serial_printf("  %s @ 0x%016llX  %s  (UNMAPPED)\n",
+                      label, (unsigned long long)va, perm);
+    } else {
+        serial_printf("  %s @ 0x%016llX  %s  (P=1 W=%u NX=%u%s)\n",
+                      label, (unsigned long long)va, perm,
+                      (unsigned)((pte >> 1) & 1u),
+                      (unsigned)((pte >> 63) & 1u),
+                      (pte & PTE_PCD) ? " PCD=1" : "");
+    }
+}
+
+/* ---------------- Paged Kernel Heap Backend (RW+NX) ---------------- */
 static size_t g_heap_mapped = 0;
 
 void *vmm_heap_base(void) {
@@ -294,7 +351,7 @@ size_t vmm_heap_grow(size_t min_bytes) {
         uint64_t pa = pmm_alloc_frame();
         if (!pa) break;
         uintptr_t va = (uintptr_t)(KHEAP_VIRT_BASE + g_heap_mapped);
-        if (vmm_map_page(va, pa, PTE_WRITABLE) != 0) {
+        if (vmm_map_page(va, pa, PTE_WRITABLE | PTE_NX) != 0) {
             pmm_free_frame(pa);
             break;
         }
@@ -304,7 +361,7 @@ size_t vmm_heap_grow(size_t min_bytes) {
     return mapped_now;
 }
 
-/* ---------------- Guarded Thread Stack Allocator ---------------- */
+/* ---------------- Guarded Thread Stack Allocator (RW+NX) ---------------- */
 #define KSTACK_SLOT_STRIDE (32ULL * 1024ULL) /* 4K guard + 16K stack + 12K buffer */
 static void *g_slot_stacks[16];
 
@@ -323,7 +380,7 @@ void *vmm_alloc_thread_stack(int slot, size_t stack_bytes) {
     for (size_t i = 0; i < pages; i++) {
         uint64_t pa = pmm_alloc_frame();
         if (!pa) return NULL;
-        if (vmm_map_page(stack_base + i * PAGE_SIZE, pa, PTE_WRITABLE) != 0) {
+        if (vmm_map_page(stack_base + i * PAGE_SIZE, pa, PTE_WRITABLE | PTE_NX) != 0) {
             pmm_free_frame(pa);
             return NULL;
         }
@@ -331,10 +388,107 @@ void *vmm_alloc_thread_stack(int slot, size_t stack_bytes) {
     }
 
     g_slot_stacks[slot] = (void *)stack_base;
-    serial_printf("[VMM] Thread slot %d stack @ %p..%p (guard page unmapped @ %p)\n",
+    serial_printf("[VMM] Thread slot %d stack @ %p..%p (RW+NX, guard unmapped @ %p)\n",
                   slot, (void *)stack_base, (void *)(stack_base + pages * PAGE_SIZE),
                   (void *)guard_va);
     return (void *)stack_base;
+}
+
+/* ---------------- Dedicated W^X NAPP64 Region ----------------
+ * Step 1: vmm_napp_begin_load() maps needed pages as RW+NX for copying.
+ * Step 2: vmm_napp_finish_load() remaps code pages as RX and keeps data RW+NX.
+ * No page is ever mapped RWX at the same time. */
+#define NAPP_MAX_PAGES (NAPP_MAX_SIZE / PAGE_SIZE)
+static uint64_t g_napp_frames[NAPP_MAX_PAGES];
+static size_t   g_napp_mapped_pages = 0;
+
+void vmm_napp_unload(void) {
+    for (size_t i = 0; i < g_napp_mapped_pages; i++) {
+        vmm_unmap_page((uintptr_t)(NAPP_VIRT_BASE + i * PAGE_SIZE));
+    }
+    g_napp_mapped_pages = 0;
+}
+
+void *vmm_napp_begin_load(size_t image_size) {
+    if (image_size == 0 || image_size > NAPP_MAX_SIZE) return NULL;
+    size_t pages = (image_size + PAGE_SIZE - 1ULL) / PAGE_SIZE;
+    if (pages > NAPP_MAX_PAGES) return NULL;
+
+    /* Unmap any previously active app pages first so nothing remains executable. */
+    vmm_napp_unload();
+
+    for (size_t i = 0; i < pages; i++) {
+        if (!g_napp_frames[i]) {
+            uint64_t pa = pmm_alloc_frame();
+            if (!pa) {
+                vmm_napp_unload();
+                return NULL;
+            }
+            g_napp_frames[i] = pa;
+        }
+        uintptr_t va = (uintptr_t)(NAPP_VIRT_BASE + i * PAGE_SIZE);
+        if (vmm_map_page(va, g_napp_frames[i], PTE_WRITABLE | PTE_NX) != 0) {
+            vmm_napp_unload();
+            return NULL;
+        }
+    }
+    g_napp_mapped_pages = pages;
+    return (void *)(uintptr_t)NAPP_VIRT_BASE;
+}
+
+int vmm_napp_finish_load(size_t code_bytes, size_t image_size) {
+    if (image_size == 0 || image_size > NAPP_MAX_SIZE) return -1;
+    size_t total_pages = (image_size + PAGE_SIZE - 1ULL) / PAGE_SIZE;
+    if (total_pages > g_napp_mapped_pages) return -1;
+
+    size_t code_pages = (code_bytes + PAGE_SIZE - 1ULL) / PAGE_SIZE;
+    if (code_pages == 0) code_pages = 1;
+    if (code_pages > total_pages) code_pages = total_pages;
+
+    /* Flip code pages from RW+NX to RX (read-only + executable, never RWX). */
+    for (size_t i = 0; i < code_pages; i++) {
+        uintptr_t va = (uintptr_t)(NAPP_VIRT_BASE + i * PAGE_SIZE);
+        if (vmm_map_page(va, g_napp_frames[i], 0) != 0) return -1;
+    }
+    /* Keep remaining data/BSS pages strictly RW+NX. */
+    for (size_t i = code_pages; i < total_pages; i++) {
+        uintptr_t va = (uintptr_t)(NAPP_VIRT_BASE + i * PAGE_SIZE);
+        if (vmm_map_page(va, g_napp_frames[i], PTE_WRITABLE | PTE_NX) != 0) return -1;
+    }
+
+    serial_printf("[VMM] NAPP64 W^X armed: code=%lluB (%llu pages R-X), data=%llu pages RW-\n",
+                  (unsigned long long)code_bytes,
+                  (unsigned long long)code_pages,
+                  (unsigned long long)(total_pages - code_pages));
+    log_region_perm("NAPP(code)   ", (uintptr_t)NAPP_VIRT_BASE);
+    if (total_pages > code_pages) {
+        log_region_perm("NAPP(data)   ", (uintptr_t)(NAPP_VIRT_BASE + code_pages * PAGE_SIZE));
+    }
+    return 0;
+}
+
+void vmm_print_region_summary(void) {
+    uintptr_t txt_va  = (uintptr_t)_text_start;
+    uintptr_t ro_va   = (uintptr_t)_rodata_start;
+    uintptr_t rw_va   = (uintptr_t)_rodata_end;
+    uint64_t  txt_pa  = (uint64_t)txt_va - KERNEL_VMA_BASE;
+    uint64_t  ro_pa   = (uint64_t)ro_va  - KERNEL_VMA_BASE;
+
+    serial_printf("[VMM] Final page mapping permissions (from hardware PTEs):\n");
+    log_region_perm(".text        ", txt_va);
+    log_region_perm(".rodata      ", ro_va);
+    log_region_perm(".data+.bss   ", rw_va);
+    if (g_guard_saved_count > 0) log_region_perm("guard(kstack)", g_guard_saved[0]);
+    if (g_guard_saved_count > 1) log_region_perm("guard(IST1)  ", g_guard_saved[1]);
+    if (g_guard_saved_count > 2) log_region_perm("guard(IST2)  ", g_guard_saved[2]);
+    log_region_perm("HHDM(ktext)  ", (uintptr_t)(HHDM_VIRT_BASE + txt_pa));
+    log_region_perm("HHDM(krodata)", (uintptr_t)(HHDM_VIRT_BASE + ro_pa));
+    log_region_perm("HHDM(RAM)    ", (uintptr_t)HHDM_VIRT_BASE);
+    if (g_lfb_virt_saved) {
+        log_region_perm("LFB(MMIO)    ", g_lfb_virt_saved);
+    }
+    log_region_perm("KHEAP        ", (uintptr_t)KHEAP_VIRT_BASE);
+    log_region_perm("PML4[0]      ", (uintptr_t)0);
 }
 
 void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
@@ -343,12 +497,11 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
     g_phys_map_offset = 0; /* identity map from boot.S is active */
     g_pml4_phys = alloc_zero_table();
 
-    /* 1. Direct Physical Map (HHDM) at 0xFFFF880000000000 covering 0..4 GiB (2 MiB pages). */
-    for (uint64_t pa = 0; pa < PMM_MAX_PHYS; pa += 0x200000ULL) {
-        vmm_map_2m((uintptr_t)(HHDM_VIRT_BASE + pa), pa, PTE_WRITABLE);
+    g_guard_saved_count = guard_count < 8 ? guard_count : 8;
+    for (size_t i = 0; i < g_guard_saved_count; i++) {
+        g_guard_saved[i] = guard_pages[i] & PAGE_MASK;
     }
 
-    /* 2. Higher-Half Kernel Image mapped at 4 KiB granularity with guard pages unmapped. */
     uintptr_t kva_start = (uintptr_t)_kernel_vma_start & PAGE_MASK;
     uintptr_t kva_end   = ((uintptr_t)_kernel_vma_end + PAGE_SIZE - 1ULL) & PAGE_MASK;
     uintptr_t txt_start = (uintptr_t)_text_start;
@@ -356,21 +509,51 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
     uintptr_t ro_start  = (uintptr_t)_rodata_start;
     uintptr_t ro_end    = (uintptr_t)_rodata_end;
 
+    uint64_t txt_phys_start = (uint64_t)txt_start - KERNEL_VMA_BASE;
+    uint64_t txt_phys_end   = (uint64_t)txt_end   - KERNEL_VMA_BASE;
+    uint64_t ro_phys_start  = (uint64_t)ro_start  - KERNEL_VMA_BASE;
+    uint64_t ro_phys_end    = (uint64_t)ro_end    - KERNEL_VMA_BASE;
+
+    /* 1. Direct Physical Map (HHDM) at 0xFFFF880000000000 covering 0..4 GiB, all NX.
+     *    Any 2 MiB chunk overlapping kernel .text or .rodata physical frames is split
+     *    to 4 KiB pages with kernel .text/.rodata mapped R+NX (no writable alias!). */
+    for (uint64_t pa = 0; pa < PMM_MAX_PHYS; pa += 0x200000ULL) {
+        uint64_t chunk_end = pa + 0x200000ULL;
+        int overlaps_ro = (pa < txt_phys_end && chunk_end > txt_phys_start) ||
+                          (pa < ro_phys_end  && chunk_end > ro_phys_start);
+        if (!overlaps_ro) {
+            vmm_map_2m((uintptr_t)(HHDM_VIRT_BASE + pa), pa, PTE_WRITABLE | PTE_NX);
+        } else {
+            for (uint64_t p = pa; p < chunk_end; p += PAGE_SIZE) {
+                int is_kcode_or_ro = (p >= txt_phys_start && p < txt_phys_end) ||
+                                     (p >= ro_phys_start  && p < ro_phys_end);
+                uint64_t flags = is_kcode_or_ro ? PTE_NX : (PTE_WRITABLE | PTE_NX);
+                vmm_map_page((uintptr_t)(HHDM_VIRT_BASE + p), p, flags);
+            }
+        }
+    }
+
+    /* 2. Higher-Half Kernel Image mapped at 4 KiB granularity with strict W^X:
+     *    .text = RX, .rodata = R+NX, .data/.bss = RW+NX, guard pages = unmapped. */
     size_t unmapped_guards = 0;
     for (uintptr_t va = kva_start; va < kva_end; va += PAGE_SIZE) {
         if (is_guard_page(va, guard_pages, guard_count)) {
             unmapped_guards++;
-            continue; /* leave guard page unmapped */
+            continue;
         }
         uint64_t pa = (uint64_t)va - KERNEL_VMA_BASE;
-        uint64_t flags = PTE_WRITABLE;
-        if ((va >= txt_start && va < txt_end) || (va >= ro_start && va < ro_end)) {
-            flags = 0; /* read-only .text / .rodata */
+        uint64_t flags;
+        if (va >= txt_start && va < txt_end) {
+            flags = 0;                       /* .text: R-X (P=1, W=0, NX=0) */
+        } else if (va >= ro_start && va < ro_end) {
+            flags = PTE_NX;                  /* .rodata: R-- (P=1, W=0, NX=1) */
+        } else {
+            flags = PTE_WRITABLE | PTE_NX;   /* .data/.bss: RW- (P=1, W=1, NX=1) */
         }
         vmm_map_page(va, pa, flags);
     }
 
-    /* 3. Linear Framebuffer MMIO mapping at LFB_VIRT_BASE (uncacheable/WT). */
+    /* 3. Linear Framebuffer MMIO mapping at LFB_VIRT_BASE (RW+NX+WT/UC). */
     uintptr_t lfb_virt = 0;
     if (lfb_phys != 0 && lfb_size > 0) {
         uint64_t base_aligned = lfb_phys & PAGE_MASK;
@@ -379,13 +562,13 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
         for (uint64_t pos = 0; pos < map_bytes; pos += PAGE_SIZE) {
             vmm_map_page((uintptr_t)(LFB_VIRT_BASE + pos),
                          base_aligned + pos,
-                         PTE_WRITABLE | PTE_PWT | PTE_PCD);
+                         PTE_WRITABLE | PTE_PWT | PTE_PCD | PTE_NX);
         }
         lfb_virt = (uintptr_t)(LFB_VIRT_BASE + off);
     }
+    g_lfb_virt_saved = lfb_virt;
 
-    /* 4. Pre-map initial 4 MiB paged kernel heap at KHEAP_VIRT_BASE.
-     *    Note: KHEAP_VIRT_BASE - PAGE_SIZE is intentionally unmapped. */
+    /* 4. Pre-map initial 4 MiB paged kernel heap at KHEAP_VIRT_BASE (RW+NX). */
     g_heap_mapped = 0;
     size_t init_heap = vmm_heap_grow(4u * 1024u * 1024u);
 
@@ -395,11 +578,12 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
 
     if (out_lfb_virt) *out_lfb_virt = lfb_virt;
 
-    serial_printf("[VMM] 4-level paging active (CR3=0x%llX, PML4[0] unmapped, %llu guard pages unmapped).\n",
+    serial_printf("[VMM] 4-level paging + W^X active (CR3=0x%llX, PML4[0] unmapped, %llu guard pages unmapped).\n",
                   (unsigned long long)g_pml4_phys, (unsigned long long)unmapped_guards);
     serial_printf("[VMM] HHDM=%p LFB=%p KHEAP=%p (%u KB mapped).\n",
                   (void *)(uintptr_t)HHDM_VIRT_BASE,
                   (void *)lfb_virt,
                   (void *)(uintptr_t)KHEAP_VIRT_BASE,
                   (unsigned)(init_heap / 1024u));
+    vmm_print_region_summary();
 }
