@@ -38,11 +38,17 @@ SECTIONS {
     _kernel_vma_start = .;
 
     .text ALIGN(4K) : AT(ADDR(.text) - KERNEL_VMA) {
+        _text_start = .;
         *(.text*)
+        . = ALIGN(4K);
+        _text_end = .;
     } :text
 
     .rodata ALIGN(4K) : AT(ADDR(.rodata) - KERNEL_VMA) {
+        _rodata_start = .;
         *(.rodata*)
+        . = ALIGN(4K);
+        _rodata_end = .;
     } :rodata
 
     .data ALIGN(4K) : AT(ADDR(.data) - KERNEL_VMA) {

@@ -14,6 +14,7 @@
 
 #ifdef BAREMETAL
 #include "arch/x86/io.h"
+#include "arch/x86/mm.h"
 void *memset(void *s, int c, size_t n);
 void *memcpy(void *dest, const void *src, size_t n);
 void *memmove(void *dest, const void *src, size_t n);
@@ -78,7 +79,7 @@ void sys_gui_draw_pixel(DimonSystem *sys, int x, int y, uint32_t color32) {
             y >= sys->draw_clip_y + sys->draw_clip_h) return;
     }
     if (x < 0 || x >= DIMON64_LFB_WIDTH || y < 0 || y >= DIMON64_LFB_HEIGHT) return;
-    uint64_t addr = DIMON64_VRAM_BASE + (uint64_t)(y * DIMON64_LFB_WIDTH + x) * 4ULL;
+    uint64_t addr = (uint64_t)(y * DIMON64_LFB_WIDTH + x) * 4ULL;
     if (addr + 4 > sys->memsize) return;
     *(uint32_t *)(sys->mem + addr) = color32;
     sys->gui_dirty = 1;
@@ -101,7 +102,7 @@ void sys_gui_fill_rect(DimonSystem *sys, int x, int y, int w, int h, uint32_t co
     }
     if (x0 >= x1 || y0 >= y1) return;
     for (int cy = y0; cy < y1; cy++) {
-        uint64_t row_addr = DIMON64_VRAM_BASE + (uint64_t)(cy * DIMON64_LFB_WIDTH + x0) * 4ULL;
+        uint64_t row_addr = (uint64_t)(cy * DIMON64_LFB_WIDTH + x0) * 4ULL;
         if (row_addr + (uint64_t)(x1 - x0) * 4ULL > sys->memsize) continue;
         uint32_t *p = (uint32_t *)(sys->mem + row_addr);
         for (int cx = 0; cx < x1 - x0; cx++) p[cx] = color32;
@@ -164,10 +165,10 @@ void sys_gui_draw_string(DimonSystem *sys, int x, int y, const char *text, uint3
                          px >= sys->draw_clip_x + sys->draw_clip_w ||
                          py >= sys->draw_clip_y + sys->draw_clip_h)) continue;
                     if (bits & (0x80 >> c)) {
-                        uint64_t addr = DIMON64_VRAM_BASE + (uint64_t)(py * DIMON64_LFB_WIDTH + px) * 4ULL;
+                        uint64_t addr = (uint64_t)(py * DIMON64_LFB_WIDTH + px) * 4ULL;
                         if (addr + 4 <= sys->memsize) *(uint32_t *)(sys->mem + addr) = fg;
                     } else if (draw_bg) {
-                        uint64_t addr = DIMON64_VRAM_BASE + (uint64_t)(py * DIMON64_LFB_WIDTH + px) * 4ULL;
+                        uint64_t addr = (uint64_t)(py * DIMON64_LFB_WIDTH + px) * 4ULL;
                         if (addr + 4 <= sys->memsize) *(uint32_t *)(sys->mem + addr) = bg;
                     }
                 }
@@ -217,7 +218,7 @@ void sys_gui_blit(DimonSystem *sys, int dx, int dy, int w, int h, const void *sr
         if (y1 > sys->draw_clip_y + sys->draw_clip_h) y1 = sys->draw_clip_y + sys->draw_clip_h;
     }
     const uint32_t *s = (const uint32_t *)src;
-    uint32_t *vram = (uint32_t *)(sys->mem + DIMON64_VRAM_BASE);
+    uint32_t *vram = (uint32_t *)sys->mem;
     for (int sy = y0; sy < y1; sy++) {
         int source_y = sy - dy;
         for (int sx = x0; sx < x1; sx++) {
@@ -249,7 +250,7 @@ void sys_gui_set_context(DimonSystem *sys, int dx, int dy, int x, int y, int w, 
 void sys_init(DimonSystem *sys) {
     if (!sys) return;
     memset(sys, 0, sizeof(*sys));
-    sys->memsize = DIMON64_MEM_SIZE;
+    sys->memsize = DIMON64_VRAM_SIZE;
 #ifndef BAREMETAL
     sys->mem = (uint8_t *)calloc(1, (size_t)sys->memsize);
 #endif
@@ -341,8 +342,7 @@ int disk_sync(DimonDisk *dk) {
 
 /* ---------- kernel heap allocator ----------
  * First-fit with explicit free list, magic validation, IRQ locking, and
- * coalescing on kfree. Header precedes each block; size is usable payload. */
-#define HEAP_SIZE  (2u * 1024u * 1024u)
+ * coalescing on kfree. Backed by VMM paged heap on bare-metal. */
 #define HEAP_ALIGN 16u
 #define HEAP_MAGIC 0x444D4850u /* "DMHP" */
 
@@ -350,7 +350,10 @@ int disk_sync(DimonDisk *dk) {
 #define SIZE_MAX (~(size_t)0)
 #endif
 
-static uint8_t kernel_heap[HEAP_SIZE] __attribute__((aligned(16)));
+#ifndef BAREMETAL
+#define HOST_HEAP_SIZE (2u * 1024u * 1024u)
+static uint8_t g_host_heap[HOST_HEAP_SIZE] __attribute__((aligned(16)));
+#endif
 
 typedef struct HeapBlock {
     uint32_t magic;
@@ -362,7 +365,10 @@ typedef struct HeapBlock {
 
 _Static_assert((sizeof(HeapBlock) % HEAP_ALIGN) == 0, "HeapBlock must be 16-byte aligned");
 
-static HeapBlock *g_heap_head = NULL;
+static uint8_t   *g_heap_start = NULL;
+static size_t     g_heap_len   = 0;
+static HeapBlock *g_heap_head  = NULL;
+static HeapBlock *g_heap_tail  = NULL;
 
 static inline uintptr_t heap_lock(void) {
 #ifdef BAREMETAL
@@ -382,12 +388,52 @@ static inline void heap_unlock(uintptr_t flags) {
 
 static void heap_init_locked(void) {
     if (g_heap_head) return;
-    g_heap_head = (HeapBlock *)kernel_heap;
+#ifdef BAREMETAL
+    g_heap_start = (uint8_t *)vmm_heap_base();
+    g_heap_len   = vmm_heap_size();
+    if (g_heap_len < sizeof(HeapBlock) + HEAP_ALIGN) {
+        g_heap_len += vmm_heap_grow(4u * 1024u * 1024u);
+    }
+#else
+    g_heap_start = g_host_heap;
+    g_heap_len   = HOST_HEAP_SIZE;
+#endif
+    if (!g_heap_start || g_heap_len <= sizeof(HeapBlock)) return;
+    g_heap_head = (HeapBlock *)g_heap_start;
     g_heap_head->magic = HEAP_MAGIC;
-    g_heap_head->free = 1;
-    g_heap_head->size = HEAP_SIZE - sizeof(HeapBlock);
-    g_heap_head->next = NULL;
-    g_heap_head->prev = NULL;
+    g_heap_head->free  = 1;
+    g_heap_head->size  = g_heap_len - sizeof(HeapBlock);
+    g_heap_head->next  = NULL;
+    g_heap_head->prev  = NULL;
+    g_heap_tail = g_heap_head;
+}
+
+static int heap_expand_locked(size_t need_bytes) {
+#ifdef BAREMETAL
+    size_t want = need_bytes + sizeof(HeapBlock);
+    size_t added = vmm_heap_grow(want);
+    if (added == 0) return 0;
+    uint8_t *new_region = g_heap_start + g_heap_len;
+    g_heap_len += added;
+    if (g_heap_tail && g_heap_tail->magic == HEAP_MAGIC && g_heap_tail->free) {
+        g_heap_tail->size += added;
+    } else {
+        if (added <= sizeof(HeapBlock)) return 0;
+        HeapBlock *nb = (HeapBlock *)new_region;
+        nb->magic = HEAP_MAGIC;
+        nb->free  = 1;
+        nb->size  = added - sizeof(HeapBlock);
+        nb->next  = NULL;
+        nb->prev  = g_heap_tail;
+        if (g_heap_tail) g_heap_tail->next = nb;
+        else g_heap_head = nb;
+        g_heap_tail = nb;
+    }
+    return 1;
+#else
+    (void)need_bytes;
+    return 0;
+#endif
 }
 
 static int align_up_checked(size_t n, size_t *out) {
@@ -405,36 +451,40 @@ void *kmalloc(size_t size) {
     uintptr_t flags = heap_lock();
     heap_init_locked();
 
-    HeapBlock *b = g_heap_head;
-    while (b) {
-        if (b->magic != HEAP_MAGIC) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        HeapBlock *b = g_heap_head;
+        while (b) {
+            if (b->magic != HEAP_MAGIC) {
 #ifdef BAREMETAL
-            serial_printf("[HEAP] kmalloc: corrupted block header at %p (magic=0x%X)\n",
-                          (void *)b, b->magic);
+                serial_printf("[HEAP] kmalloc: corrupted block header at %p (magic=0x%X)\n",
+                              (void *)b, b->magic);
 #endif
-            heap_unlock(flags);
-            return NULL;
-        }
-        if (b->free && b->size >= aligned) {
-            /* Split if the remainder can hold another block header + payload. */
-            size_t remain = b->size - aligned;
-            if (remain >= sizeof(HeapBlock) + HEAP_ALIGN) {
-                HeapBlock *rest = (HeapBlock *)((uint8_t *)b + sizeof(HeapBlock) + aligned);
-                rest->magic = HEAP_MAGIC;
-                rest->free = 1;
-                rest->size = remain - sizeof(HeapBlock);
-                rest->next = b->next;
-                rest->prev = b;
-                if (b->next) b->next->prev = rest;
-                b->next = rest;
-                b->size = aligned;
+                heap_unlock(flags);
+                return NULL;
             }
-            b->free = 0;
-            void *ret = (uint8_t *)b + sizeof(HeapBlock);
-            heap_unlock(flags);
-            return ret;
+            if (b->free && b->size >= aligned) {
+                /* Split if the remainder can hold another block header + payload. */
+                size_t remain = b->size - aligned;
+                if (remain >= sizeof(HeapBlock) + HEAP_ALIGN) {
+                    HeapBlock *rest = (HeapBlock *)((uint8_t *)b + sizeof(HeapBlock) + aligned);
+                    rest->magic = HEAP_MAGIC;
+                    rest->free  = 1;
+                    rest->size  = remain - sizeof(HeapBlock);
+                    rest->next  = b->next;
+                    rest->prev  = b;
+                    if (b->next) b->next->prev = rest;
+                    else g_heap_tail = rest;
+                    b->next = rest;
+                    b->size = aligned;
+                }
+                b->free = 0;
+                void *ret = (uint8_t *)b + sizeof(HeapBlock);
+                heap_unlock(flags);
+                return ret;
+            }
+            b = b->next;
         }
-        b = b->next;
+        if (attempt == 0 && !heap_expand_locked(aligned)) break;
     }
     heap_unlock(flags);
     return NULL;
@@ -443,12 +493,14 @@ void *kmalloc(size_t size) {
 static void coalesce_locked(HeapBlock *b) {
     /* Merge with next free block. */
     if (b->next && b->next->magic == HEAP_MAGIC && b->next->free) {
+        if (b->next == g_heap_tail) g_heap_tail = b;
         b->size += sizeof(HeapBlock) + b->next->size;
         b->next = b->next->next;
         if (b->next) b->next->prev = b;
     }
     /* Merge with previous free block. */
     if (b->prev && b->prev->magic == HEAP_MAGIC && b->prev->free) {
+        if (b == g_heap_tail) g_heap_tail = b->prev;
         b->prev->size += sizeof(HeapBlock) + b->size;
         b->prev->next = b->next;
         if (b->next) b->next->prev = b->prev;
@@ -462,11 +514,11 @@ void kfree(void *ptr) {
     heap_init_locked();
 
     uint8_t *p = (uint8_t *)ptr;
-    if (p < kernel_heap + sizeof(HeapBlock) || p >= kernel_heap + HEAP_SIZE) {
+    if (!g_heap_start || p < g_heap_start + sizeof(HeapBlock) || p >= g_heap_start + g_heap_len) {
         heap_unlock(flags);
         return;
     }
-    if (((size_t)(p - kernel_heap) % HEAP_ALIGN) != 0) {
+    if (((size_t)(p - g_heap_start) % HEAP_ALIGN) != 0) {
 #ifdef BAREMETAL
         serial_printf("[HEAP] kfree: unaligned pointer %p\n", ptr);
 #endif

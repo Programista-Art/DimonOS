@@ -231,7 +231,12 @@ def main():
     if args.test_pf:
         run_panic_test(
             root, kernel_elf, grub_cfg, out, "pf", "test=pf",
-            ["Vector : 14 (Page Fault (#PF))", "CR2", "System halted."],
+            [
+                "Vector : 14 (Page Fault (#PF))",
+                "CR2    : 0x123456789000",
+                "RIP    : 0xFFFFFFFF8",
+                "System halted.",
+            ],
         )
     run_thread_exit_test(root, kernel_elf, grub_cfg, out)
     print(f"QEMU kernel selftests: PASS ({out})")

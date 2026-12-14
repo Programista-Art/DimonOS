@@ -34,16 +34,19 @@ dimonfs_baremetal.o: dimonfs.c dimonfs.h dimon64.h
 arch/x86/ata.o: arch/x86/ata.c arch/x86/ata.h arch/x86/io.h dimon64.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/ata.c
 
-arch/x86/kernel.o: arch/x86/kernel.c arch/x86/io.h arch/x86/ata.h dimon64.h desktop.h kernel_runtime.h
+arch/x86/mm.o: arch/x86/mm.c arch/x86/mm.h arch/x86/io.h
+	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/mm.c
+
+arch/x86/kernel.o: arch/x86/kernel.c arch/x86/io.h arch/x86/ata.h arch/x86/mm.h dimon64.h desktop.h kernel_runtime.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/kernel.c
 
 arch/x86/boot.o: arch/x86/boot.S dimon-disk.img
 	$(BM_CC) -DDISK_IMAGE_PATH='"dimon-disk.img"' -c -o arch/x86/boot.o arch/x86/boot.S
 
-dimon-kernel.elf: arch/x86/boot.o arch/x86/kernel.o arch/x86/ata.o \
+dimon-kernel.elf: arch/x86/boot.o arch/x86/kernel.o arch/x86/ata.o arch/x86/mm.o \
                   desktop_baremetal.o kernel_runtime_baremetal.o dimonfs_baremetal.o arch/x86/linker.ld
 	$(BM_LD) -T arch/x86/linker.ld -nostdlib -o dimon-kernel.elf \
-	  arch/x86/boot.o arch/x86/kernel.o arch/x86/ata.o \
+	  arch/x86/boot.o arch/x86/kernel.o arch/x86/ata.o arch/x86/mm.o \
 	  desktop_baremetal.o kernel_runtime_baremetal.o dimonfs_baremetal.o
 
 # ---- Raw FAT16 disk image with native Snake app (not an ISO) ----
@@ -119,6 +122,9 @@ $(REG_BUILD)/kernel.o: arch/x86/kernel.c | $(REG_BUILD)
 $(REG_BUILD)/ata.o: arch/x86/ata.c | $(REG_BUILD)
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/ata.c
 
+$(REG_BUILD)/mm.o: arch/x86/mm.c arch/x86/mm.h | $(REG_BUILD)
+	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/mm.c
+
 $(REG_BUILD)/desktop.o: desktop.c | $(REG_BUILD)
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ desktop.c
 
@@ -128,10 +134,10 @@ $(REG_BUILD)/kernel_runtime.o: kernel_runtime.c | $(REG_BUILD)
 $(REG_BUILD)/dimonfs.o: dimonfs.c | $(REG_BUILD)
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ dimonfs.c
 
-$(REG_KERNEL): $(REG_BUILD)/boot.o $(REG_BUILD)/kernel.o $(REG_BUILD)/ata.o \
+$(REG_KERNEL): $(REG_BUILD)/boot.o $(REG_BUILD)/kernel.o $(REG_BUILD)/ata.o $(REG_BUILD)/mm.o \
                $(REG_BUILD)/desktop.o $(REG_BUILD)/kernel_runtime.o $(REG_BUILD)/dimonfs.o arch/x86/linker.ld
 	$(BM_LD) -T arch/x86/linker.ld -nostdlib -o $@ \
-	  $(REG_BUILD)/boot.o $(REG_BUILD)/kernel.o $(REG_BUILD)/ata.o \
+	  $(REG_BUILD)/boot.o $(REG_BUILD)/kernel.o $(REG_BUILD)/ata.o $(REG_BUILD)/mm.o \
 	  $(REG_BUILD)/desktop.o $(REG_BUILD)/kernel_runtime.o $(REG_BUILD)/dimonfs.o
 
 $(REG_ISO): $(REG_KERNEL) arch/x86/grub.cfg
@@ -146,7 +152,7 @@ regression-qemu: regression-artifacts
 	python3 tests/qemu_regression.py --build-dir $(REG_BUILD)
 
 regression-selftest: regression-artifacts
-	python3 tests/qemu_selftest.py --build-dir $(REG_BUILD)
+	python3 tests/qemu_selftest.py --build-dir $(REG_BUILD) --test-pf
 
 regression-persistent: regression-artifacts
 	python3 tests/qemu_persistent_regression.py --build-dir $(REG_BUILD)

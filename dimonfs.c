@@ -7,6 +7,9 @@
 
 #ifndef BAREMETAL
 #include <stdio.h>
+#else
+void *kmalloc(size_t size);
+void  kfree(void *ptr);
 #endif
 
 #define ATTR_DIR 0x10u
@@ -491,13 +494,16 @@ int dimonfs_copy(DimonDisk *dk, const char *src, const char *dst) {
     free(buf);
     return rc;
 #else
-    /* The advertised disk is at most 4 MiB. Use free guest-independent RAM as a
-       bounded staging area, never silently truncating. */
-    const uint32_t staging = 0x03000000u, limit = 0x00800000u;
-    if (len > limit || (uint64_t)staging + len > dk->memsize) return DFS_ERR_TOO_LARGE;
-    uint32_t size = 0; rc = dimonfs_read(dk, src, 0, dk->mem + staging, len, &size);
-    if (rc < 0) return rc;
-    return dimonfs_write(dk, dst, dk->mem + staging, size, 1, 1);
+    /* Bare-metal: stage through kmalloc (backed by paged kernel heap). */
+    if (len > 0x00400000u) return DFS_ERR_TOO_LARGE;
+    uint8_t *buf = (uint8_t *)kmalloc(len ? len : 1u);
+    if (!buf) return DFS_ERR_NO_SPACE;
+    uint32_t size = 0;
+    rc = dimonfs_read(dk, src, 0, buf, len, &size);
+    if (rc < 0) { kfree(buf); return rc; }
+    rc = dimonfs_write(dk, dst, buf, size, 1, 1);
+    kfree(buf);
+    return rc;
 #endif
 }
 

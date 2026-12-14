@@ -210,8 +210,11 @@ g_boot_efer_lo:
 
 .section .bss
 .align 4096
+.global kernel_stack_guard
 .global kernel_stack_bottom
 .global kernel_stack_top
+kernel_stack_guard:
+    .skip 4096
 kernel_stack_bottom:
     .skip 16384
 kernel_stack_top:

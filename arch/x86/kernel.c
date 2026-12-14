@@ -3,6 +3,7 @@
 #include <stdarg.h>
 #include "io.h"
 #include "ata.h"
+#include "mm.h"
 #include "../../dimon64.h"
 #include "../../kernel_runtime.h"
 #include "../../desktop.h"
@@ -348,12 +349,19 @@ struct mb2_tag_framebuffer {
 } __attribute__((packed));
 
 /* Linear Framebuffer Global Parameters */
-static uint64_t g_lfb_base   = 0;
-static uint32_t g_lfb_pitch  = 0;
-static uint32_t g_lfb_width  = 0;
-static uint32_t g_lfb_height = 0;
-static uint8_t  g_lfb_bpp    = 0;
-static char     g_cmdline[256];
+static uint64_t  g_lfb_base   = 0;
+static uintptr_t g_lfb_virt   = 0;
+static uint32_t  g_lfb_pitch  = 0;
+static uint32_t  g_lfb_width  = 0;
+static uint32_t  g_lfb_height = 0;
+static uint8_t   g_lfb_bpp    = 0;
+static char      g_cmdline[256];
+
+/* Saved Multiboot2 memory map for PMM initialization */
+static PhysMemRegion g_mb2_regions[MM_MAX_REGIONS];
+static uint32_t      g_mb2_region_count = 0;
+static uint64_t      g_mb2_phys         = 0;
+static uint32_t      g_mb2_total_size   = 0;
 
 extern uint32_t g_boot_long_mode_ok;
 extern uint32_t g_boot_efer_lo;
@@ -399,6 +407,9 @@ static void parse_multiboot(uint32_t magic, uintptr_t mb_addr) {
         serial_printf("[WARN] Implausible Multiboot2 total_size=%u\n", total_size);
         return;
     }
+    g_mb2_phys = (uint64_t)mb_addr;
+    g_mb2_total_size = total_size;
+    g_mb2_region_count = 0;
     serial_printf("[DimonOS] Multiboot2 info at %p (total_size=%u B)\n", (const void *)base, total_size);
 
     uint32_t off = sizeof(*hdr);
@@ -432,6 +443,12 @@ static void parse_multiboot(uint32_t magic, uintptr_t mb_addr) {
                 uint32_t regions = 0;
                 for (uint32_t eoff = sizeof(*mm); eoff + mm->entry_size <= tag->size; eoff += mm->entry_size) {
                     const struct mb2_mmap_entry *e = (const struct mb2_mmap_entry *)((const uint8_t *)mm + eoff);
+                    if (g_mb2_region_count < MM_MAX_REGIONS) {
+                        g_mb2_regions[g_mb2_region_count].addr = e->addr;
+                        g_mb2_regions[g_mb2_region_count].len  = e->len;
+                        g_mb2_regions[g_mb2_region_count].type = e->type;
+                        g_mb2_region_count++;
+                    }
                     if (e->type == 1u) {
                         usable_bytes += e->len;
                         regions++;
@@ -467,10 +484,9 @@ static void parse_multiboot(uint32_t magic, uintptr_t mb_addr) {
         g_lfb_height = DIMON64_LFB_HEIGHT;
         g_lfb_bpp    = 32;
     }
+    /* Identity-mapped LFB until vmm_init() maps it at LFB_VIRT_BASE. */
+    g_lfb_virt = (uintptr_t)g_lfb_base;
 }
-
-/* --- 64 MB Continuous Guest RAM Pool --- */
-static uint8_t g_guest_ram[DIMON64_MEM_SIZE] __attribute__((aligned(4096)));
 
 /* --- PIT Timer (Channel 0 at 1000 Hz) --- */
 static volatile uint32_t g_ticks_ms = 0;
@@ -629,18 +645,24 @@ struct tss64 {
 _Static_assert(sizeof(struct tss64) == 104, "tss64 must be 104 bytes");
 
 #define IST_STACK_SIZE 16384u
-static uint8_t g_ist1_df_stack[IST_STACK_SIZE]  __attribute__((aligned(4096)));
-static uint8_t g_ist2_nmi_stack[IST_STACK_SIZE] __attribute__((aligned(4096)));
+struct guarded_ist_stack {
+    uint8_t guard[4096];
+    uint8_t stack[IST_STACK_SIZE];
+} __attribute__((aligned(4096)));
+
+static struct guarded_ist_stack g_ist1_df  __attribute__((aligned(4096)));
+static struct guarded_ist_stack g_ist2_nmi __attribute__((aligned(4096)));
 static struct tss64 g_tss __attribute__((aligned(16)));
 
 extern uint64_t gdt64_high[5];
+extern uint8_t kernel_stack_guard[];
 extern uint8_t kernel_stack_top[];
 
 static void tss_init(void) {
     memset(&g_tss, 0, sizeof(g_tss));
     g_tss.rsp0       = (uint64_t)(uintptr_t)kernel_stack_top;
-    g_tss.ist[0]     = (uint64_t)(uintptr_t)(g_ist1_df_stack + sizeof(g_ist1_df_stack));  /* IST1: #DF */
-    g_tss.ist[1]     = (uint64_t)(uintptr_t)(g_ist2_nmi_stack + sizeof(g_ist2_nmi_stack)); /* IST2: NMI */
+    g_tss.ist[0]     = (uint64_t)(uintptr_t)(g_ist1_df.stack + sizeof(g_ist1_df.stack));   /* IST1: #DF */
+    g_tss.ist[1]     = (uint64_t)(uintptr_t)(g_ist2_nmi.stack + sizeof(g_ist2_nmi.stack)); /* IST2: NMI */
     g_tss.iomap_base = (uint16_t)sizeof(struct tss64);
 
     uint64_t base  = (uint64_t)(uintptr_t)&g_tss;
@@ -733,12 +755,12 @@ static const char *const g_exc_names[32] = {
 };
 
 static void panic_fb_putpixel(int x, int y, uint32_t color) {
-    if (!g_lfb_base || x < 0 || y < 0) return;
+    if (!g_lfb_virt || x < 0 || y < 0) return;
     int w = g_lfb_width ? (int)g_lfb_width : DIMON64_LFB_WIDTH;
     int h = g_lfb_height ? (int)g_lfb_height : DIMON64_LFB_HEIGHT;
     if (x >= w || y >= h) return;
     uint32_t pitch = g_lfb_pitch ? g_lfb_pitch : (uint32_t)(w * 4);
-    uint8_t *dst = (uint8_t *)(uintptr_t)g_lfb_base;
+    uint8_t *dst = (uint8_t *)g_lfb_virt;
     if (g_lfb_bpp == 24) {
         uint8_t *p = dst + (size_t)y * pitch + (size_t)x * 3;
         p[0] = (uint8_t)(color & 0xFF);
@@ -750,7 +772,7 @@ static void panic_fb_putpixel(int x, int y, uint32_t color) {
 }
 
 static void panic_fb_clear(uint32_t bg) {
-    if (!g_lfb_base) return;
+    if (!g_lfb_virt) return;
     int w = g_lfb_width ? (int)g_lfb_width : DIMON64_LFB_WIDTH;
     int h = g_lfb_height ? (int)g_lfb_height : DIMON64_LFB_HEIGHT;
     for (int y = 0; y < h; y++) {
@@ -759,7 +781,7 @@ static void panic_fb_clear(uint32_t bg) {
 }
 
 static void panic_fb_puts(int x, int y, const char *s, uint32_t fg, uint32_t bg) {
-    if (!g_lfb_base || !s) return;
+    if (!g_lfb_virt || !s) return;
     int cx = x;
     while (*s) {
         uint8_t ch = (uint8_t)*s++;
@@ -957,9 +979,6 @@ static Thread *g_current = NULL;
 static int    g_slice = 0;
 static uint32_t g_uptime_secs = 0;   /* advanced by the test worker */
 
-/* Stacks for non-main threads (indices 1..MAX_THREADS-1), 16-byte aligned. */
-static uintptr_t g_th_stacks[MAX_THREADS - 1][TH_STACK_WORDS] __attribute__((aligned(4096)));
-
 static const char *thread_current_name(void) {
     return g_current ? g_current->name : "(none)";
 }
@@ -1080,12 +1099,17 @@ int thread_create(const char *name, void (*entry)(void)) {
     for (int i = 1; i < MAX_THREADS; i++) {
         if (g_threads[i].state != TH_FREE) continue;
         Thread *t = &g_threads[i];
+        uintptr_t *stk = (uintptr_t *)vmm_alloc_thread_stack(i, TH_STACK_BYTES);
+        if (!stk) {
+            irq_restore(flags);
+            return -1;
+        }
         t->pid = i;  /* pid == slot for simplicity */
         t->state = TH_READY;
         t->ticks = 0;
         t->entry = entry;
         snprintf(t->name, sizeof(t->name), "%s", name ? name : "worker");
-        t->stack = g_th_stacks[i - 1];
+        t->stack = stk;
         /* Build the initial SysV x86_64 context_switch frame at stack top. */
         uintptr_t stack_top = (uintptr_t)(t->stack + TH_STACK_WORDS) & ~(uintptr_t)15u;
         struct thread_ctx *ctx = (struct thread_ctx *)(stack_top - sizeof(struct thread_ctx));
@@ -1506,17 +1530,16 @@ static const char *cursor_arrow[19] = {
 };
 
 /* --- Linear Framebuffer 32bpp Blitter (double-buffered present) ---
- * Guest VRAM (vm->mem + DIMON64_VRAM_BASE) is the back buffer. Every present
- * composites the cursor into a RAM shadow, then blits once to the physical LFB
- * so QEMU/VBox never show a torn frame. */
+ * vm->mem is the heap-backed 800x600x32 back buffer. Every present composites
+ * the cursor into a RAM shadow, then blits once to the mapped LFB MMIO region. */
 static uint32_t g_present[DIMON64_LFB_WIDTH * DIMON64_LFB_HEIGHT]
     __attribute__((aligned(16)));
 
 static void on_baremetal_gui_flush(void *userdata) {
     VM *vm = (VM *)userdata;
-    if (!vm || !vm->mem || !g_lfb_base) return;
+    if (!vm || !vm->mem || !g_lfb_virt) return;
 
-    const uint8_t *src = vm->mem + DIMON64_VRAM_BASE;
+    const uint8_t *src = vm->mem;
     int w = DIMON64_LFB_WIDTH;
     if ((int)g_lfb_width > 0 && (int)g_lfb_width < w) w = (int)g_lfb_width;
     int h = DIMON64_LFB_HEIGHT;
@@ -1550,8 +1573,8 @@ static void on_baremetal_gui_flush(void *userdata) {
         }
     }
 
-    /* 3. Single blit of the composed frame to the physical LFB. */
-    uint8_t *dst = (uint8_t *)(uintptr_t)g_lfb_base;
+    /* 3. Single blit of the composed frame to the mapped LFB. */
+    uint8_t *dst = (uint8_t *)g_lfb_virt;
     if (g_lfb_bpp == 32 || g_lfb_bpp == 0) {
         if (pitch == (uint32_t)(w * 4)) {
             memcpy(dst, g_present, (size_t)h * (size_t)w * 4);
@@ -1731,8 +1754,20 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     serial_puts("Starting DimonOS-64 native desktop...\n");
     serial_printf("[DimonOS] kernel_main VMA=%p\n", (void *)(uintptr_t)kernel_main);
 
-    /* Parse Multiboot information & detect LFB */
+    /* Parse Multiboot2 information, memory map & detect LFB */
     parse_multiboot(magic, mb_info);
+
+    /* Initialize PMM and 4-level paging with guard pages below kernel/IST stacks */
+    pmm_init(g_mb2_regions, g_mb2_region_count, g_mb2_phys, g_mb2_total_size);
+    uint64_t lfb_bytes = (uint64_t)(g_lfb_pitch ? g_lfb_pitch : (DIMON64_LFB_WIDTH * 4u))
+                       * (uint64_t)(g_lfb_height ? g_lfb_height : DIMON64_LFB_HEIGHT);
+    if (lfb_bytes < DIMON64_VRAM_SIZE) lfb_bytes = DIMON64_VRAM_SIZE;
+    uintptr_t guard_pages[3] = {
+        (uintptr_t)kernel_stack_guard,
+        (uintptr_t)g_ist1_df.guard,
+        (uintptr_t)g_ist2_nmi.guard
+    };
+    vmm_init(g_lfb_base, lfb_bytes, guard_pages, 3, &g_lfb_virt);
 
     /* Initialize Hardware */
     pic_remap();
@@ -1744,7 +1779,7 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     sti();
     serial_puts("[DimonOS] Hardware initialized (PIC, IDT, PIT 1000Hz, PS/2 Kbd, PS/2 Mouse 800x600).\n");
 
-    /* Deliberate exception self-tests (requested via Multiboot cmdline). */
+    /* Deliberate exception self-tests (requested via Multiboot2 cmdline). */
     if (cmdline_has_token("test=div0")) {
         serial_puts("[TEST] Triggering deliberate division by zero (#DE)...\n");
         volatile uint32_t zero = 0;
@@ -1752,21 +1787,31 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
         volatile uint32_t res = one / zero;
         (void)res;
     }
+    if (cmdline_has_token("test=pf")) {
+        serial_puts("[TEST] Triggering deliberate page fault (#PF) at 0x0000123456789000...\n");
+        volatile uint64_t *unmapped = (volatile uint64_t *)0x0000123456789000ULL;
+        volatile uint64_t val = *unmapped;
+        (void)val;
+    }
 
     /* Preemptive threads + background worker */
     thread_init();
     thread_start_workers();
     serial_puts("[DimonOS] Thread scheduler online (round-robin, 10ms quantum).\n");
 
-    /* Initialize DimonVirtualCPU-64 Virtual Machine */
+    /* Initialize DimonSystem state and allocate paged VRAM back-buffer via kmalloc */
     static DimonSystem vm;
     vm_init(&vm);
 
-    /* Attach 64 MB Continuous Guest RAM */
-    vm.mem = g_guest_ram;
-    memset(vm.mem, 0, DIMON64_MEM_SIZE);
-    serial_printf("[DimonOS] 64 MB Guest RAM allocated at %p (size %u MB).\n",
-                  vm.mem, (unsigned)(DIMON64_MEM_SIZE / (1024 * 1024)));
+    vm.mem = (uint8_t *)kmalloc(DIMON64_VRAM_SIZE);
+    if (!vm.mem) {
+        serial_puts("[DimonOS] FATAL: failed to allocate VRAM back-buffer from kmalloc!\n");
+        for (;;) { cli(); hlt(); }
+    }
+    vm.memsize = DIMON64_VRAM_SIZE;
+    memset(vm.mem, 0, DIMON64_VRAM_SIZE);
+    serial_printf("[DimonOS] Paged VRAM back-buffer allocated via kmalloc at %p (%u KB).\n",
+                  vm.mem, (unsigned)(DIMON64_VRAM_SIZE / 1024u));
 
     /* Configure GUI Callbacks */
     vm.gui_userdata = &vm;

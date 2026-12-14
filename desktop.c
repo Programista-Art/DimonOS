@@ -93,7 +93,7 @@ static void blit_canvas(int dx, int dy, int w, int h, const uint32_t *src) {
     if (y0 < cy0) y0 = cy0;
     if (x1 > cx1) x1 = cx1;
     if (y1 > cy1) y1 = cy1;
-    uint32_t *vram = (uint32_t *)(g_vm->mem + DIMON64_VRAM_BASE);
+    uint32_t *vram = (uint32_t *)g_vm->mem;
     for (int sy = y0; sy < y1; sy++) {
         int srow = sy - dy;
         for (int sx = x0; sx < x1; sx++) {
