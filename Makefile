@@ -1,8 +1,8 @@
 # DimonOS native bare-metal build
 CC      = gcc
-CFLAGS  = -std=c11 -Wall -Wextra -O2
+CFLAGS  = -std=c11 -Wall -Wextra -Werror -O2
 BM_CC   = gcc -m32
-BM_CFLAGS = -std=c11 -Wall -Wextra -O2 -ffreestanding -nostdlib -DBAREMETAL -fno-pie -fno-stack-protector -I.
+BM_CFLAGS = -std=c11 -Wall -Wextra -Werror -Wframe-larger-than=1024 -O2 -ffreestanding -nostdlib -DBAREMETAL -fno-pie -fno-stack-protector -I.
 BM_LD   = ld -m elf_i386 -z noexecstack
 
 REG_BUILD ?= build/regression
@@ -47,7 +47,7 @@ dimon-kernel.elf: arch/x86/boot.o arch/x86/kernel.o arch/x86/ata.o \
 # ---- Raw FAT16 disk image with native Snake app (not an ISO) ----
 build/apps/SNAKE.APP: apps/snake.c napp.h
 	mkdir -p build/apps
-	$(BM_CC) -ffreestanding -nostdlib -fno-pic -fno-stack-protector -O2 -c apps/snake.c -o build/snake_app.o
+	$(BM_CC) -std=c11 -Wall -Wextra -Werror -ffreestanding -nostdlib -fno-pic -fno-stack-protector -O2 -c apps/snake.c -o build/snake_app.o
 	$(BM_LD) -Ttext=0 -e app_main --oformat binary -o build/snake_app.bin build/snake_app.o
 	python3 tools/mknapp.py build/snake_app.o build/snake_app.bin build/apps/SNAKE.APP SNAKE
 

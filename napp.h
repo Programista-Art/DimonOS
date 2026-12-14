@@ -18,6 +18,8 @@ typedef struct {
     char     name[16];
 } NAppHeader;
 
+_Static_assert(sizeof(NAppHeader) == 48, "NAppHeader must be 48 bytes");
+
 typedef struct {
     void *sys;
     void (*fill_rect)(void *sys, int x, int y, int w, int h, uint32_t color);

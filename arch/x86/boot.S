@@ -107,6 +107,82 @@ context_switch:
 .extern irq1_c_handler
 .extern irq12_c_handler
 .extern default_isr_c_handler
+.extern exception_c_handler
+
+.macro ISR_NOERR num
+.global isr\num\()_stub
+.type isr\num\()_stub, @function
+isr\num\()_stub:
+    pushl $0
+    pushl $\num
+    jmp isr_common_stub
+.endm
+
+.macro ISR_ERR num
+.global isr\num\()_stub
+.type isr\num\()_stub, @function
+isr\num\()_stub:
+    pushl $\num
+    jmp isr_common_stub
+.endm
+
+ISR_NOERR 0
+ISR_NOERR 1
+ISR_NOERR 2
+ISR_NOERR 3
+ISR_NOERR 4
+ISR_NOERR 5
+ISR_NOERR 6
+ISR_NOERR 7
+ISR_ERR   8
+ISR_NOERR 9
+ISR_ERR   10
+ISR_ERR   11
+ISR_ERR   12
+ISR_ERR   13
+ISR_ERR   14
+ISR_NOERR 15
+ISR_NOERR 16
+ISR_ERR   17
+ISR_NOERR 18
+ISR_NOERR 19
+ISR_NOERR 20
+ISR_ERR   21
+ISR_NOERR 22
+ISR_NOERR 23
+ISR_NOERR 24
+ISR_NOERR 25
+ISR_NOERR 26
+ISR_NOERR 27
+ISR_NOERR 28
+ISR_ERR   29
+ISR_ERR   30
+ISR_NOERR 31
+
+isr_common_stub:
+    pushal
+    cld
+    push %esp
+    call exception_c_handler
+    add $4, %esp
+    popal
+    add $8, %esp
+    iretl
+
+.section .rodata
+.align 4
+.global isr_stub_table
+isr_stub_table:
+    .long isr0_stub,  isr1_stub,  isr2_stub,  isr3_stub
+    .long isr4_stub,  isr5_stub,  isr6_stub,  isr7_stub
+    .long isr8_stub,  isr9_stub,  isr10_stub, isr11_stub
+    .long isr12_stub, isr13_stub, isr14_stub, isr15_stub
+    .long isr16_stub, isr17_stub, isr18_stub, isr19_stub
+    .long isr20_stub, isr21_stub, isr22_stub, isr23_stub
+    .long isr24_stub, isr25_stub, isr26_stub, isr27_stub
+    .long isr28_stub, isr29_stub, isr30_stub, isr31_stub
+
+.section .text
 
 .global irq0_stub
 .type irq0_stub, @function

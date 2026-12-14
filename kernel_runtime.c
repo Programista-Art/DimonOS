@@ -13,11 +13,13 @@
 #endif
 
 #ifdef BAREMETAL
+#include "arch/x86/io.h"
 void *memset(void *s, int c, size_t n);
 void *memcpy(void *dest, const void *src, size_t n);
 void *memmove(void *dest, const void *src, size_t n);
 size_t strlen(const char *s);
 int snprintf(char *str, size_t size, const char *format, ...);
+void serial_printf(const char *fmt, ...);
 #endif
 
 /* ---------- events ---------- */
@@ -338,71 +340,115 @@ int disk_sync(DimonDisk *dk) {
 }
 
 /* ---------- kernel heap allocator ----------
- * First-fit with explicit free list and coalescing on kfree.
- * Header precedes each block; size is the usable payload length. */
-#define HEAP_SIZE (2u * 1024u * 1024u)
+ * First-fit with explicit free list, magic validation, IRQ locking, and
+ * coalescing on kfree. Header precedes each block; size is usable payload. */
+#define HEAP_SIZE  (2u * 1024u * 1024u)
 #define HEAP_ALIGN 16u
+#define HEAP_MAGIC 0x444D4850u /* "DMHP" */
+
+#ifndef SIZE_MAX
+#define SIZE_MAX (~(size_t)0)
+#endif
 
 static uint8_t kernel_heap[HEAP_SIZE] __attribute__((aligned(16)));
 
 typedef struct HeapBlock {
-    size_t size;            /* usable payload bytes */
-    struct HeapBlock *next; /* next block in address order (NULL = end) */
+    uint32_t magic;
+    uint32_t free;
+    size_t   size;            /* usable payload bytes */
+    struct HeapBlock *next;   /* next block in address order (NULL = end) */
     struct HeapBlock *prev;
-    int     free;
-} HeapBlock;
+} __attribute__((aligned(16))) HeapBlock;
+
+_Static_assert((sizeof(HeapBlock) % HEAP_ALIGN) == 0, "HeapBlock must be 16-byte aligned");
 
 static HeapBlock *g_heap_head = NULL;
 
-static void heap_init(void) {
+static inline uintptr_t heap_lock(void) {
+#ifdef BAREMETAL
+    return irq_save();
+#else
+    return 0;
+#endif
+}
+
+static inline void heap_unlock(uintptr_t flags) {
+#ifdef BAREMETAL
+    irq_restore(flags);
+#else
+    (void)flags;
+#endif
+}
+
+static void heap_init_locked(void) {
     if (g_heap_head) return;
     g_heap_head = (HeapBlock *)kernel_heap;
+    g_heap_head->magic = HEAP_MAGIC;
+    g_heap_head->free = 1;
     g_heap_head->size = HEAP_SIZE - sizeof(HeapBlock);
     g_heap_head->next = NULL;
     g_heap_head->prev = NULL;
-    g_heap_head->free = 1;
 }
 
-static size_t align_up(size_t n) {
-    return (n + (HEAP_ALIGN - 1)) & ~(size_t)(HEAP_ALIGN - 1);
+static int align_up_checked(size_t n, size_t *out) {
+    if (n == 0 || n > SIZE_MAX - (HEAP_ALIGN - 1)) return 0;
+    size_t aligned = (n + (HEAP_ALIGN - 1)) & ~(size_t)(HEAP_ALIGN - 1);
+    if (aligned == 0) return 0;
+    *out = aligned;
+    return 1;
 }
 
 void *kmalloc(size_t size) {
-    if (size == 0) return NULL;
-    heap_init();
-    size = align_up(size);
+    size_t aligned = 0;
+    if (!align_up_checked(size, &aligned)) return NULL;
+
+    uintptr_t flags = heap_lock();
+    heap_init_locked();
+
     HeapBlock *b = g_heap_head;
     while (b) {
-        if (b->free && b->size >= size) {
+        if (b->magic != HEAP_MAGIC) {
+#ifdef BAREMETAL
+            serial_printf("[HEAP] kmalloc: corrupted block header at %p (magic=0x%X)\n",
+                          (void *)b, b->magic);
+#endif
+            heap_unlock(flags);
+            return NULL;
+        }
+        if (b->free && b->size >= aligned) {
             /* Split if the remainder can hold another block header + payload. */
-            size_t remain = b->size - size;
+            size_t remain = b->size - aligned;
             if (remain >= sizeof(HeapBlock) + HEAP_ALIGN) {
-                HeapBlock *rest = (HeapBlock *)((uint8_t *)b + sizeof(HeapBlock) + size);
-                rest->size = remain - sizeof(HeapBlock);
+                HeapBlock *rest = (HeapBlock *)((uint8_t *)b + sizeof(HeapBlock) + aligned);
+                rest->magic = HEAP_MAGIC;
                 rest->free = 1;
+                rest->size = remain - sizeof(HeapBlock);
                 rest->next = b->next;
                 rest->prev = b;
                 if (b->next) b->next->prev = rest;
                 b->next = rest;
-                b->size = size;
+                b->size = aligned;
             }
             b->free = 0;
-            return (uint8_t *)b + sizeof(HeapBlock);
+            void *ret = (uint8_t *)b + sizeof(HeapBlock);
+            heap_unlock(flags);
+            return ret;
         }
         b = b->next;
     }
+    heap_unlock(flags);
     return NULL;
 }
 
-static void coalesce(HeapBlock *b) {
+static void coalesce_locked(HeapBlock *b) {
     /* Merge with next free block. */
-    if (b->next && b->next->free) {
+    if (b->next && b->next->magic == HEAP_MAGIC && b->next->free) {
         b->size += sizeof(HeapBlock) + b->next->size;
         b->next = b->next->next;
         if (b->next) b->next->prev = b;
     }
     /* Merge with previous free block. */
-    if (b->prev && b->prev->free) {
+    if (b->prev && b->prev->magic == HEAP_MAGIC && b->prev->free) {
         b->prev->size += sizeof(HeapBlock) + b->size;
         b->prev->next = b->next;
         if (b->next) b->next->prev = b->prev;
@@ -411,11 +457,36 @@ static void coalesce(HeapBlock *b) {
 
 void kfree(void *ptr) {
     if (!ptr) return;
-    heap_init();
+
+    uintptr_t flags = heap_lock();
+    heap_init_locked();
+
     uint8_t *p = (uint8_t *)ptr;
-    if (p < kernel_heap + sizeof(HeapBlock) || p >= kernel_heap + HEAP_SIZE) return;
+    if (p < kernel_heap + sizeof(HeapBlock) || p >= kernel_heap + HEAP_SIZE) {
+        heap_unlock(flags);
+        return;
+    }
+    if (((size_t)(p - kernel_heap) % HEAP_ALIGN) != 0) {
+#ifdef BAREMETAL
+        serial_printf("[HEAP] kfree: unaligned pointer %p\n", ptr);
+#endif
+        heap_unlock(flags);
+        return;
+    }
+
     HeapBlock *b = (HeapBlock *)(p - sizeof(HeapBlock));
-    if (b->free) return; /* double free guard */
+    if (b->magic != HEAP_MAGIC) {
+#ifdef BAREMETAL
+        serial_printf("[HEAP] kfree: bad magic 0x%X at %p\n", b->magic, ptr);
+#endif
+        heap_unlock(flags);
+        return;
+    }
+    if (b->free) {
+        heap_unlock(flags);
+        return; /* double free guard */
+    }
     b->free = 1;
-    coalesce(b);
+    coalesce_locked(b);
+    heap_unlock(flags);
 }

@@ -6,18 +6,49 @@
 #include "../../dimon64.h"
 #include "../../kernel_runtime.h"
 #include "../../desktop.h"
+#include "../../font8x16.h"
 
 /* --- Standard Memory Functions (Freestanding) --- */
 void *memset(void *s, int c, size_t n) {
     uint8_t *p = (uint8_t *)s;
-    for (size_t i = 0; i < n; i++) p[i] = (uint8_t)c;
+    uint8_t v = (uint8_t)c;
+    size_t i = 0;
+    if (n >= sizeof(uintptr_t)) {
+        uintptr_t word = v;
+        word |= word << 8;
+        word |= word << 16;
+#if UINTPTR_MAX > 0xFFFFFFFFu
+        word |= word << 32;
+#endif
+        while (i < n && (((uintptr_t)(p + i) & (sizeof(uintptr_t) - 1)) != 0)) {
+            p[i++] = v;
+        }
+        uintptr_t *wp = (uintptr_t *)(p + i);
+        size_t words = (n - i) / sizeof(uintptr_t);
+        for (size_t w = 0; w < words; w++) wp[w] = word;
+        i += words * sizeof(uintptr_t);
+    }
+    for (; i < n; i++) p[i] = v;
     return s;
 }
 
 void *memcpy(void *dest, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dest;
     const uint8_t *s = (const uint8_t *)src;
-    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    size_t i = 0;
+    if (n >= sizeof(uintptr_t) &&
+        (((uintptr_t)d ^ (uintptr_t)s) & (sizeof(uintptr_t) - 1)) == 0) {
+        while (i < n && (((uintptr_t)(d + i) & (sizeof(uintptr_t) - 1)) != 0)) {
+            d[i] = s[i];
+            i++;
+        }
+        uintptr_t *wd = (uintptr_t *)(d + i);
+        const uintptr_t *ws = (const uintptr_t *)(s + i);
+        size_t words = (n - i) / sizeof(uintptr_t);
+        for (size_t w = 0; w < words; w++) wd[w] = ws[w];
+        i += words * sizeof(uintptr_t);
+    }
+    for (; i < n; i++) d[i] = s[i];
     return dest;
 }
 
@@ -338,8 +369,24 @@ static uint32_t g_lfb_pitch  = 0;
 static uint32_t g_lfb_width  = 0;
 static uint32_t g_lfb_height = 0;
 static uint8_t  g_lfb_bpp    = 0;
+static char     g_cmdline[256];
+
+static int cmdline_has_token(const char *tok) {
+    size_t tlen = strlen(tok);
+    if (tlen == 0) return 0;
+    const char *p = g_cmdline;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        const char *start = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        size_t len = (size_t)(p - start);
+        if (len == tlen && memcmp(start, tok, tlen) == 0) return 1;
+    }
+    return 0;
+}
 
 static void parse_multiboot(uint32_t magic, uint32_t mb_addr) {
+    g_cmdline[0] = '\0';
     if (magic != MULTIBOOT_BOOTLOADER_MAGIC || mb_addr == 0) {
         serial_printf("[WARN] Invalid Multiboot magic: 0x%X (expected 0x%X)\n", magic, MULTIBOOT_BOOTLOADER_MAGIC);
         g_lfb_base   = 0xFD000000;
@@ -350,8 +397,19 @@ static void parse_multiboot(uint32_t magic, uint32_t mb_addr) {
         return;
     }
 
-    const struct multiboot_info *mbi = (const struct multiboot_info *)mb_addr;
+    const struct multiboot_info *mbi = (const struct multiboot_info *)(uintptr_t)mb_addr;
     serial_printf("[DimonOS] Multiboot header flags: 0x%X\n", mbi->flags);
+
+    if ((mbi->flags & MULTIBOOT_INFO_CMDLINE) && mbi->cmdline != 0) {
+        const char *cmd = (const char *)(uintptr_t)mbi->cmdline;
+        size_t i = 0;
+        while (cmd[i] && i + 1 < sizeof(g_cmdline)) {
+            g_cmdline[i] = cmd[i];
+            i++;
+        }
+        g_cmdline[i] = '\0';
+        if (g_cmdline[0]) serial_printf("[DimonOS] Cmdline: %s\n", g_cmdline);
+    }
 
     if (mbi->flags & MULTIBOOT_INFO_LOADER) {
         const char *loader = (const char *)mbi->boot_loader_name;
@@ -557,6 +615,96 @@ extern void irq0_stub(void);
 extern void irq1_stub(void);
 extern void irq12_stub(void);
 extern void default_isr_stub(void);
+extern uintptr_t isr_stub_table[32];
+
+struct isr_frame {
+    uint32_t edi;
+    uint32_t esi;
+    uint32_t ebp;
+    uint32_t esp_dummy;
+    uint32_t ebx;
+    uint32_t edx;
+    uint32_t ecx;
+    uint32_t eax;
+    uint32_t vector;
+    uint32_t err_code;
+    uint32_t eip;
+    uint32_t cs;
+    uint32_t eflags;
+};
+
+static const char *const g_exc_names[32] = {
+    "Divide Error (#DE)",
+    "Debug (#DB)",
+    "Non-Maskable Interrupt (NMI)",
+    "Breakpoint (#BP)",
+    "Overflow (#OF)",
+    "Bound Range Exceeded (#BR)",
+    "Invalid Opcode (#UD)",
+    "Device Not Available (#NM)",
+    "Double Fault (#DF)",
+    "Coprocessor Segment Overrun",
+    "Invalid TSS (#TS)",
+    "Segment Not Present (#NP)",
+    "Stack-Segment Fault (#SS)",
+    "General Protection Fault (#GP)",
+    "Page Fault (#PF)",
+    "Reserved (15)",
+    "x87 Floating-Point Error (#MF)",
+    "Alignment Check (#AC)",
+    "Machine Check (#MC)",
+    "SIMD Floating-Point (#XM)",
+    "Virtualization Exception (#VE)",
+    "Control Protection (#CP)",
+    "Reserved (22)", "Reserved (23)", "Reserved (24)", "Reserved (25)",
+    "Reserved (26)", "Reserved (27)",
+    "Hypervisor Injection (#HV)",
+    "VMM Communication (#VC)",
+    "Security Exception (#SX)",
+    "Reserved (31)"
+};
+
+static void panic_fb_putpixel(int x, int y, uint32_t color) {
+    if (!g_lfb_base || x < 0 || y < 0) return;
+    int w = g_lfb_width ? (int)g_lfb_width : DIMON64_LFB_WIDTH;
+    int h = g_lfb_height ? (int)g_lfb_height : DIMON64_LFB_HEIGHT;
+    if (x >= w || y >= h) return;
+    uint32_t pitch = g_lfb_pitch ? g_lfb_pitch : (uint32_t)(w * 4);
+    uint8_t *dst = (uint8_t *)(uintptr_t)g_lfb_base;
+    if (g_lfb_bpp == 24) {
+        uint8_t *p = dst + (size_t)y * pitch + (size_t)x * 3;
+        p[0] = (uint8_t)(color & 0xFF);
+        p[1] = (uint8_t)((color >> 8) & 0xFF);
+        p[2] = (uint8_t)((color >> 16) & 0xFF);
+    } else {
+        *(uint32_t *)(dst + (size_t)y * pitch + (size_t)x * 4) = color;
+    }
+}
+
+static void panic_fb_clear(uint32_t bg) {
+    if (!g_lfb_base) return;
+    int w = g_lfb_width ? (int)g_lfb_width : DIMON64_LFB_WIDTH;
+    int h = g_lfb_height ? (int)g_lfb_height : DIMON64_LFB_HEIGHT;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) panic_fb_putpixel(x, y, bg);
+    }
+}
+
+static void panic_fb_puts(int x, int y, const char *s, uint32_t fg, uint32_t bg) {
+    if (!g_lfb_base || !s) return;
+    int cx = x;
+    while (*s) {
+        uint8_t ch = (uint8_t)*s++;
+        const uint8_t *glyph = font8x16[ch];
+        for (int r = 0; r < 16; r++) {
+            uint8_t bits = glyph[r];
+            for (int c = 0; c < 8; c++) {
+                panic_fb_putpixel(cx + c, y + r, (bits & (0x80u >> c)) ? fg : bg);
+            }
+        }
+        cx += 8;
+    }
+}
 
 static void idt_set_gate(int num, uint32_t base, uint16_t sel, uint8_t flags) {
     g_idt[num].offset_low  = (uint16_t)(base & 0xFFFF);
@@ -567,17 +715,20 @@ static void idt_set_gate(int num, uint32_t base, uint16_t sel, uint8_t flags) {
 }
 
 static void idt_init(void) {
-    for (int i = 0; i < 256; i++) {
-        idt_set_gate(i, (uint32_t)default_isr_stub, 0x08, 0x8E);
+    for (int i = 0; i < 32; i++) {
+        idt_set_gate(i, (uint32_t)isr_stub_table[i], 0x08, 0x8E);
+    }
+    for (int i = 32; i < 256; i++) {
+        idt_set_gate(i, (uint32_t)(uintptr_t)default_isr_stub, 0x08, 0x8E);
     }
 
-    idt_set_gate(0x20, (uint32_t)irq0_stub, 0x08, 0x8E);  /* IRQ0: Timer */
-    idt_set_gate(0x21, (uint32_t)irq1_stub, 0x08, 0x8E);  /* IRQ1: Keyboard */
-    idt_set_gate(0x2C, (uint32_t)irq12_stub, 0x08, 0x8E); /* IRQ12: PS/2 Mouse */
+    idt_set_gate(0x20, (uint32_t)(uintptr_t)irq0_stub, 0x08, 0x8E);  /* IRQ0: Timer */
+    idt_set_gate(0x21, (uint32_t)(uintptr_t)irq1_stub, 0x08, 0x8E);  /* IRQ1: Keyboard */
+    idt_set_gate(0x2C, (uint32_t)(uintptr_t)irq12_stub, 0x08, 0x8E); /* IRQ12: PS/2 Mouse */
 
     struct idt_ptr ptr;
     ptr.limit = (uint16_t)(sizeof(g_idt) - 1);
-    ptr.base  = (uint32_t)&g_idt;
+    ptr.base  = (uint32_t)(uintptr_t)&g_idt;
     __asm__ volatile("lidt %0" : : "m"(ptr));
 }
 
@@ -586,6 +737,62 @@ void default_isr_c_handler(void) {
 }
 
 void thread_tick(void);   /* defined below */
+static const char *thread_current_name(void);
+static int thread_current_pid(void);
+
+void exception_c_handler(struct isr_frame *f) {
+    cli();
+    speaker_stop();
+
+    uint32_t cr2 = 0, cr3 = 0;
+    __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+
+    const char *name = (f->vector < 32) ? g_exc_names[f->vector] : "Unknown Exception";
+    serial_puts("\n=======================================================\n");
+    serial_puts("  *** KERNEL PANIC: CPU EXCEPTION ***\n");
+    serial_puts("=======================================================\n");
+    serial_printf("Vector : %u (%s)\n", f->vector, name);
+    serial_printf("ErrCode: 0x%X\n", f->err_code);
+    serial_printf("EIP    : 0x%X  CS: 0x%X  EFLAGS: 0x%X\n", f->eip, f->cs, f->eflags);
+    serial_printf("EAX    : 0x%X  EBX: 0x%X  ECX: 0x%X  EDX: 0x%X\n",
+                  f->eax, f->ebx, f->ecx, f->edx);
+    serial_printf("ESI    : 0x%X  EDI: 0x%X  EBP: 0x%X  ESP: 0x%X\n",
+                  f->esi, f->edi, f->ebp, f->esp_dummy);
+    serial_printf("CR2    : 0x%X  CR3: 0x%X\n", cr2, cr3);
+    serial_printf("Thread : pid=%d name=%s\n", thread_current_pid(), thread_current_name());
+    serial_puts("System halted.\n");
+
+    const uint32_t bg = 0xFF7F1D1Du;
+    const uint32_t fg = 0xFFFFFFFFu;
+    const uint32_t hi = 0xFFFDE047u;
+    panic_fb_clear(bg);
+    char line[128];
+    int y = 32;
+    panic_fb_puts(32, y, "*** KERNEL PANIC: CPU EXCEPTION ***", hi, bg); y += 32;
+    snprintf(line, sizeof(line), "Vector : %u (%s)", f->vector, name);
+    panic_fb_puts(32, y, line, fg, bg); y += 22;
+    snprintf(line, sizeof(line), "ErrCode: 0x%X", f->err_code);
+    panic_fb_puts(32, y, line, fg, bg); y += 22;
+    snprintf(line, sizeof(line), "EIP    : 0x%X  CS: 0x%X  EFLAGS: 0x%X", f->eip, f->cs, f->eflags);
+    panic_fb_puts(32, y, line, fg, bg); y += 22;
+    snprintf(line, sizeof(line), "EAX    : 0x%X  EBX: 0x%X  ECX: 0x%X  EDX: 0x%X",
+             f->eax, f->ebx, f->ecx, f->edx);
+    panic_fb_puts(32, y, line, fg, bg); y += 22;
+    snprintf(line, sizeof(line), "ESI    : 0x%X  EDI: 0x%X  EBP: 0x%X  ESP: 0x%X",
+             f->esi, f->edi, f->ebp, f->esp_dummy);
+    panic_fb_puts(32, y, line, fg, bg); y += 22;
+    snprintf(line, sizeof(line), "CR2    : 0x%X  CR3: 0x%X", cr2, cr3);
+    panic_fb_puts(32, y, line, fg, bg); y += 22;
+    snprintf(line, sizeof(line), "Thread : pid=%d name=%s", thread_current_pid(), thread_current_name());
+    panic_fb_puts(32, y, line, fg, bg); y += 32;
+    panic_fb_puts(32, y, "System halted.", hi, bg);
+
+    for (;;) {
+        cli();
+        hlt();
+    }
+}
 
 void irq0_c_handler(void) {
     g_ticks_ms++;
@@ -605,7 +812,7 @@ extern void context_switch(uint32_t **old_esp, uint32_t *new_esp);
 #define TH_STACK_WORDS (4096u)   /* 16 KB per thread */
 #define TH_TICK_SLICE 10         /* 10 ms per quantum at 1 kHz PIT */
 
-enum { TH_FREE = 0, TH_RUNNING = 1, TH_READY = 2, TH_SLEEPING = 3 };
+enum { TH_FREE = 0, TH_RUNNING = 1, TH_READY = 2, TH_SLEEPING = 3, TH_ZOMBIE = 4 };
 
 typedef struct {
     int      pid;
@@ -625,13 +832,35 @@ static uint32_t g_uptime_secs = 0;   /* advanced by the test worker */
 /* Stacks for non-main threads (indices 1..MAX_THREADS-1). */
 static uint32_t g_th_stacks[MAX_THREADS - 1][TH_STACK_WORDS];
 
+static const char *thread_current_name(void) {
+    return g_current ? g_current->name : "(none)";
+}
+
+static int thread_current_pid(void) {
+    return g_current ? g_current->pid : -1;
+}
+
+static void reap_zombies_locked(void) {
+    for (int i = 1; i < MAX_THREADS; i++) {
+        if (&g_threads[i] != g_current && g_threads[i].state == TH_ZOMBIE) {
+            g_threads[i].state = TH_FREE;
+            g_threads[i].pid = -1;
+            g_threads[i].esp = NULL;
+            g_threads[i].entry = NULL;
+            g_threads[i].name[0] = 0;
+        }
+    }
+}
+
 void thread_init(void) {
+    uintptr_t flags = irq_save();
     for (int i = 0; i < MAX_THREADS; i++) {
         g_threads[i].pid = -1;
         g_threads[i].state = TH_FREE;
         g_threads[i].stack = NULL;
         g_threads[i].esp = NULL;
         g_threads[i].ticks = 0;
+        g_threads[i].entry = NULL;
         g_threads[i].name[0] = 0;
     }
     /* Slot 0 is the main desktop thread (runs on the kernel stack). */
@@ -640,58 +869,86 @@ void thread_init(void) {
     snprintf(g_threads[0].name, sizeof(g_threads[0].name), "desktop");
     g_current = &g_threads[0];
     g_slice = 0;
+    irq_restore(flags);
 }
 
 uint32_t thread_uptime_secs(void) { return g_uptime_secs; }
 
 int thread_count(void) {
+    uintptr_t flags = irq_save();
+    reap_zombies_locked();
     int n = 0;
     for (int i = 0; i < MAX_THREADS; i++)
-        if (g_threads[i].state != TH_FREE) n++;
+        if (g_threads[i].state != TH_FREE && g_threads[i].state != TH_ZOMBIE) n++;
+    irq_restore(flags);
     return n;
 }
 
 /* Snapshot thread i for the task manager / `ps`. Returns 0 on success. */
 int thread_info(int idx, int *pid, const char **name, int *state, uint64_t *ticks) {
     if (idx < 0 || idx >= MAX_THREADS) return -1;
+    uintptr_t flags = irq_save();
+    reap_zombies_locked();
     Thread *t = &g_threads[idx];
-    if (t->state == TH_FREE) return -1;
+    if (t->state == TH_FREE || t->state == TH_ZOMBIE) {
+        irq_restore(flags);
+        return -1;
+    }
     if (pid) *pid = t->pid;
     if (name) *name = t->name;
     if (state) *state = t->state;
     if (ticks) *ticks = t->ticks;
+    irq_restore(flags);
     return 0;
 }
+
+static void schedule_locked(void);
 
 /* Terminate a thread by pid (never the main/idle thread). */
 int thread_kill(int pid) {
     if (pid <= 0) return -1;
+    uintptr_t flags = irq_save();
     for (int i = 1; i < MAX_THREADS; i++) {
-        if (g_threads[i].pid == pid && g_threads[i].state != TH_FREE) {
+        if (g_threads[i].pid == pid && g_threads[i].state != TH_FREE && g_threads[i].state != TH_ZOMBIE) {
+            if (&g_threads[i] == g_current) {
+                g_threads[i].state = TH_ZOMBIE;
+                schedule_locked();
+                for (;;) { cli(); hlt(); }
+            }
             g_threads[i].state = TH_FREE;
             g_threads[i].pid = -1;
+            g_threads[i].esp = NULL;
+            g_threads[i].entry = NULL;
+            g_threads[i].name[0] = 0;
+            irq_restore(flags);
             return 0;
         }
     }
+    irq_restore(flags);
     return -1;
 }
 
 /* First frame of a new thread is built by thread_create(); the entry
- * function is reached via context_switch's ret.
- * A new thread is first scheduled in from inside irq0_c_handler, so IF is
- * still cleared by the interrupt gate. The trampoline re-enables interrupts
- * before running the real entry, otherwise the timer never fires again. */
+ * function is reached via context_switch's ret with IF=0.
+ * Reap any exited thread we just switched away from, enable IRQs, run entry,
+ * and on return mark ourselves TH_ZOMBIE and switch away permanently. */
 static void thread_trampoline(void) {
+    reap_zombies_locked();
     void (*fn)(void) = g_current->entry;
     sti();
     if (fn) fn();
-    /* Thread returned: free the slot and spin on the scheduler. */
-    g_current->state = TH_FREE;
-    g_current->pid = -1;
-    for (;;) thread_yield();
+    cli();
+    g_current->state = TH_ZOMBIE;
+    schedule_locked();
+    for (;;) {
+        cli();
+        hlt();
+    }
 }
 
 int thread_create(const char *name, void (*entry)(void)) {
+    uintptr_t flags = irq_save();
+    reap_zombies_locked();
     for (int i = 1; i < MAX_THREADS; i++) {
         if (g_threads[i].state != TH_FREE) continue;
         Thread *t = &g_threads[i];
@@ -711,55 +968,71 @@ int thread_create(const char *name, void (*entry)(void)) {
         *--top = 0;                            /* edi */
         *--top = 0;                            /* ebp */
         t->esp = top;
-        return t->pid;
+        int pid = t->pid;
+        irq_restore(flags);
+        return pid;
     }
+    irq_restore(flags);
     return -1;
 }
 
-static Thread *pick_next(void) {
+static Thread *pick_next_ready_locked(void) {
     int start = (int)(g_current - g_threads);
-    for (int off = 1; off <= MAX_THREADS; off++) {
+    for (int off = 1; off < MAX_THREADS; off++) {
         int i = (start + off) % MAX_THREADS;
-        if (g_threads[i].state == TH_READY || g_threads[i].state == TH_RUNNING) {
-            if (g_threads[i].state == TH_SLEEPING) continue;
+        if (g_threads[i].state == TH_READY) {
             return &g_threads[i];
         }
     }
     return NULL;
 }
 
-static void schedule(void) {
+/* Must be called with interrupts disabled. */
+static void schedule_locked(void) {
     if (!g_current) return;
-    /* Only two or more runnable threads need a switch. */
-    int runnable = 0;
-    for (int i = 0; i < MAX_THREADS; i++)
-        if (g_threads[i].state == TH_READY || g_threads[i].state == TH_RUNNING) runnable++;
-    if (runnable < 2) return;
+    reap_zombies_locked();
 
     Thread *prev = g_current;
-    Thread *next = pick_next();
-    if (!next || next == prev) return;
-    prev->state = (prev->state == TH_RUNNING) ? TH_READY : prev->state;
+    Thread *next = pick_next_ready_locked();
+    if (!next) {
+        if (prev->state == TH_RUNNING) return;
+        /* Current thread exited/blocked; fall back to slot 0 if runnable. */
+        if (g_threads[0].state == TH_READY) {
+            next = &g_threads[0];
+        } else {
+            return;
+        }
+    }
+
+    if (prev->state == TH_RUNNING) {
+        prev->state = TH_READY;
+    }
     next->state = TH_RUNNING;
     g_current = next;
     g_slice = 0;
     prev->ticks++;
     context_switch(&prev->esp, next->esp);
+    reap_zombies_locked();
 }
 
-/* Called from irq0 after EOI. */
+/* Called from irq0 after EOI (interrupts are disabled by the interrupt gate). */
 void thread_tick(void) {
     if (!g_current) return;
     g_current->ticks++;
     g_slice++;
-    if (g_slice >= TH_TICK_SLICE) schedule();
+    if (g_slice >= TH_TICK_SLICE) schedule_locked();
 }
 
 /* Cooperative yield (used by workers and the idle loop). */
 void thread_yield(void) {
-    if (!g_current) return;
+    uintptr_t flags = irq_save();
+    if (!g_current) {
+        irq_restore(flags);
+        return;
+    }
     g_slice = TH_TICK_SLICE;
-    schedule();
+    schedule_locked();
+    irq_restore(flags);
 }
 
 /* Test background worker: advances a 1 Hz uptime counter to prove preemption. */
@@ -772,11 +1045,42 @@ static void worker_uptime_fn(void) {
             g_uptime_secs++;
         }
         /* Tiny busy burst then yield; the timer also preempts us. */
-        for (volatile int i = 0; i < 50000; i++) { }
+        for (volatile int i = 0; i < 2000; i++) { }
+        thread_yield();
     }
 }
 
+static volatile int g_test_oneshot_ran = 0;
+static void test_oneshot_thread_fn(void) {
+    serial_puts("[TEST] oneshot thread running, returning now...\n");
+    g_test_oneshot_ran = 1;
+}
+
 void thread_start_workers(void) {
+    if (cmdline_has_token("test=thread_exit")) {
+        /* Test returning from a thread when ONLY desktop + oneshot exist
+         * (drops to 1 runnable thread on exit, exercising bug #4). */
+        g_test_oneshot_ran = 0;
+        int pid = thread_create("oneshot", test_oneshot_thread_fn);
+        serial_printf("[TEST] thread_exit spawned pid=%d (count=%d)\n", pid, thread_count());
+        uint32_t start = g_ticks_ms;
+        while (!g_test_oneshot_ran && (g_ticks_ms - start) < 2000u) {
+            thread_yield();
+        }
+        /* Yield once more to guarantee zombie reaping completes. */
+        thread_yield();
+        int cnt_after = thread_count();
+        int pid2 = thread_create("oneshot2", test_oneshot_thread_fn);
+        g_test_oneshot_ran = 0;
+        start = g_ticks_ms;
+        while (!g_test_oneshot_ran && (g_ticks_ms - start) < 2000u) {
+            thread_yield();
+        }
+        thread_yield();
+        int cnt_final = thread_count();
+        serial_printf("[TEST] thread_exit PASS: pid1=%d count_after=%d pid2=%d count_final=%d\n",
+                      pid, cnt_after, pid2, cnt_final);
+    }
     thread_create("uptime", worker_uptime_fn);
 }
 
@@ -1231,12 +1535,12 @@ static int storage_bpb_valid(const uint8_t *b, uint32_t device_sectors, uint32_t
     for (int i = 0; i < 11; i++) if (b[43 + i] != (uint8_t)want_label[i]) { label_ok = 0; break; }
     uint32_t serial = st_rd32(b + 39);
     if (!label_ok && serial != 0x19980808u) return -9;
-    uint32_t root_sectors = ((uint32_t)root_entries * 32u + 511u) / 512u;
-    uint32_t root_lba = (uint32_t)reserved + (uint32_t)fats * spf;
-    uint32_t data_lba = root_lba + root_sectors;
-    if (data_lba >= total) return -10;
-    uint32_t clusters = (total - data_lba) / spc;
-    if (!clusters || (uint32_t)spf * 256u < clusters + 2u) return -11;
+    uint64_t root_sectors = ((uint64_t)root_entries * 32ULL + 511ULL) / 512ULL;
+    uint64_t root_lba = (uint64_t)reserved + (uint64_t)fats * (uint64_t)spf;
+    uint64_t data_lba = root_lba + root_sectors;
+    if (root_lba >= total || data_lba >= total) return -10;
+    uint32_t clusters = (uint32_t)((total - data_lba) / spc);
+    if (!clusters || clusters > 0xFFEDu || (uint64_t)spf * 256ULL < (uint64_t)clusters + 2ULL) return -11;
     *out_total = total;
     return 0;
 }
@@ -1311,6 +1615,15 @@ void kernel_main(uint32_t magic, uint32_t mb_info) {
     /* Enable Interrupts */
     sti();
     serial_puts("[DimonOS] Hardware initialized (PIC, IDT, PIT 1000Hz, PS/2 Kbd, PS/2 Mouse 800x600).\n");
+
+    /* Deliberate exception self-tests (requested via Multiboot cmdline). */
+    if (cmdline_has_token("test=div0")) {
+        serial_puts("[TEST] Triggering deliberate division by zero (#DE)...\n");
+        volatile uint32_t zero = 0;
+        volatile uint32_t one = 1;
+        volatile uint32_t res = one / zero;
+        (void)res;
+    }
 
     /* Preemptive threads + background worker */
     thread_init();

@@ -1513,7 +1513,7 @@ static void info_draw(void) {
     /* Live task table */
     draw_text(150, 272, "PID  Name             State     CPU ticks", COL_DIM);
     fill_rect(148, 290, 512, 1, COL_BORDER);
-    static const char *const st_name[4] = {"FREE", "RUN", "READY", "SLEEP"};
+    static const char *const st_name[5] = {"FREE", "RUN", "READY", "SLEEP", "ZOMBIE"};
     int row = 0;
     for (int i = 0; i < 8 && row < 8; i++) {
         int pid, st; const char *nm; uint64_t tk;
@@ -1525,7 +1525,7 @@ static void info_draw(void) {
         /* Name */
         text_fit(190, y, nm, COL_TEXT, 140);
         /* State */
-        draw_text(330, y, (st >= 0 && st < 4) ? st_name[st] : "?",
+        draw_text(330, y, (st >= 0 && st < 5) ? st_name[st] : "?",
                   st == 1 ? COL_GREEN : COL_DIM);
         /* Ticks */
         num_to_dec((int64_t)tk, line);
@@ -1801,8 +1801,8 @@ static void term_exec(char *cmdline) {
             str_append(row, " ", sizeof(row));
             str_append(row, nm, sizeof(row));
             str_append(row, " ", sizeof(row));
-            static const char *const st_name[4] = {"FREE", "RUN", "READY", "SLEEP"};
-            str_append(row, (st >= 0 && st < 4) ? st_name[st] : "?", sizeof(row));
+            static const char *const st_name[5] = {"FREE", "RUN", "READY", "SLEEP", "ZOMBIE"};
+            str_append(row, (st >= 0 && st < 5) ? st_name[st] : "?", sizeof(row));
             str_append(row, " ", sizeof(row));
             num_to_dec((int64_t)tk, num);
             str_append(row, num, sizeof(row));
@@ -2118,22 +2118,64 @@ static void fill_api(AppAPI *api) {
     api->ticks_ms = app_ticks;
 }
 
+#define NAPP_MAX_FILE_SIZE (64u * 1024u)
+
 static int napp_load_file(const char *path) {
-    uint8_t raw[64 * 1024];
+    uint8_t *raw = (uint8_t *)kmalloc(NAPP_MAX_FILE_SIZE);
+    if (!raw) return -1;
+
     uint32_t sz = 0;
-    if (dimonfs_read((DimonDisk *)g_vm, path, 0, raw, sizeof(raw), (uint32_t *)&sz) < 0)
+    int nread = dimonfs_read((DimonDisk *)g_vm, path, 0, raw, NAPP_MAX_FILE_SIZE, &sz);
+    if (nread < 0) {
+        kfree(raw);
         return -1;
-    if (sz < sizeof(NAppHeader)) return -2;
+    }
+    /* Treat disk data as hostile: reject truncated, oversized, or undersized files. */
+    if (sz != (uint32_t)nread || sz < sizeof(NAppHeader) || sz > NAPP_MAX_FILE_SIZE) {
+        kfree(raw);
+        return -2;
+    }
+
     NAppHeader h;
     memcpy(&h, raw, sizeof(h));
-    if (memcmp(h.magic, NAPP_MAGIC, 6) != 0) return -3;
-    if (h.version != NAPP_VERSION) return -4;
-    if (sizeof(NAppHeader) + h.image_size > sz || h.image_size > sizeof(g_app_region)) return -5;
+    if (memcmp(h.magic, NAPP_MAGIC, 6) != 0 || h.magic[6] != '\0' || h.magic[7] != '\0') {
+        kfree(raw);
+        return -3;
+    }
+    if (h.version != NAPP_VERSION) {
+        kfree(raw);
+        return -4;
+    }
+    int name_nul = 0;
+    for (size_t i = 0; i < sizeof(h.name); i++) {
+        if (h.name[i] == '\0') { name_nul = 1; break; }
+    }
+    if (!name_nul) {
+        kfree(raw);
+        return -5;
+    }
+    uint32_t payload_sz = sz - (uint32_t)sizeof(NAppHeader);
+    if (h.image_size == 0 || h.image_size > payload_sz || h.image_size > sizeof(g_app_region)) {
+        kfree(raw);
+        return -5;
+    }
+    if (h.entry_main >= h.image_size ||
+        h.entry_key >= h.image_size ||
+        h.entry_timer >= h.image_size ||
+        h.entry_draw >= h.image_size) {
+        kfree(raw);
+        return -6;
+    }
+
+    g_app_loaded = 0;
+    memset(g_app_region, 0, sizeof(g_app_region));
     memcpy(g_app_region, raw + sizeof(NAppHeader), h.image_size);
-    g_app_main = (NAppMainFn)(g_app_region + h.entry_main);
-    g_app_key = (NAppKeyFn)(g_app_region + h.entry_key);
-    g_app_timer = (NAppVoidFn)(g_app_region + h.entry_timer);
-    g_app_draw = (NAppVoidFn)(g_app_region + h.entry_draw);
+    kfree(raw);
+
+    g_app_main  = (NAppMainFn)(uintptr_t)(g_app_region + h.entry_main);
+    g_app_key   = (NAppKeyFn)(uintptr_t)(g_app_region + h.entry_key);
+    g_app_timer = (NAppVoidFn)(uintptr_t)(g_app_region + h.entry_timer);
+    g_app_draw  = (NAppVoidFn)(uintptr_t)(g_app_region + h.entry_draw);
     g_app_loaded = 1;
     AppAPI api;
     fill_api(&api);

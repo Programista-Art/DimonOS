@@ -39,4 +39,22 @@ static inline void hlt(void) {
     __asm__ volatile("hlt" : : : "memory");
 }
 
+static inline uintptr_t irq_save(void) {
+    uintptr_t flags;
+#if defined(__x86_64__)
+    __asm__ volatile("pushfq\n\tpopq %0\n\tcli" : "=r"(flags) : : "memory");
+#else
+    __asm__ volatile("pushfl\n\tpopl %0\n\tcli" : "=r"(flags) : : "memory");
+#endif
+    return flags;
+}
+
+static inline void irq_restore(uintptr_t flags) {
+#if defined(__x86_64__)
+    __asm__ volatile("pushq %0\n\tpopfq" : : "r"(flags) : "memory", "cc");
+#else
+    __asm__ volatile("pushl %0\n\tpopfl" : : "r"(flags) : "memory", "cc");
+#endif
+}
+
 #endif /* ARCH_X86_IO_H */
