@@ -3,7 +3,7 @@
 
 Uses disposable images under <build-dir>/persistent-* only. Never touches
 dimon.iso or dimon-data.img. Boots the fresh regression ISO:
-  qemu-system-i386 -cdrom <fresh-iso> -drive file=<disposable-data.img>,format=raw,if=ide -boot d ...
+  qemu-system-x86_64 -cdrom <fresh-iso> -drive file=<disposable-data.img>,format=raw,if=ide -boot d ...
 
 Covers: ATA detection, invalid-disk rejection without writes, sector
 read/write/flush across LBAs via real Notepad UI saves, writable mount,

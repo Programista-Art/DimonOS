@@ -176,7 +176,7 @@ help:
 	@echo "  make dimon.iso         alias for dimon-disk.img (backward compat)"
 	@echo "  make dimon-baremetal.iso  bootable GRUB ISO-9660"
 	@echo "  make qemu              boot in QEMU (VGA/VBE, PC speaker, serial)"
-	@echo "  make kill-qemu         terminate any running qemu-system-i386"
+	@echo "  make kill-qemu         terminate any running qemu-system-x86_64"
 	@echo "  make test              FAT16 unit tests"
 	@echo "  make regression        unit tests + QEMU regressions"
 	@echo "  make data-disk-new     writable FAT16 data disk for persistence"

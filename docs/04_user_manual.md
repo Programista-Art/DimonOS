@@ -114,7 +114,7 @@ make regression          # all three
 ```
 
 The X11 target requires an accessible `DISPLAY` and `libXtst`. The QEMU target
-requires `qemu-system-i386` and `grub-mkrescue`. Results and screenshots are
+requires `qemu-system-x86_64` and `grub-mkrescue`. Results and screenshots are
 written below `build/regression/`; the repository's `dimon.iso` is never used
 as a test fixture.
 
