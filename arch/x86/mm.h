@@ -7,6 +7,9 @@
 #define PAGE_SIZE        4096ULL
 #define PAGE_MASK        (~(PAGE_SIZE - 1ULL))
 
+#define USER_VA_MIN      0x0000000000001000ULL
+#define USER_VA_MAX      0x0000800000000000ULL
+
 #define KERNEL_VMA_BASE  0xFFFFFFFF80000000ULL
 #define HHDM_VIRT_BASE   0xFFFF880000000000ULL
 #define LFB_VIRT_BASE    0xFFFF900000000000ULL
@@ -67,5 +70,25 @@ size_t   vmm_heap_grow(size_t min_bytes);
 void    *vmm_napp_begin_load(size_t image_size);
 int      vmm_napp_finish_load(size_t code_bytes, size_t image_size);
 void     vmm_napp_unload(void);
+
+/* Per-process address spaces: shared kernel half (PML4[256..511]), private user half (PML4[0..255]).
+ * - vmm_as_map_user_page() strictly validates user VA range, alignment, allowed flags, W^X (rejects RWX),
+ *   and refuses overwriting an already-mapped page.
+ * - vmm_as_unmap_user_page() unmaps the leaf PTE and returns its physical frame in out_phys without freeing it.
+ * - vmm_as_destroy() rejects the kernel address space and the currently active CR3; it frees all remaining
+ *   mapped user leaf frames and all user PT/PD/PDPT/PML4 frames while leaving PML4[256..511] untouched. */
+typedef struct {
+    uint64_t pml4_phys;
+    int      is_kernel;
+} VmmAddressSpace;
+
+VmmAddressSpace *vmm_kernel_as(void);
+uint64_t vmm_current_cr3(void);
+int      vmm_as_create(VmmAddressSpace *out_as);
+int      vmm_as_destroy(VmmAddressSpace *as);
+int      vmm_as_switch(const VmmAddressSpace *as);
+int      vmm_as_map_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t phys, uint64_t flags);
+int      vmm_as_unmap_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t *out_phys);
+uint64_t vmm_as_query_pte(const VmmAddressSpace *as, uintptr_t virt);
 
 #endif /* ARCH_X86_MM_H */
