@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install build, QEMU, and OVMF dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc \
+            qemu-system-x86 \
+            grub-pc-bin \
+            grub-efi-amd64-bin \
+            xorriso \
+            mtools \
+            ovmf
+
+      - name: Build release artifacts
+        run: make all
+
+      - name: Run regression suite
+        env:
+          DIMON_QEMU_DEBUG: "1"
+        run: make regression REG_BUILD=/tmp/dr
+
+      - name: Upload QEMU serial and debug logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qemu-logs-${{ matrix.os }}
+          path: |
+            /tmp/dr/**/serial.log
+            /tmp/dr/**/qemu.log
+            /tmp/dr/**/qemu-debug.log
+            /tmp/dr/grub.log
+            /tmp/dr/mkiso.log
+          if-no-files-found: ignore

@@ -3,7 +3,7 @@
 
 Uses disposable images under <build-dir>/persistent-* only. Never touches
 dimon.iso or dimon-data.img. Boots the fresh regression ISO:
-  qemu-system-i386 -cdrom <fresh-iso> -drive file=<disposable-data.img>,format=raw,if=ide -boot d ...
+  qemu-system-x86_64 -cdrom <fresh-iso> -drive file=<disposable-data.img>,format=raw,if=ide -boot d ...
 
 Covers: ATA detection, invalid-disk rejection without writes, sector
 read/write/flush across LBAs via real Notepad UI saves, writable mount,
@@ -11,11 +11,16 @@ NOTES.TXT open via dialog, Save As TEST.TXT, Explorer size, reopen
 byte-identical, full power-off + restart persistence, overwrite/grow,
 FAT consistency, ISO-only read-only fallback.
 """
-import argparse, hashlib, json, socket, struct, subprocess, time, shutil
+import argparse, hashlib, json, os, socket, struct, subprocess, time, shutil
 from pathlib import Path
 
 WIDTH=800
 TITLE=(0x25,0x63,0xEB)
+
+def qemu_debug_args(out):
+    if os.environ.get("DIMON_QEMU_DEBUG") == "1" or os.environ.get("CI", "").lower() in ("1", "true", "yes"):
+        return ["-d", "int,cpu_reset", "-D", str(out / "qemu-debug.log")]
+    return []
 
 def wait_for(pred,timeout,desc):
     end=time.monotonic()+timeout
@@ -130,9 +135,19 @@ def boot_qemu(root,iso,data_or_none,out,extra_wait=0):
     if data_or_none is not None:
         # insert -drive before -boot to match required equivalent command
         cmd=["qemu-system-x86_64","-accel","tcg","-cdrom",str(iso),"-drive",f"file={data_or_none},format=raw,if=ide","-boot","d","-m","256M","-vga","std","-display","none","-serial",f"file:{out/'serial.log'}","-monitor",f"unix:{out/'monitor.sock'},server=on,wait=off","-no-reboot"]
-    proc=subprocess.Popen(cmd,cwd=root,stdout=log,stderr=subprocess.STDOUT)
-    wait_for((out/"monitor.sock").exists,5,"monitor")
-    wait_for(lambda: (out/"serial.log").exists() and "Starting native C desktop" in (out/"serial.log").read_text(errors="replace"),70,"desktop ready marker")
+    cmd += qemu_debug_args(out)
+    proc=subprocess.Popen(cmd,cwd=root,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
+    def wait_boot(pred, timeout, desc):
+        end=time.monotonic()+timeout
+        while time.monotonic()<end:
+            if pred(): return
+            if proc.poll() is not None:
+                ser=(out/"serial.log").read_text(errors="replace") if (out/"serial.log").exists() else "<no serial.log>"
+                raise AssertionError(f"QEMU exited prematurely (rc={proc.returncode}) waiting for {desc}:\n{ser}")
+            time.sleep(0.2)
+        raise AssertionError(f"timeout waiting for {desc}")
+    wait_boot((out/"monitor.sock").exists,5,"monitor")
+    wait_boot(lambda: (out/"serial.log").exists() and "Starting native C desktop" in (out/"serial.log").read_text(errors="replace"),70,"desktop ready marker")
     if extra_wait: time.sleep(extra_wait)
     return proc,log
 

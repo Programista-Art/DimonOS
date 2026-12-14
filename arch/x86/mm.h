@@ -13,6 +13,9 @@
 #define KSTACK_VIRT_BASE 0xFFFFA00000000000ULL
 #define KHEAP_VIRT_BASE  0xFFFFB00000000000ULL
 #define KHEAP_MAX_SIZE   (64ULL * 1024ULL * 1024ULL)
+#define NAPP_VIRT_BASE     0xFFFFC00000000000ULL
+#define NAPP_MAX_SIZE      (256ULL * 1024ULL)
+#define NAPP_MAX_CODE_SIZE NAPP_MAX_SIZE
 
 #define PTE_PRESENT      (1ULL << 0)
 #define PTE_WRITABLE     (1ULL << 1)
@@ -20,9 +23,10 @@
 #define PTE_PWT          (1ULL << 3)
 #define PTE_PCD          (1ULL << 4)
 #define PTE_PS           (1ULL << 7)
+#define PTE_NX           (1ULL << 63)
 #define PTE_ADDR_MASK    0x000FFFFFFFFFF000ULL
 
-#define MM_MAX_REGIONS   64
+#define MM_MAX_REGIONS   128
 
 typedef struct {
     uint64_t addr;
@@ -38,20 +42,27 @@ void     pmm_free_frame(uint64_t phys_addr);
 uint64_t pmm_free_frames(void);
 uint64_t pmm_total_frames(void);
 
-/* 4-level paging / virtual memory manager. */
+/* 4-level paging / virtual memory manager (with NX and W^X enforcement). */
 void     vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
                   const uintptr_t *guard_pages, size_t guard_count,
                   uintptr_t *out_lfb_virt);
 int      vmm_map_page(uintptr_t virt, uint64_t phys, uint64_t flags);
 void     vmm_unmap_page(uintptr_t virt);
 uint64_t vmm_virt_to_phys(uintptr_t virt);
+uint64_t vmm_query_pte(uintptr_t virt);
+void     vmm_print_region_summary(void);
 
-/* Guarded thread stack allocator (16 KiB stack with unmapped 4 KiB guard page below). */
+/* Guarded thread stack allocator (16 KiB RW+NX stack with unmapped 4 KiB guard page below). */
 void    *vmm_alloc_thread_stack(int slot, size_t stack_bytes);
 
-/* Paged kernel heap backend for kmalloc/kfree. */
+/* Paged kernel heap backend for kmalloc/kfree (RW+NX). */
 void    *vmm_heap_base(void);
 size_t   vmm_heap_size(void);
 size_t   vmm_heap_grow(size_t min_bytes);
+
+/* Dedicated W^X NAPP64 region: mapped RW+NX during copy, then RX code + RW+NX data (never RWX). */
+void    *vmm_napp_begin_load(size_t image_size);
+int      vmm_napp_finish_load(size_t code_bytes, size_t image_size);
+void     vmm_napp_unload(void);
 
 #endif /* ARCH_X86_MM_H */

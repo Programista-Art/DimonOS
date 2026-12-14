@@ -75,7 +75,7 @@ _start:
     mov %ebx, %esi
     mov $boot_stack_top, %esp
 
-    # Verify CPUID extended leaf and Long Mode (EDX bit 29)
+    # Verify CPUID extended leaf, Long Mode (EDX bit 29), and NX/XD (EDX bit 20)
     mov $0x80000000, %eax
     cpuid
     cmp $0x80000001, %eax
@@ -84,6 +84,11 @@ _start:
     cpuid
     test $(1 << 29), %edx
     jz no_long_mode
+    xor %ebp, %ebp
+    test $(1 << 20), %edx
+    jz 0f
+    mov $1, %ebp
+0:
 
     # Zero boot page tables (PML4 + PDPT_lo + 4 PD_lo + PDPT_hi + PD_hi = 8 pages)
     push %edi
@@ -142,24 +147,29 @@ _start:
     add $8, %ebx
     loop 3b
 
-    # Enable PAE (CR4.PAE = bit 5)
-    mov %cr4, %eax
-    or $(1 << 5), %eax
+    # Enable PAE only (CR4.PAE = bit 5), clearing any stray firmware/bootloader bits
+    mov $(1 << 5), %eax
     mov %eax, %cr4
 
     # Load PML4 physical address into CR3
     mov $boot_pml4, %eax
     mov %eax, %cr3
 
-    # Enable IA32_EFER.LME (bit 8)
+    # Enable IA32_EFER.LME (bit 8) and IA32_EFER.NXE (bit 11 if supported)
     mov $0xC0000080, %ecx
     rdmsr
     or $(1 << 8), %eax
+    test %ebp, %ebp
+    jz 4f
+    or $(1 << 11), %eax
+4:
     wrmsr
 
-    # Enable paging (CR0.PG = bit 31)
+    # Enable paging (CR0.PG = bit 31) and supervisor write-protect (CR0.WP = bit 16),
+    # clearing EM, TS, NW, and CD.
     mov %cr0, %eax
-    or $(1 << 31), %eax
+    and $~((1 << 2) | (1 << 3) | (1 << 29) | (1 << 30)), %eax
+    or $((1 << 31) | (1 << 16)), %eax
     mov %eax, %cr0
 
     # Load 64-bit GDT and far-jump into 64-bit long mode
@@ -203,9 +213,12 @@ gdt64_high_ptr:
 
 .global g_boot_long_mode_ok
 .global g_boot_efer_lo
+.global g_boot_nx_ok
 g_boot_long_mode_ok:
     .long 0
 g_boot_efer_lo:
+    .long 0
+g_boot_nx_ok:
     .long 0
 
 .section .bss
@@ -238,9 +251,10 @@ long_mode_high:
 
     # Switch to higher-half 16-byte aligned kernel stack
     leaq kernel_stack_top(%rip), %rsp
-    xor %rbp, %rbp
 
-    # Record IA32_EFER in higher-half globals
+    # Record CPUID NX support flag and IA32_EFER in higher-half globals
+    movl %ebp, g_boot_nx_ok(%rip)
+    xor %rbp, %rbp
     mov $0xC0000080, %ecx
     rdmsr
     movl %eax, g_boot_efer_lo(%rip)
@@ -279,6 +293,7 @@ context_switch:
     popq %rbx
     retq
 
+#ifdef DIMON_SELFTEST
 # int sysv_abi_check_yield(void);
 # Verifies 16-byte SysV ABI alignment at entry (RSP % 16 == 8) and that all
 # callee-saved registers (rbx, rbp, r12-r15) survive a full context_switch.
@@ -343,6 +358,7 @@ sysv_abi_check_yield:
 .Labi_fail_early:
     xorl %eax, %eax
     retq
+#endif /* DIMON_SELFTEST */
 
 # --- 64-bit Interrupt / Exception Stubs ---
 .extern irq0_c_handler

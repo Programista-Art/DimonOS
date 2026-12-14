@@ -9,6 +9,7 @@ Builds tiny disposable GRUB ISOs with Multiboot command-line arguments to test:
 """
 
 import argparse
+import os
 import shutil
 import socket
 import subprocess
@@ -18,6 +19,12 @@ from pathlib import Path
 
 WIDTH = 800
 TITLE = (0x25, 0x63, 0xEB)
+
+
+def qemu_debug_args(out):
+    if os.environ.get("DIMON_QEMU_DEBUG") == "1" or os.environ.get("CI", "").lower() in ("1", "true", "yes"):
+        return ["-d", "int,cpu_reset", "-D", str(out / "qemu-debug.log")]
+    return []
 
 
 def wait_for(predicate, timeout, description):
@@ -119,12 +126,12 @@ def run_panic_test(root, kernel_elf, grub_cfg, base_out, name, cmdline, expected
     proc = subprocess.Popen([
         "qemu-system-x86_64", "-accel", "tcg", "-cdrom", str(iso),
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
-        "-serial", f"file:{serial}", "-no-reboot",
-    ], cwd=root, stdout=log, stderr=subprocess.STDOUT)
+        "-monitor", "none", "-serial", f"file:{serial}", "-no-reboot",
+    ] + qemu_debug_args(out), cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     try:
         wait_for(
             lambda: serial.exists() and "System halted." in serial.read_text(errors="replace"),
-            30,
+            45,
             f"{name} panic halt marker on COM1",
         )
         time.sleep(0.2)
@@ -162,7 +169,7 @@ def run_thread_exit_test(root, kernel_elf, grub_cfg, base_out):
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
         "-serial", f"file:{serial}",
         "-monitor", f"unix:{monitor},server=on,wait=off", "-no-reboot",
-    ], cwd=root, stdout=log, stderr=subprocess.STDOUT)
+    ] + qemu_debug_args(out), cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     hmp = None
     try:
         wait_for(monitor.exists, 5, "selftest monitor socket")
@@ -220,7 +227,7 @@ def run_napp_test(root, kernel_elf, grub_cfg, base_out):
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
         "-serial", f"file:{serial}",
         "-monitor", f"unix:{monitor},server=on,wait=off", "-no-reboot",
-    ], cwd=root, stdout=log, stderr=subprocess.STDOUT)
+    ] + qemu_debug_args(out), cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     hmp = None
     try:
         wait_for(monitor.exists, 5, "napp monitor socket")
@@ -247,9 +254,53 @@ def run_napp_test(root, kernel_elf, grub_cfg, base_out):
     assert proc.returncode == 0, f"QEMU exit status {proc.returncode}"
     text = serial.read_text(errors="replace")
     assert "[TEST] NAPP64 /SNAKE.APP 64-bit PIC selftest rc=0" in text, text
+    assert "[TEST] NAPP64 /BIGCODE.APP >4KB code selftest rc=0" in text, text
     assert "[TEST] NAPP64 PASS" in text, text
+    assert "NAPP(code)    @ 0xFFFFC00000000000  R-X  (P=1 W=0 NX=0)" in text, text
+    assert "NAPP(data)    @ 0xFFFFC00000001000  RW-  (P=1 W=1 NX=1)" in text, text
+    assert "NAPP(codeHi)  @ 0xFFFFC00000002000  R-X  (P=1 W=0 NX=0)" in text, text
+    assert "NAPP(data)    @ 0xFFFFC00000003000  RW-  (P=1 W=1 NX=1)" in text, text
+    assert "HHDM(ktext)   @" in text and "R--  (P=1 W=0 NX=1)" in text, text
     assert "Shutdown requested; final frame flushed." in text, text
-    print("PASS selftest napp (64-bit PIC SNAKE.APP loaded, executed, bad header rejected)")
+    print("PASS selftest napp (SNAKE.APP + >4KB BIGCODE.APP W^X RX/RW- verified, bad magic & v1 rejected)")
+
+
+def run_release_ignores_test_cmdline(root, release_elf, grub_cfg, base_out):
+    out = base_out / "release_ignore_test"
+    out.mkdir(parents=True, exist_ok=True)
+    iso = make_test_iso(release_elf, grub_cfg, out, "test=div0")
+    serial = out / "serial.log"
+    qemu_log = out / "qemu.log"
+    if serial.exists():
+        serial.unlink()
+
+    log = qemu_log.open("w")
+    proc = subprocess.Popen([
+        "qemu-system-x86_64", "-accel", "tcg", "-cdrom", str(iso),
+        "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
+        "-monitor", "none", "-serial", f"file:{serial}", "-no-reboot",
+    ] + qemu_debug_args(out), cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        wait_for(
+            lambda: serial.exists() and "Starting native C desktop" in serial.read_text(errors="replace"),
+            45,
+            "release kernel desktop start with test=div0 ignored",
+        )
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        log.close()
+
+    text = serial.read_text(errors="replace")
+    assert "KERNEL PANIC" not in text, text
+    assert "[TEST]" not in text, text
+    assert "Starting native C desktop" in text, text
+    print("PASS release cmdline check (dimon-kernel.elf ignores test=div0 and boots desktop)")
 
 
 def main():
@@ -266,6 +317,17 @@ def main():
 
     out = build / "selftest"
     out.mkdir(parents=True, exist_ok=True)
+
+    # Verify release dimon-kernel.elf (if built) contains zero selftest symbols
+    # and ignores test= on the Multiboot2 command line.
+    release_elf = root / "dimon-kernel.elf"
+    if release_elf.exists():
+        nm_out = subprocess.check_output(["nm", str(release_elf)], text=True)
+        forbidden = ("selftest", "test_oneshot", "sysv_abi_check", "cmdline_has_token", "g_test_")
+        leaked = [ln for ln in nm_out.splitlines() if any(tok in ln for tok in forbidden)]
+        assert not leaked, f"Release dimon-kernel.elf leaked selftest symbols:\n" + "\n".join(leaked)
+        print("PASS release ELF check (dimon-kernel.elf has zero selftest symbols)")
+        run_release_ignores_test_cmdline(root, release_elf, grub_cfg, out)
 
     run_panic_test(
         root, kernel_elf, grub_cfg, out, "div0", "test=div0",
@@ -284,6 +346,24 @@ def main():
                 "Vector : 14 (Page Fault (#PF))",
                 "CR2    : 0x123456789000",
                 "RIP    : 0xFFFFFFFF8",
+                "System halted.",
+            ],
+        )
+        run_panic_test(
+            root, kernel_elf, grub_cfg, out, "wx_write", "test=wx_write",
+            [
+                "Vector : 14 (Page Fault (#PF))",
+                "ErrCode: 0x3",
+                "CR2    : 0xFFFFFFFF8",
+                "System halted.",
+            ],
+        )
+        run_panic_test(
+            root, kernel_elf, grub_cfg, out, "wx_exec", "test=wx_exec",
+            [
+                "Vector : 14 (Page Fault (#PF))",
+                "ErrCode: 0x11",
+                "CR2    : 0xFFFFB",
                 "System halted.",
             ],
         )
