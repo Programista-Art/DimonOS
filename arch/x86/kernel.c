@@ -286,90 +286,75 @@ void serial_printf(const char *fmt, ...) {
     serial_puts(buf);
 }
 
-/* --- Multiboot 1 Specification Structures --- */
-#define MULTIBOOT_BOOTLOADER_MAGIC 0x2BADB002
+/* --- Multiboot 2 Specification Structures --- */
+#define MULTIBOOT2_BOOTLOADER_MAGIC 0x36D76289u
 
-#define MULTIBOOT_INFO_MEM      (1 << 0)
-#define MULTIBOOT_INFO_BOOTDEV  (1 << 1)
-#define MULTIBOOT_INFO_CMDLINE  (1 << 2)
-#define MULTIBOOT_INFO_MODS     (1 << 3)
-#define MULTIBOOT_INFO_AOUT     (1 << 4)
-#define MULTIBOOT_INFO_ELF      (1 << 5)
-#define MULTIBOOT_INFO_MMAP     (1 << 6)
-#define MULTIBOOT_INFO_DRIVES   (1 << 7)
-#define MULTIBOOT_INFO_CONFIG   (1 << 8)
-#define MULTIBOOT_INFO_LOADER   (1 << 9)
-#define MULTIBOOT_INFO_APM      (1 << 10)
-#define MULTIBOOT_INFO_VBE      (1 << 11)
-#define MULTIBOOT_INFO_FB       (1 << 12)
+#define MB2_TAG_END              0u
+#define MB2_TAG_CMDLINE          1u
+#define MB2_TAG_BOOT_LOADER_NAME 2u
+#define MB2_TAG_BASIC_MEMINFO    4u
+#define MB2_TAG_MMAP             6u
+#define MB2_TAG_FRAMEBUFFER      8u
 
-struct multiboot_mmap_entry {
+struct mb2_info_header {
+    uint32_t total_size;
+    uint32_t reserved;
+} __attribute__((packed));
+
+struct mb2_tag {
+    uint32_t type;
     uint32_t size;
-    uint64_t addr;
-    uint64_t len;
-    uint32_t type; /* 1 = RAM */
 } __attribute__((packed));
 
-struct vbe_mode_info {
-    uint16_t attributes;
-    uint8_t  winA, winB;
-    uint16_t granularity;
-    uint16_t winsize;
-    uint16_t segmentA, segmentB;
-    uint32_t realFctPtr;
-    uint16_t pitch;
-    uint16_t Xres, Yres;
-    uint8_t  Wchar, Ychar, planes, bpp, banks;
-    uint8_t  memory_model, bank_size, image_pages;
-    uint8_t  reserved0;
-    uint8_t  red_mask, red_position;
-    uint8_t  green_mask, green_position;
-    uint8_t  blue_mask, blue_position;
-    uint8_t  rsv_mask, rsv_position;
-    uint8_t  directcolor_attributes;
-    uint32_t phys_base;
-    uint32_t reserved1;
-    uint16_t reserved2;
+struct mb2_tag_string {
+    uint32_t type;
+    uint32_t size;
+    char     string[];
 } __attribute__((packed));
 
-struct multiboot_info {
-    uint32_t flags;
+struct mb2_tag_basic_meminfo {
+    uint32_t type;
+    uint32_t size;
     uint32_t mem_lower;
     uint32_t mem_upper;
-    uint32_t boot_device;
-    uint32_t cmdline;
-    uint32_t mods_count;
-    uint32_t mods_addr;
-    uint32_t syms[4];
-    uint32_t mmap_length;
-    uint32_t mmap_addr;
-    uint32_t drives_length;
-    uint32_t drives_addr;
-    uint32_t config_table;
-    uint32_t boot_loader_name;
-    uint32_t apm_table;
-    uint32_t vbe_control_info;
-    uint32_t vbe_mode_info;
-    uint16_t vbe_mode;
-    uint16_t vbe_interface_seg;
-    uint16_t vbe_interface_off;
-    uint16_t vbe_interface_len;
+} __attribute__((packed));
+
+struct mb2_mmap_entry {
+    uint64_t addr;
+    uint64_t len;
+    uint32_t type; /* 1 = available RAM */
+    uint32_t zero;
+} __attribute__((packed));
+
+struct mb2_tag_mmap {
+    uint32_t type;
+    uint32_t size;
+    uint32_t entry_size;
+    uint32_t entry_version;
+} __attribute__((packed));
+
+struct mb2_tag_framebuffer {
+    uint32_t type;
+    uint32_t size;
     uint64_t framebuffer_addr;
     uint32_t framebuffer_pitch;
     uint32_t framebuffer_width;
     uint32_t framebuffer_height;
     uint8_t  framebuffer_bpp;
     uint8_t  framebuffer_type;
-    uint8_t  color_info[6];
+    uint16_t reserved;
 } __attribute__((packed));
 
 /* Linear Framebuffer Global Parameters */
-static uint32_t g_lfb_base   = 0;
+static uint64_t g_lfb_base   = 0;
 static uint32_t g_lfb_pitch  = 0;
 static uint32_t g_lfb_width  = 0;
 static uint32_t g_lfb_height = 0;
 static uint8_t  g_lfb_bpp    = 0;
 static char     g_cmdline[256];
+
+extern uint32_t g_boot_long_mode_ok;
+extern uint32_t g_boot_efer_lo;
 
 static int cmdline_has_token(const char *tok) {
     size_t tlen = strlen(tok);
@@ -385,11 +370,19 @@ static int cmdline_has_token(const char *tok) {
     return 0;
 }
 
-static void parse_multiboot(uint32_t magic, uint32_t mb_addr) {
+static void parse_multiboot(uint32_t magic, uintptr_t mb_addr) {
     g_cmdline[0] = '\0';
-    if (magic != MULTIBOOT_BOOTLOADER_MAGIC || mb_addr == 0) {
-        serial_printf("[WARN] Invalid Multiboot magic: 0x%X (expected 0x%X)\n", magic, MULTIBOOT_BOOTLOADER_MAGIC);
-        g_lfb_base   = 0xFD000000;
+    g_lfb_base   = 0;
+
+    if (g_boot_long_mode_ok) {
+        serial_printf("[DimonOS] Long mode trampoline verified: EFER=0x%X (LMA=%u)\n",
+                      g_boot_efer_lo, (g_boot_efer_lo >> 10) & 1u);
+    }
+
+    if (magic != MULTIBOOT2_BOOTLOADER_MAGIC || mb_addr == 0 || (mb_addr & 7u) != 0) {
+        serial_printf("[WARN] Invalid Multiboot2 magic/addr: magic=0x%X addr=0x%llX (expected 0x%X)\n",
+                      magic, (unsigned long long)mb_addr, MULTIBOOT2_BOOTLOADER_MAGIC);
+        g_lfb_base   = 0xFD000000ULL;
         g_lfb_pitch  = DIMON64_LFB_WIDTH * 4;
         g_lfb_width  = DIMON64_LFB_WIDTH;
         g_lfb_height = DIMON64_LFB_HEIGHT;
@@ -397,53 +390,76 @@ static void parse_multiboot(uint32_t magic, uint32_t mb_addr) {
         return;
     }
 
-    const struct multiboot_info *mbi = (const struct multiboot_info *)(uintptr_t)mb_addr;
-    serial_printf("[DimonOS] Multiboot header flags: 0x%X\n", mbi->flags);
+    const uint8_t *base = (const uint8_t *)mb_addr;
+    const struct mb2_info_header *hdr = (const struct mb2_info_header *)base;
+    uint32_t total_size = hdr->total_size;
+    if (total_size < sizeof(*hdr) || total_size > 1024u * 1024u) {
+        serial_printf("[WARN] Implausible Multiboot2 total_size=%u\n", total_size);
+        return;
+    }
+    serial_printf("[DimonOS] Multiboot2 info at %p (total_size=%u B)\n", (const void *)base, total_size);
 
-    if ((mbi->flags & MULTIBOOT_INFO_CMDLINE) && mbi->cmdline != 0) {
-        const char *cmd = (const char *)(uintptr_t)mbi->cmdline;
-        size_t i = 0;
-        while (cmd[i] && i + 1 < sizeof(g_cmdline)) {
-            g_cmdline[i] = cmd[i];
-            i++;
+    uint32_t off = sizeof(*hdr);
+    while (off + sizeof(struct mb2_tag) <= total_size) {
+        const struct mb2_tag *tag = (const struct mb2_tag *)(base + off);
+        if (tag->size < sizeof(struct mb2_tag) || tag->size > total_size - off) break;
+
+        if (tag->type == MB2_TAG_END) {
+            break;
+        } else if (tag->type == MB2_TAG_CMDLINE && tag->size > sizeof(struct mb2_tag)) {
+            const struct mb2_tag_string *s = (const struct mb2_tag_string *)tag;
+            size_t max_len = tag->size - sizeof(struct mb2_tag);
+            size_t i = 0;
+            while (i < max_len && s->string[i] && i + 1 < sizeof(g_cmdline)) {
+                g_cmdline[i] = s->string[i];
+                i++;
+            }
+            g_cmdline[i] = '\0';
+            if (g_cmdline[0]) serial_printf("[DimonOS] Cmdline: %s\n", g_cmdline);
+        } else if (tag->type == MB2_TAG_BOOT_LOADER_NAME && tag->size > sizeof(struct mb2_tag)) {
+            const struct mb2_tag_string *s = (const struct mb2_tag_string *)tag;
+            serial_printf("[DimonOS] Bootloader: %s\n", s->string);
+        } else if (tag->type == MB2_TAG_BASIC_MEMINFO && tag->size >= sizeof(struct mb2_tag_basic_meminfo)) {
+            const struct mb2_tag_basic_meminfo *m = (const struct mb2_tag_basic_meminfo *)tag;
+            serial_printf("[DimonOS] Basic memory: lower=%u KB, upper=%u KB (total ~%u MB)\n",
+                          m->mem_lower, m->mem_upper, (m->mem_upper + 1024u) / 1024u);
+        } else if (tag->type == MB2_TAG_MMAP && tag->size >= sizeof(struct mb2_tag_mmap)) {
+            const struct mb2_tag_mmap *mm = (const struct mb2_tag_mmap *)tag;
+            if (mm->entry_size >= sizeof(struct mb2_mmap_entry)) {
+                uint64_t usable_bytes = 0;
+                uint32_t regions = 0;
+                for (uint32_t eoff = sizeof(*mm); eoff + mm->entry_size <= tag->size; eoff += mm->entry_size) {
+                    const struct mb2_mmap_entry *e = (const struct mb2_mmap_entry *)((const uint8_t *)mm + eoff);
+                    if (e->type == 1u) {
+                        usable_bytes += e->len;
+                        regions++;
+                    }
+                }
+                serial_printf("[DimonOS] Multiboot2 mmap: %u usable RAM regions (~%u MB)\n",
+                              regions, (unsigned)(usable_bytes / (1024ULL * 1024ULL)));
+            }
+        } else if (tag->type == MB2_TAG_FRAMEBUFFER && tag->size >= sizeof(struct mb2_tag_framebuffer)) {
+            const struct mb2_tag_framebuffer *fb = (const struct mb2_tag_framebuffer *)tag;
+            if (fb->framebuffer_addr != 0) {
+                g_lfb_base   = fb->framebuffer_addr;
+                g_lfb_pitch  = fb->framebuffer_pitch;
+                g_lfb_width  = fb->framebuffer_width;
+                g_lfb_height = fb->framebuffer_height;
+                g_lfb_bpp    = fb->framebuffer_bpp;
+                serial_printf("[DimonOS] Detected LFB via Multiboot2 FB: base=0x%llX pitch=%u res=%ux%u bpp=%u type=%u\n",
+                              (unsigned long long)g_lfb_base, g_lfb_pitch, g_lfb_width, g_lfb_height, g_lfb_bpp,
+                              fb->framebuffer_type);
+            }
         }
-        g_cmdline[i] = '\0';
-        if (g_cmdline[0]) serial_printf("[DimonOS] Cmdline: %s\n", g_cmdline);
+
+        uint32_t step = (tag->size + 7u) & ~7u;
+        if (step == 0 || step > total_size - off) break;
+        off += step;
     }
 
-    if (mbi->flags & MULTIBOOT_INFO_LOADER) {
-        const char *loader = (const char *)mbi->boot_loader_name;
-        if (loader) serial_printf("[DimonOS] Bootloader: %s\n", loader);
-    }
-
-    if (mbi->flags & MULTIBOOT_INFO_MEM) {
-        serial_printf("[DimonOS] Basic memory: lower=%u KB, upper=%u KB (total ~%u MB)\n",
-                      mbi->mem_lower, mbi->mem_upper, (mbi->mem_upper + 1024) / 1024);
-    }
-
-    /* 1. Try Multiboot Framebuffer table (Flag bit 12) */
-    if ((mbi->flags & MULTIBOOT_INFO_FB) && mbi->framebuffer_addr != 0) {
-        g_lfb_base   = (uint32_t)mbi->framebuffer_addr;
-        g_lfb_pitch  = mbi->framebuffer_pitch;
-        g_lfb_width  = mbi->framebuffer_width;
-        g_lfb_height = mbi->framebuffer_height;
-        g_lfb_bpp    = mbi->framebuffer_bpp;
-        serial_printf("[DimonOS] Detected LFB via Multiboot FB: base=0x%X pitch=%u res=%ux%u bpp=%u type=%u\n",
-                      g_lfb_base, g_lfb_pitch, g_lfb_width, g_lfb_height, g_lfb_bpp, mbi->framebuffer_type);
-    }
-    /* 2. Fallback to VBE mode info table (Flag bit 11) */
-    else if ((mbi->flags & MULTIBOOT_INFO_VBE) && mbi->vbe_mode_info != 0) {
-        const struct vbe_mode_info *vbe = (const struct vbe_mode_info *)mbi->vbe_mode_info;
-        g_lfb_base   = vbe->phys_base;
-        g_lfb_pitch  = vbe->pitch;
-        g_lfb_width  = vbe->Xres;
-        g_lfb_height = vbe->Yres;
-        g_lfb_bpp    = vbe->bpp;
-        serial_printf("[DimonOS] Detected LFB via VBE: base=0x%X pitch=%u res=%ux%u bpp=%u\n",
-                      g_lfb_base, g_lfb_pitch, g_lfb_width, g_lfb_height, g_lfb_bpp);
-    } else {
-        serial_puts("[WARN] Neither Multiboot FB nor VBE table found! Using QEMU stdvga default 0xFD000000\n");
-        g_lfb_base   = 0xFD000000;
+    if (g_lfb_base == 0) {
+        serial_puts("[WARN] Multiboot2 FB tag missing! Using QEMU stdvga default 0xFD000000\n");
+        g_lfb_base   = 0xFD000000ULL;
         g_lfb_pitch  = DIMON64_LFB_WIDTH * 4;
         g_lfb_width  = DIMON64_LFB_WIDTH;
         g_lfb_height = DIMON64_LFB_HEIGHT;
@@ -1424,7 +1440,7 @@ static void on_baremetal_gui_flush(void *userdata) {
     }
 
     /* 3. Single blit of the composed frame to the physical LFB. */
-    uint8_t *dst = (uint8_t *)g_lfb_base;
+    uint8_t *dst = (uint8_t *)(uintptr_t)g_lfb_base;
     if (g_lfb_bpp == 32 || g_lfb_bpp == 0) {
         if (pitch == (uint32_t)(w * 4)) {
             memcpy(dst, g_present, (size_t)h * (size_t)w * 4);

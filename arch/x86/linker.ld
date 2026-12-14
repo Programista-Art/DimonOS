@@ -4,7 +4,7 @@ OUTPUT_FORMAT("elf32-i386")
 SECTIONS {
     . = 1M;
 
-    .multiboot : ALIGN(4) {
+    .multiboot : ALIGN(8) {
         KEEP(*(.multiboot))
     }
 
