@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -239,6 +240,17 @@ def main():
     assert "Shutdown requested; final frame flushed." in serial_text
     assert "Requesting QEMU ACPI power-off." in serial_text
     assert "stopped unexpectedly" not in serial_text
+    reloc_m = re.search(
+        r"\[DimonOS\] Relocatable load base: "
+        r"phys=0x([0-9A-Fa-f]+) \(link=0x([0-9A-Fa-f]+), delta=0x([0-9A-Fa-f]+), mb2_tag21=0x([0-9A-Fa-f]+)\)",
+        serial_text,
+    )
+    assert reloc_m, f"Missing relocatable load base marker in BIOS COM1 output:\n{serial_text}"
+    reloc_phys = int(reloc_m.group(1), 16)
+    reloc_link = int(reloc_m.group(2), 16)
+    reloc_delta = int(reloc_m.group(3), 16)
+    reloc_tag21 = int(reloc_m.group(4), 16)
+    assert reloc_delta != 0 and reloc_phys == reloc_tag21 and reloc_phys == reloc_link + reloc_delta, serial_text
 
     manifest = {
         "iso": str(iso),

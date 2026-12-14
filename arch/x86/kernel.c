@@ -1871,6 +1871,261 @@ static int storage_try_mount_writable(DimonSystem *vm, Dimon64BlockDevice *dev) 
 extern uint8_t _dimon_iso_start[];
 extern uint8_t _dimon_iso_end[];
 
+#ifdef DIMON_SELFTEST
+static void selftest_fail(const char *suite, const char *reason) {
+    serial_printf("[TEST] %s FAIL: %s\n", suite, reason);
+    serial_puts("System halted.\n");
+    for (;;) { cli(); hlt(); }
+}
+
+static void selftest_highmem(void) {
+    const uint64_t FOUR_GIB = 0x100000000ULL;
+    const uint64_t FIVE_GIB = 5ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint64_t max_phys = pmm_max_phys();
+    uint64_t hhdm_sz  = vmm_hhdm_size();
+    uint64_t ram_bytes = pmm_total_frames() * PAGE_SIZE;
+
+    if (max_phys <= FOUR_GIB) selftest_fail("highmem", "pmm_max_phys <= 4 GiB");
+    if (hhdm_sz <= FOUR_GIB)  selftest_fail("highmem", "vmm_hhdm_size <= 4 GiB");
+    if (ram_bytes <= FIVE_GIB) selftest_fail("highmem", "detected usable RAM <= 5 GiB");
+
+    /* Negative range checks: above max_phys or inverted bounds must fail cleanly. */
+    if (pmm_alloc_frame_range(max_phys, ~0ULL) != 0) {
+        selftest_fail("highmem", "alloc at/above pmm_max_phys unexpectedly succeeded");
+    }
+    if (pmm_alloc_frame_range(0x200000000ULL, FOUR_GIB) != 0) {
+        selftest_fail("highmem", "alloc with inverted range unexpectedly succeeded");
+    }
+
+    uint64_t free_before = pmm_free_frames();
+    uint64_t frames[8];
+    for (int i = 0; i < 8; i++) {
+        uint64_t pa = pmm_alloc_frame_range(FOUR_GIB, ~0ULL);
+        if (!pa || pa < FOUR_GIB || (pa & (PAGE_SIZE - 1ULL)) != 0 || pa >= max_phys) {
+            selftest_fail("highmem", "failed to allocate valid frame >= 4 GiB");
+        }
+        for (int j = 0; j < i; j++) {
+            if (frames[j] == pa) selftest_fail("highmem", "duplicate frame allocated >= 4 GiB");
+        }
+        frames[i] = pa;
+
+        uintptr_t va = (uintptr_t)(HHDM_VIRT_BASE + pa);
+        uint64_t pte = vmm_query_pte(va);
+        if (!(pte & PTE_PRESENT) || !(pte & PTE_WRITABLE) || !(pte & PTE_NX)) {
+            selftest_fail("highmem", "HHDM PTE above 4 GiB is not RW+NX");
+        }
+        if (vmm_virt_to_phys(va) != pa) {
+            selftest_fail("highmem", "vmm_virt_to_phys mismatch on HHDM above 4 GiB");
+        }
+
+        volatile uint64_t *p = (volatile uint64_t *)va;
+        uint64_t pat = 0x1A1A000000000000ULL | (pa ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL));
+        p[0]   = pat;
+        p[255] = ~pat;
+        p[511] = pat ^ 0x55AA55AA55AA55AAULL;
+    }
+
+    for (int i = 0; i < 8; i++) {
+        uint64_t pa = frames[i];
+        volatile uint64_t *p = (volatile uint64_t *)(uintptr_t)(HHDM_VIRT_BASE + pa);
+        uint64_t pat = 0x1A1A000000000000ULL | (pa ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL));
+        if (p[0] != pat || p[255] != ~pat || p[511] != (pat ^ 0x55AA55AA55AA55AAULL)) {
+            selftest_fail("highmem", "readback pattern mismatch on >4 GiB frame");
+        }
+    }
+
+    for (int i = 0; i < 8; i++) {
+        pmm_free_frame(frames[i]);
+    }
+    if (pmm_free_frames() != free_before) {
+        selftest_fail("highmem", "PMM free frame count not restored after freeing highmem frames");
+    }
+
+    serial_printf("[TEST] highmem PASS: frames=8 first_pa=0x%llX last_pa=0x%llX max_phys=0x%llX hhdm_mb=%llu free_restored=%llu\n",
+                  (unsigned long long)frames[0],
+                  (unsigned long long)frames[7],
+                  (unsigned long long)max_phys,
+                  (unsigned long long)(hhdm_sz / (1024ULL * 1024ULL)),
+                  (unsigned long long)pmm_free_frames());
+}
+
+static void selftest_vmm_as(void) {
+    VmmAddressSpace *kas = vmm_kernel_as();
+    if (!kas || !kas->is_kernel || !kas->pml4_phys || vmm_current_cr3() != kas->pml4_phys) {
+        selftest_fail("vmm_as", "invalid master kernel address space state");
+    }
+
+    /* Phase 1: positive isolation, permissions, negative validations, and exact 0-frame leak check. */
+    uint64_t free_before = pmm_free_frames();
+    VmmAddressSpace asA, asB;
+    if (vmm_as_create(&asA) != 0 || vmm_as_create(&asB) != 0) {
+        selftest_fail("vmm_as", "vmm_as_create failed");
+    }
+    if (asA.pml4_phys == asB.pml4_phys || asA.pml4_phys == kas->pml4_phys || asA.is_kernel || asB.is_kernel) {
+        selftest_fail("vmm_as", "address spaces share PML4 or wrong is_kernel flag");
+    }
+
+    uint64_t pa_a   = pmm_alloc_frame();
+    uint64_t pa_b   = pmm_alloc_frame();
+    uint64_t pa_rx  = pmm_alloc_frame();
+    uint64_t pa_hi  = pmm_alloc_frame();
+    uint64_t pa_neg = pmm_alloc_frame();
+    if (!pa_a || !pa_b || !pa_rx || !pa_hi || !pa_neg) {
+        selftest_fail("vmm_as", "PMM frame allocation failed");
+    }
+
+    const uintptr_t va_rw = (uintptr_t)0x0000000040000000ULL;
+    const uintptr_t va_rx = (uintptr_t)0x0000000040001000ULL;
+    const uintptr_t va_hi = (uintptr_t)0x00007FFFFFFFE000ULL;
+
+    if (vmm_as_map_user_page(&asA, va_rw, pa_a, PTE_WRITABLE | PTE_NX) != 0)
+        selftest_fail("vmm_as", "map va_rw in asA failed");
+    if (vmm_as_map_user_page(&asB, va_rw, pa_b, PTE_WRITABLE | PTE_NX) != 0)
+        selftest_fail("vmm_as", "map va_rw in asB failed");
+    if (vmm_as_map_user_page(&asA, va_rx, pa_rx, 0) != 0)
+        selftest_fail("vmm_as", "map va_rx (R-X) in asA failed");
+    if (vmm_as_map_user_page(&asA, va_hi, pa_hi, PTE_NX) != 0)
+        selftest_fail("vmm_as", "map va_hi (R--) in asA failed");
+
+    /* Verify hardware PTE bits for RW-, R-X, R--, isolation, and shared kernel half. */
+    uint64_t pte_a  = vmm_as_query_pte(&asA, va_rw);
+    uint64_t pte_rx = vmm_as_query_pte(&asA, va_rx);
+    uint64_t pte_hi = vmm_as_query_pte(&asA, va_hi);
+    if ((pte_a & PTE_ADDR_MASK) != pa_a || !(pte_a & PTE_PRESENT) || !(pte_a & PTE_USER) ||
+        !(pte_a & PTE_WRITABLE) || !(pte_a & PTE_NX)) {
+        selftest_fail("vmm_as", "va_rw PTE in asA has wrong flags/phys");
+    }
+    if ((pte_rx & PTE_ADDR_MASK) != pa_rx || !(pte_rx & PTE_PRESENT) || !(pte_rx & PTE_USER) ||
+        (pte_rx & PTE_WRITABLE) || (pte_rx & PTE_NX)) {
+        selftest_fail("vmm_as", "va_rx PTE in asA is not R-X user");
+    }
+    if ((pte_hi & PTE_ADDR_MASK) != pa_hi || !(pte_hi & PTE_PRESENT) || !(pte_hi & PTE_USER) ||
+        (pte_hi & PTE_WRITABLE) || !(pte_hi & PTE_NX)) {
+        selftest_fail("vmm_as", "va_hi PTE in asA is not R-- user");
+    }
+    if (vmm_as_query_pte(&asB, va_rx) != 0 || vmm_as_query_pte(kas, va_rw) != 0) {
+        selftest_fail("vmm_as", "user mapping leaked into sibling or kernel AS");
+    }
+    uint64_t kpte = vmm_as_query_pte(kas, (uintptr_t)selftest_vmm_as);
+    if (!(kpte & PTE_PRESENT) || vmm_as_query_pte(&asA, (uintptr_t)selftest_vmm_as) != kpte ||
+        vmm_as_query_pte(&asB, (uintptr_t)selftest_vmm_as) != kpte) {
+        selftest_fail("vmm_as", "kernel half PTE mismatch in user AS");
+    }
+    if (vmm_as_query_pte(&asA, (uintptr_t)0x0000800000000000ULL) != 0) {
+        selftest_fail("vmm_as", "non-canonical query returned non-zero PTE");
+    }
+
+    /* Negative mapping tests (11 cases): all must return error. */
+    int neg_ok = 0;
+    if (vmm_as_map_user_page(&asA, (uintptr_t)0x0ULL, pa_neg, PTE_WRITABLE | PTE_NX) != 0) neg_ok++;
+    if (vmm_as_map_user_page(&asA, (uintptr_t)(KERNEL_VMA_BASE + 0x200000ULL), pa_neg, PTE_WRITABLE | PTE_NX) != 0) neg_ok++;
+    if (vmm_as_map_user_page(&asA, (uintptr_t)0x0000800000000000ULL, pa_neg, PTE_WRITABLE | PTE_NX) != 0) neg_ok++;
+    if (vmm_as_map_user_page(&asA, (uintptr_t)0x0000000040002001ULL, pa_neg, PTE_WRITABLE | PTE_NX) != 0) neg_ok++;
+    if (vmm_as_map_user_page(&asA, (uintptr_t)0x0000000040002000ULL, pa_neg + 1ULL, PTE_WRITABLE | PTE_NX) != 0) neg_ok++;
+    if (vmm_as_map_user_page(&asA, (uintptr_t)0x0000000040002000ULL, 0ULL, PTE_WRITABLE | PTE_NX) != 0) neg_ok++;
+    if (vmm_as_map_user_page(&asA, (uintptr_t)0x0000000040002000ULL, pa_neg, PTE_WRITABLE) != 0) neg_ok++; /* RWX rejected */
+    if (vmm_as_map_user_page(&asA, (uintptr_t)0x0000000040002000ULL, pa_neg, PTE_PS | PTE_NX) != 0) neg_ok++;
+    if (vmm_as_map_user_page(&asA, va_rw, pa_neg, PTE_WRITABLE | PTE_NX) != 0) neg_ok++; /* double map rejected */
+    if (vmm_as_map_user_page(kas, (uintptr_t)0x0000000040002000ULL, pa_neg, PTE_WRITABLE | PTE_NX) != 0) neg_ok++;
+    if (vmm_as_map_user_page(NULL, (uintptr_t)0x0000000040002000ULL, pa_neg, PTE_WRITABLE | PTE_NX) != 0) neg_ok++;
+    pmm_free_frame(pa_neg);
+    if (neg_ok != 11) {
+        selftest_fail("vmm_as", "one or more negative map checks unexpectedly succeeded");
+    }
+
+    /* Switch CR3 between asA, asB, and kernel; prove hardware isolation at identical VA. */
+    if (vmm_as_switch(&asA) != 0 || vmm_current_cr3() != asA.pml4_phys) {
+        selftest_fail("vmm_as", "switch to asA failed");
+    }
+    volatile uint64_t *uptr = (volatile uint64_t *)va_rw;
+    *uptr = 0xAAAAAAAAAAAAAAAAULL;
+    if (*uptr != 0xAAAAAAAAAAAAAAAAULL) {
+        selftest_fail("vmm_as", "readback in asA failed");
+    }
+
+    /* Negative destroy check #12: destroying currently active CR3 must fail. */
+    if (vmm_as_destroy(&asA) == 0) {
+        selftest_fail("vmm_as", "destroying active CR3 unexpectedly succeeded");
+    }
+    neg_ok++;
+
+    /* Unmap va_rx while asA is active and verify double-unmap fails cleanly. */
+    uint64_t unmapped_pa = 0;
+    if (vmm_as_unmap_user_page(&asA, va_rx, &unmapped_pa) != 0 || unmapped_pa != pa_rx ||
+        vmm_as_query_pte(&asA, va_rx) != 0) {
+        selftest_fail("vmm_as", "unmap va_rx failed");
+    }
+    if (vmm_as_unmap_user_page(&asA, va_rx, NULL) == 0) {
+        selftest_fail("vmm_as", "double unmap unexpectedly succeeded");
+    }
+    pmm_free_frame(unmapped_pa);
+
+    if (vmm_as_switch(&asB) != 0 || vmm_current_cr3() != asB.pml4_phys) {
+        selftest_fail("vmm_as", "switch to asB failed");
+    }
+    *uptr = 0xBBBBBBBBBBBBBBBBULL;
+    if (*uptr != 0xBBBBBBBBBBBBBBBBULL) {
+        selftest_fail("vmm_as", "readback in asB failed");
+    }
+
+    if (vmm_as_switch(&asA) != 0 || *uptr != 0xAAAAAAAAAAAAAAAAULL) {
+        selftest_fail("vmm_as", "asA user memory corrupted by write in asB");
+    }
+
+    if (vmm_as_switch(kas) != 0 || vmm_current_cr3() != kas->pml4_phys) {
+        selftest_fail("vmm_as", "switch back to kernel AS failed");
+    }
+
+    /* Negative destroy checks #13-#14: NULL and kernel AS must fail. */
+    if (vmm_as_destroy(NULL) == 0) selftest_fail("vmm_as", "destroying NULL AS succeeded");
+    neg_ok++;
+    if (vmm_as_destroy(kas) == 0)  selftest_fail("vmm_as", "destroying kernel AS succeeded");
+    neg_ok++;
+
+    if (vmm_as_destroy(&asA) != 0 || asA.pml4_phys != 0) {
+        selftest_fail("vmm_as", "destroy asA failed");
+    }
+    if (vmm_as_destroy(&asA) == 0) {
+        selftest_fail("vmm_as", "double destroy asA succeeded");
+    }
+    neg_ok++;
+    if (vmm_as_destroy(&asB) != 0 || asB.pml4_phys != 0) {
+        selftest_fail("vmm_as", "destroy asB failed");
+    }
+
+    if (pmm_free_frames() != free_before) {
+        selftest_fail("vmm_as", "frame leak detected after destroying asA and asB");
+    }
+
+    /* Phase 2: prove kernel mappings added AFTER vmm_as_create() are shared automatically. */
+    VmmAddressSpace asDyn;
+    if (vmm_as_create(&asDyn) != 0) selftest_fail("vmm_as", "create asDyn failed");
+    uint64_t pa_dyn = pmm_alloc_frame();
+    if (!pa_dyn) selftest_fail("vmm_as", "alloc pa_dyn failed");
+    if (vmm_map_page((uintptr_t)NAPP_VIRT_BASE, pa_dyn, PTE_WRITABLE | PTE_NX) != 0) {
+        selftest_fail("vmm_as", "map dynamic kernel page at NAPP_VIRT_BASE failed");
+    }
+    if (vmm_as_query_pte(&asDyn, (uintptr_t)NAPP_VIRT_BASE) != vmm_query_pte((uintptr_t)NAPP_VIRT_BASE)) {
+        selftest_fail("vmm_as", "dynamic kernel mapping not visible in pre-existing user AS");
+    }
+    if (vmm_as_switch(&asDyn) != 0) selftest_fail("vmm_as", "switch to asDyn failed");
+    volatile uint64_t *kdyn = (volatile uint64_t *)(uintptr_t)NAPP_VIRT_BASE;
+    *kdyn = 0x123456789ABCDEF0ULL;
+    if (vmm_as_switch(kas) != 0 || *kdyn != 0x123456789ABCDEF0ULL) {
+        selftest_fail("vmm_as", "dynamic shared kernel page write not visible in kernel AS");
+    }
+    vmm_unmap_page((uintptr_t)NAPP_VIRT_BASE);
+    pmm_free_frame(pa_dyn);
+    uint64_t free_before_dyn_destroy = pmm_free_frames();
+    if (vmm_as_destroy(&asDyn) != 0 || pmm_free_frames() != free_before_dyn_destroy + 1ULL) {
+        selftest_fail("vmm_as", "asDyn destroy did not return exact 1 PML4 frame");
+    }
+
+    serial_printf("[TEST] vmm_as PASS: isolation=OK dyn_share=OK neg_checks=%d leak=0 free_restored=%llu\n",
+                  neg_ok, (unsigned long long)free_before);
+}
+#endif
+
 /* --- Kernel Main --- */
 void kernel_main(uint32_t magic, uintptr_t mb_info) {
     serial_init();
@@ -1947,6 +2202,12 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
         buf[0] = 0xC3; /* retq */
         void (*heap_fn)(void) = (void (*)(void))(uintptr_t)buf;
         heap_fn();
+    }
+    if (cmdline_has_token("test=highmem")) {
+        selftest_highmem();
+    }
+    if (cmdline_has_token("test=vmm_as")) {
+        selftest_vmm_as();
     }
 #endif
 
