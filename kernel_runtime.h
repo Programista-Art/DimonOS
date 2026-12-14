@@ -88,4 +88,18 @@ int  disk_sync(DimonDisk *dk);
 #define vm_block_unbind   disk_block_unbind
 #define vm_disk_sync      disk_sync
 
+/* Kernel heap allocator (first-fit, coalescing free). */
+void *kmalloc(size_t size);
+void  kfree(void *ptr);
+
+/* Preemptive threads (round-robin on the PIT timer). */
+void thread_init(void);
+void thread_start_workers(void);
+void thread_yield(void);
+int  thread_create(const char *name, void (*entry)(void));
+int  thread_count(void);
+int  thread_info(int idx, int *pid, const char **name, int *state, uint64_t *ticks);
+int  thread_kill(int pid);
+uint32_t thread_uptime_secs(void);
+
 #endif /* DIMON_KERNEL_RUNTIME_H */

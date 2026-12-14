@@ -83,6 +83,9 @@ make kill-qemu          # Kills any hanging background QEMU instances (Linux)
 
 </p>
 
+# ISO images can be downloaded from GitHub under "Releases" or from SourceForge.
+## SourceForge https://sourceforge.net/projects/dimon-os/
+
 ## Community and Contact
 
 The **Dimon OS** system is being actively and continuously developed by me! If you have any questions, ideas for new features, have found a bug, or simply want to talk about the project, I warmly invite you to join our community and follow my channels:

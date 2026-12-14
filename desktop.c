@@ -109,6 +109,7 @@ static void blit_canvas(int dx, int dy, int w, int h, const uint32_t *src) {
 static int need_redraw = 1;
 static int exit_requested = 0;
 static int start_menu_open = 0;
+static int calendar_open = 0;
 static int active_window;
 static int win_z_count;
 static int win_z_order[8];
@@ -146,8 +147,29 @@ static int calc_op;
 static char calc_buf[32];
 
 /* Notepad */
-static char note_buf[NOTE_BUF_MAX];
+static char *note_buf;           /* heap-allocated via kmalloc */
+static uint32_t note_cap;        /* usable capacity including NUL */
 static int note_len, note_cursor, note_dirty;
+
+/* Ensure note_buf can hold at least nbytes (plus NUL). Returns 0 on success. */
+static int note_ensure(uint32_t nbytes) {
+    uint32_t want = nbytes + 1;
+    if (want < NOTE_BUF_MAX) want = NOTE_BUF_MAX;
+    if (note_buf && note_cap >= want) return 0;
+    char *nb = (char *)kmalloc(want);
+    if (!nb) return -1;
+    if (note_buf) {
+        uint32_t keep = note_len < (int)want ? (uint32_t)note_len : want - 1;
+        for (uint32_t i = 0; i < keep; i++) nb[i] = note_buf[i];
+        nb[keep] = 0;
+        kfree(note_buf);
+    } else {
+        nb[0] = 0;
+    }
+    note_buf = nb;
+    note_cap = want;
+    return 0;
+}
 static char note_path[260];
 static char note_status[64];
 static char note_title[96];
@@ -174,11 +196,18 @@ static int snake_len, snake_dir, snake_score, snake_gameover;
 static int food_x, food_y, snake_tick;
 
 /* Terminal */
-static char term_buf[64];
+/* Terminal: dynamic history via kmalloc, cwd for FS commands. */
+#define TERM_HIST_LINES 50
+#define TERM_LINE_LEN   72
+static char *term_hist;                 /* TERM_HIST_LINES * TERM_LINE_LEN, heap */
+static int term_hist_n;                 /* lines currently stored (0..TERM_HIST_LINES) */
+static int term_hist_scroll;            /* 0 = show newest at bottom */
+static char term_buf[80];
 static int term_len;
-static char term_out[128];
+static char term_cwd[260];              /* current working directory */
 
 static void flag_redraw(void) { need_redraw = 1; }
+static void term_print(const char *s);
 
 static uint8_t g_last_mods;
 
@@ -275,8 +304,18 @@ static void window_open(int id) {
         for (int i = 0; i < snake_len; i++) { snake_x[i] = 10 - i; snake_y[i] = 10; }
         food_x = 20; food_y = 10;
     }
-    if (id == WIN_TERM) { term_len = 0; term_out[0] = 0; str_copy(term_out, "DimonOS Terminal. Type 'help'."); }
-    if (id == WIN_NOTE && note_buf[0] == 0 && note_len == 0) {
+    if (id == WIN_TERM) {
+        term_len = 0; term_buf[0] = 0;
+        term_hist_scroll = 0;
+        if (!term_hist) {
+            term_hist = (char *)kmalloc(TERM_HIST_LINES * TERM_LINE_LEN);
+            term_hist_n = 0;
+        }
+        if (!term_cwd[0]) { term_cwd[0] = '/'; term_cwd[1] = 0; }
+        if (term_hist_n == 0) term_print("DimonOS Terminal. Type 'help'.");
+    }
+    if (id == WIN_NOTE && (!note_buf || note_buf[0] == 0) && note_len == 0) {
+        if (note_ensure(NOTE_BUF_MAX) != 0) return;
         str_copy(note_buf, "Welcome to DimonOS-64 Notepad with FAT16!\nPress Save (F9) to write changes to disk.\nPress Open (F10) to reload text from disk.\n");
         note_len = str_len(note_buf);
         note_cursor = note_len;
@@ -382,18 +421,179 @@ static void wm_draw_window(int id) {
 /* ------------------------------------------------------------------ */
 static void format_clock(char *out, int cap);
 
+/* Decompose RTC Unix time into civil date (UTC). Returns 0 on success. */
+static int rtc_parts(int *y, int *mo, int *d, int *h, int *mi, int *wday) {
+    extern int64_t baremetal_rtc_unix(void);
+    int64_t t = baremetal_rtc_unix();
+    if (t < 0) return -1;
+    int64_t days = t / 86400;
+    int64_t rem = t % 86400;
+    if (h) *h = (int)(rem / 3600);
+    if (mi) *mi = (int)((rem % 3600) / 60);
+    /* 1970-01-01 was a Thursday (=4). */
+    if (wday) *wday = (int)((days + 4) % 7);
+    int64_t z = days + 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097);
+    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int yy = (int)yoe + (int)era * 400;
+    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    unsigned mp = (5 * doy + 2) / 153;
+    unsigned dd = doy - (153 * mp + 2) / 5 + 1;
+    unsigned mm = mp + (mp < 10 ? 3 : -9);
+    if (mm <= 2) yy += 1;
+    if (y) *y = yy;
+    if (mo) *mo = (int)mm;
+    if (d) *d = (int)dd;
+    return 0;
+}
+
+static int days_in_month(int y, int m) {
+    static const int dim[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (m < 1 || m > 12) return 30;
+    if (m == 2) {
+        int leap = ((y % 4 == 0) && (y % 100 != 0)) || (y % 400 == 0);
+        return leap ? 29 : 28;
+    }
+    return dim[m - 1];
+}
+
+/* Weekday of the 1st of (y, m): 0=Sunday .. 6=Saturday. */
+static int wday_of_first(int y, int m) {
+    /* days_from_civil(y, m, 1) + 4 mod 7 */
+    int yy = y - (m <= 2);
+    int64_t era = (yy >= 0 ? yy : yy - 399) / 400;
+    unsigned yoe = (unsigned)(yy - (int)era * 400);
+    unsigned doy = (unsigned)((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + 1 - 1);
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + (int64_t)doe - 719468;
+    return (int)((days + 4) % 7);
+}
+
+static void draw_calendar(void) {
+    int y = 1970, mo = 1, d = 1;
+    if (rtc_parts(&y, &mo, &d, 0, 0, 0) != 0) {
+        /* RTC unavailable: still show the popup with a placeholder month. */
+        y = 1970; mo = 1; d = 1;
+    }
+    int cx = 590, cy = 350, cw = 200, ch = 210;
+    /* drop shadow + face + border */
+    fill_rect(cx + 4, cy + 4, cw, ch, 0xFF000000u);
+    fill_rect(cx, cy, cw, ch, 0xFF243044u);
+    fill_rect(cx, cy, cw, 1, COL_BORDER);
+    fill_rect(cx, cy, 1, ch, COL_BORDER);
+    fill_rect(cx, cy + ch - 1, cw, 1, COL_BORDER);
+    fill_rect(cx + cw - 1, cy, 1, ch, COL_BORDER);
+    /* header */
+    fill_rect(cx, cy, cw, 26, COL_TITLE);
+    {
+        static const char *const months[12] = {
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December"
+        };
+        char title[48];
+        const char *mn = (mo >= 1 && mo <= 12) ? months[mo - 1] : "?";
+        int n = 0;
+        while (mn[n] && n < (int)sizeof(title) - 1) { title[n] = mn[n]; n++; }
+        title[n++] = ' ';
+        num_to_dec(y, title + n);
+        n = str_len(title);
+        int tw = text_measure(title);
+        draw_text(cx + (cw - tw) / 2, cy + 5, title, COL_TEXT);
+    }
+    /* weekday header */
+    static const char *const wd[7] = {"Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"};
+    for (int i = 0; i < 7; i++) {
+        int wx = cx + 6 + i * 28;
+        int tw = text_measure(wd[i]);
+        draw_text(wx + (28 - tw) / 2, cy + 32, wd[i], COL_DIM);
+    }
+    /* day grid */
+    int first = wday_of_first(y, mo);
+    int ndays = days_in_month(y, mo);
+    for (int day = 1; day <= ndays; day++) {
+        int slot = first + day - 1;
+        int col = slot % 7, row = slot / 7;
+        int dx = cx + 6 + col * 28;
+        int dy = cy + 52 + row * 22;
+        if (dy + 18 > cy + ch - 4) break;
+        if (day == d) fill_rect(dx, dy, 26, 18, COL_TITLE);
+        else fill_rect(dx, dy, 26, 18, 0xFF0A0E17u);
+        char num[4];
+        num_to_dec(day, num);
+        int tw = text_measure(num);
+        draw_text(dx + (26 - tw) / 2, dy + 1, num,
+                  (day == d) ? COL_TEXT : COL_DIM);
+    }
+}
+
+/* 48x48 icon graphics (simple multi-pixel fills). */
+static void draw_icon_graphic(int id, int x, int y) {
+    uint32_t dark = 0xFF0A0E17u, white = COL_TEXT, grey = COL_DIM;
+    uint32_t body = 0xFF1E293Bu, green = COL_GREEN, cyan = COL_ACCENT;
+    switch (id) {
+    case WIN_CALC: /* calculator: dark body, display, button grid */
+        fill_rect(x + 8, y + 2, 32, 44, dark);
+        fill_rect(x + 12, y + 6, 24, 12, cyan);
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 3; c++)
+                fill_rect(x + 12 + c * 9, y + 22 + r * 8, 7, 6, grey);
+        break;
+    case WIN_NOTE: /* notepad: white page with lines */
+        fill_rect(x + 8, y + 2, 32, 44, white);
+        for (int i = 0; i < 6; i++) fill_rect(x + 13, y + 10 + i * 6, 22, 2, 0xFF64748Bu);
+        fill_rect(x + 8, y + 2, 32, 6, COL_TITLE);
+        break;
+    case WIN_FILES: /* folder */
+        fill_rect(x + 6, y + 12, 36, 28, 0xFFD97706u);
+        fill_rect(x + 6, y + 8, 16, 8, 0xFFFBBF24u);
+        fill_rect(x + 10, y + 20, 28, 2, 0xFFFBBF24u);
+        break;
+    case WIN_PAINT: /* palette + brush */
+        fill_rect(x + 6, y + 10, 28, 28, white);
+        fill_rect(x + 10, y + 14, 8, 8, 0xFFFF3B30u);
+        fill_rect(x + 20, y + 14, 8, 8, 0xFF34C759u);
+        fill_rect(x + 10, y + 24, 8, 8, COL_TITLE);
+        fill_rect(x + 20, y + 24, 8, 8, 0xFFFFCC00u);
+        fill_rect(x + 30, y + 6, 6, 26, 0xFF94A3B8u);
+        fill_rect(x + 30, y + 4, 6, 8, 0xFF475569u);
+        break;
+    case WIN_INFO: /* monitor */
+        fill_rect(x + 6, y + 8, 36, 26, dark);
+        fill_rect(x + 10, y + 12, 28, 18, cyan);
+        fill_rect(x + 18, y + 34, 12, 6, grey);
+        fill_rect(x + 12, y + 40, 24, 4, grey);
+        break;
+    case WIN_SNAKE: /* snake body + food */
+        fill_rect(x + 6, y + 6, 36, 36, body);
+        fill_rect(x + 12, y + 28, 8, 8, green);
+        fill_rect(x + 20, y + 28, 8, 8, green);
+        fill_rect(x + 20, y + 20, 8, 8, green);
+        fill_rect(x + 28, y + 20, 8, 8, green);
+        fill_rect(x + 34, y + 12, 6, 6, 0xFFFF3B30u);
+        break;
+    case WIN_TERM: /* terminal: black screen with green prompt */
+        fill_rect(x + 4, y + 8, 40, 32, 0xFF000000u);
+        fill_rect(x + 10, y + 16, 6, 10, green);
+        fill_rect(x + 20, y + 22, 14, 3, green);
+        fill_rect(x + 36, y + 22, 3, 3, green);
+        break;
+    default:
+        fill_rect(x, y, 48, 48, body);
+        break;
+    }
+}
+
 static void desktop_draw(void) {
     fill_rect(0, 0, DESK_W, DESK_H, COL_BG);
     fill_rect(0, 0, DESK_W, 28, COL_TOPBAR);
     draw_text(16, 6, "[ DimonOS-64 ]", COL_TEXT);
     text_fit(200, 6, "F1 Menu   1-7 Launch   Alt+Tab Switch", COL_DIM, 444);
-    char clock[32];
-    format_clock(clock, sizeof(clock));
-    draw_text(680, 6, clock, COL_ACCENT);
 
-    /* 7 desktop icons: col1 x=40, col2 x=170 */
-    static const int ix[8] = {0, 40, 40, 40, 40, 40, 170, 170};
-    static const int iy[8] = {0, 50, 120, 190, 260, 330, 50, 120};
+    /* 7 desktop icons: 48x48 squares, labels centered below.
+     * col1 x=48 (icons 1-5), col2 x=160 (icons 6-7). */
+    static const int ix[8] = {0, 48, 48, 48, 48, 48, 160, 160};
+    static const int iy[8] = {0, 50, 130, 210, 290, 370, 50, 130};
     static const uint32_t ic[8] = {
         0, COL_TITLE, 0xFF059669u, 0xFFD97706u, 0xFFDB2777u,
         0xFF7C3AEDu, 0xFF0D9488u, 0xFF4F46E5u
@@ -403,8 +603,13 @@ static void desktop_draw(void) {
         "System Info", "Snake", "Terminal"
     };
     for (int i = 1; i <= 7; i++) {
-        fill_rect(ix[i], iy[i], 110, 54, ic[i]);
-        draw_text(ix[i] + 12, iy[i] + 18, il[i], COL_TEXT);
+        fill_rect(ix[i], iy[i], 48, 48, ic[i]);
+        draw_icon_graphic(i, ix[i], iy[i]);
+        /* label centered below the square */
+        int tw = text_measure(il[i]);
+        int lx = ix[i] + 24 - tw / 2;
+        if (lx < 2) lx = 2;
+        draw_text(lx, iy[i] + 52, il[i], COL_TEXT);
     }
 
     /* Taskbar */
@@ -420,9 +625,29 @@ static void desktop_draw(void) {
         text_fit(bx + 6, 576, WIN_SHORT[id], COL_TEXT, 62);
     }
 
-    /* Start menu popup */
+    /* Clock on the taskbar, bottom-right (hitbox X 660..800, Y 568..600):
+     * fixed plate so the click target always matches the drawn clock. */
+    {
+        char clock[32];
+        format_clock(clock, sizeof(clock));
+        fill_rect(660, 572, 132, 24, COL_PANEL2);
+        int tw = text_measure(clock);
+        int tx = 660 + (132 - tw) / 2;
+        if (tx < 666) tx = 666;
+        draw_text(tx, 576, clock, COL_ACCENT);
+    }
+
+    /* Start menu popup with drop shadow and 1px highlight border */
     if (start_menu_open) {
-        fill_rect(8, 250, 220, 314, COL_MENU);
+        /* drop shadow: black, offset +4 */
+        fill_rect(12, 254, 220, 314, 0xFF000000u);
+        /* menu face (slightly lighter than desktop bg) */
+        fill_rect(8, 250, 220, 314, 0xFF243044u);
+        /* 1px lighter border */
+        fill_rect(8, 250, 220, 1, COL_BORDER);
+        fill_rect(8, 250, 1, 314, COL_BORDER);
+        fill_rect(8, 563, 220, 1, COL_BORDER);
+        fill_rect(227, 250, 1, 314, COL_BORDER);
         fill_rect(8, 250, 220, 28, COL_TITLE);
         draw_text(18, 256, "DimonOS Applications", COL_TEXT);
         static const char *const items[8] = {
@@ -434,45 +659,26 @@ static void desktop_draw(void) {
             draw_text(22, 294 + i * 32, items[i], COL_TEXT);
         }
     }
+
+    /* Calendar popup above the taskbar */
+    if (calendar_open) draw_calendar();
 }
 
 static void format_clock(char *out, int cap) {
-    /* YYYY-MM-DD HH:MM:SS from RTC; "RTC N/A" when unavailable. */
-    int64_t t = 0;
-    int ok = 0;
-    if (g_vm->gui_poll_cb) {
-        /* Use the same path as SYS_RTC_GET: baremetal_rtc_unix when linked. */
-    }
-    /* Time is filled by kernel via vm; read from RTC syscall result. */
-    extern int64_t baremetal_rtc_unix(void);
-    t = baremetal_rtc_unix();
-    ok = (t >= 0);
-    if (!ok) {
+    /* YYYY-MM-DD HH:MM from RTC; "RTC N/A" when unavailable. */
+    int y, mo, d, h, mi;
+    if (rtc_parts(&y, &mo, &d, &h, &mi, 0) != 0) {
         int n = 0;
         const char *s = "RTC N/A";
         while (*s && n < cap - 1) out[n++] = *s++;
         out[n] = 0;
         return;
     }
-    /* Convert Unix seconds to date/time (UTC). */
-    int64_t days = t / 86400;
-    int64_t rem = t % 86400;
-    int hour = (int)(rem / 3600), min = (int)((rem % 3600) / 60), sec = (int)(rem % 60);
-    /* civil_from_days */
-    int64_t z = days + 719468;
-    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-    unsigned doe = (unsigned)(z - era * 146097);
-    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    int y = (int)yoe + (int)era * 400;
-    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    unsigned mp = (5 * doy + 2) / 153;
-    unsigned d = doy - (153 * mp + 2) / 5 + 1;
-    unsigned m = mp + (mp < 10 ? 3 : -9);
-    if (m <= 2) y += 1;
+    /* YYYY-MM-DD HH:MM */
     int n = 0;
-    int parts[6] = {y, (int)m, (int)d, hour, min, sec};
-    int widths[6] = {4, 2, 2, 2, 2, 2};
-    for (int p = 0; p < 6; p++) {
+    int parts[5] = {y, mo, d, h, mi};
+    int widths[5] = {4, 2, 2, 2, 2};
+    for (int p = 0; p < 5; p++) {
         if (p == 3 && n < cap - 1) out[n++] = ' ';
         else if (p > 0 && p < 3 && n < cap - 1) out[n++] = '-';
         else if (p > 3 && n < cap - 1) out[n++] = ':';
@@ -663,6 +869,7 @@ static void note_request_close(void);
 static void note_do_save(void);
 static void note_discard(void);
 static int napp_load_file(const char *path);
+static void term_print(const char *s);
 
 static void dlg_on_click(int x, int y) {
     int fx, fy, fw;
@@ -746,10 +953,15 @@ static void dlg_on_click(int x, int y) {
         if (dlg_mode == 1) {
             uint32_t sz = 0;
             note_len = 0; note_cursor = 0;
-            int rc = dimonfs_read((DimonDisk *)g_vm, full, 0, note_buf, NOTE_BUF_MAX - 1, &sz);
+            if (note_ensure(NOTE_BUF_MAX) != 0) {
+                str_copy(note_status, "Out of memory");
+                dlg_cancel();
+                return;
+            }
+            int rc = dimonfs_read((DimonDisk *)g_vm, full, 0, note_buf, note_cap - 1, &sz);
             if (rc >= 0) {
                 note_len = (int)sz;
-                if (note_len > NOTE_BUF_MAX - 1) note_len = NOTE_BUF_MAX - 1;
+                if (note_len > (int)(note_cap - 1)) note_len = (int)(note_cap - 1);
                 note_buf[note_len] = 0;
                 if (!utf8_valid((const uint8_t *)note_buf, note_len)) {
                     note_len = 0; note_cursor = 0; note_buf[0] = 0;
@@ -964,7 +1176,7 @@ static void note_on_key(int key, int mod) {
     } else if (key < 32 || key > 255) return;
 
     /* Insert one UTF-8 byte sequence (single-byte keys here). */
-    if (note_len >= NOTE_BUF_MAX - 1) return;
+    if (note_len >= (int)(note_cap - 1)) return;
     for (int i = note_len; i > note_cursor; i--) note_buf[i] = note_buf[i - 1];
     note_buf[note_cursor++] = (char)key;
     note_len++;
@@ -1154,16 +1366,20 @@ static void files_on_click(int x, int y) {
                             str_copy(note_path, full);
                             uint32_t sz = 0;
                             note_len = 0;
-                            dimonfs_read((DimonDisk *)g_vm, full, 0, note_buf, NOTE_BUF_MAX - 1, &sz);
-                            note_len = (int)sz;
-                            if (note_len > NOTE_BUF_MAX - 1) note_len = NOTE_BUF_MAX - 1;
-                            note_buf[note_len] = 0;
-                            if (!utf8_valid((const uint8_t *)note_buf, note_len)) {
-                                note_len = 0; note_cursor = 0; note_buf[0] = 0;
-                                str_copy(note_status, "FAT16: Bad encoding");
+                            if (note_ensure(NOTE_BUF_MAX) == 0) {
+                                dimonfs_read((DimonDisk *)g_vm, full, 0, note_buf, note_cap - 1, &sz);
+                                note_len = (int)sz;
+                                if (note_len > (int)(note_cap - 1)) note_len = (int)(note_cap - 1);
+                                note_buf[note_len] = 0;
+                                if (!utf8_valid((const uint8_t *)note_buf, note_len)) {
+                                    note_len = 0; note_cursor = 0; note_buf[0] = 0;
+                                    str_copy(note_status, "FAT16: Bad encoding");
+                                } else {
+                                    note_cursor = note_len;
+                                    note_dirty = 0;
+                                }
                             } else {
-                                note_cursor = note_len;
-                                note_dirty = 0;
+                                str_copy(note_status, "Out of memory");
                             }
                             flag_redraw();
                         } else if (ext[1] == 'a' || ext[1] == 'A') {
@@ -1172,7 +1388,7 @@ static void files_on_click(int x, int y) {
                             if (full[str_len(full) - 1] != '/') str_append(full, "/", sizeof(full));
                             str_append(full, nm, sizeof(full));
                             if (napp_load_file(full) == 0) {
-                                str_copy(term_out, "APP loaded");
+                                term_print("APP loaded");
                             }
                             flag_redraw();
                         }
@@ -1277,25 +1493,46 @@ static void paint_on_drag(int x, int y) {
 /* ------------------------------------------------------------------ */
 static void info_draw(void) {
     draw_window_frame(WIN_INFO, 120, 70, 560, 440, WIN_TITLE[WIN_INFO]);
-    draw_text(150, 120, "CPU: DimonVirtualCPU-64 (RV64)", COL_ACCENT);
-    draw_text(150, 150, "RAM: 64 MB continuous guest pool", COL_GREEN);
-    draw_text(150, 180, "GPU: 800x600 TrueColor LFB", COL_ACCENT);
-    draw_text(150, 210, "FS:  FAT16 8.3 via dimonfs", COL_GREEN);
+    draw_text(150, 110, "CPU: x86 32-bit native (bare-metal)", COL_ACCENT);
+    draw_text(150, 132, "RAM: 64 MB guest pool + 2 MB kernel heap", COL_GREEN);
+    draw_text(150, 154, "GPU: 800x600 TrueColor LFB", COL_ACCENT);
+    draw_text(150, 176, "FS:  FAT16 8.3 via dimonfs", COL_GREEN);
     char line[80];
-    /* storage mode */
-    if (g_vm->disk_writable) draw_text(150, 240, "Storage: WRITABLE disk", COL_GREEN);
-    else if (g_vm->disk_data) draw_text(150, 240, "Storage: READ-ONLY", COL_RED);
-    else draw_text(150, 240, "Storage: NO DISK", COL_RED);
-    /* ticks */
+    if (g_vm->disk_writable) draw_text(150, 198, "Storage: WRITABLE disk", COL_GREEN);
+    else if (g_vm->disk_data) draw_text(150, 198, "Storage: READ-ONLY", COL_RED);
+    else draw_text(150, 198, "Storage: NO DISK", COL_RED);
     extern uint32_t kernel_get_ticks_ms(void);
     num_to_dec((int64_t)kernel_get_ticks_ms(), line);
     str_append(line, " ms uptime", sizeof(line));
-    draw_text(150, 270, line, COL_ACCENT);
-    /* memory bar */
-    draw_text(150, 300, "Memory usage:", COL_DIM);
-    fill_rect(150, 330, 400, 20, COL_TASK_OFF);
-    fill_rect(150, 330, 300, 20, COL_GREEN); /* ~75% visual */
-    draw_text(150, 370, "DimonOS-64 Bare-Metal Native C Desktop", COL_TEXT);
+    draw_text(150, 220, line, COL_ACCENT);
+    /* worker uptime proves preemption */
+    num_to_dec((int64_t)thread_uptime_secs(), line);
+    str_append(line, " s worker uptime", sizeof(line));
+    draw_text(150, 242, line, COL_ACCENT);
+
+    /* Live task table */
+    draw_text(150, 272, "PID  Name             State     CPU ticks", COL_DIM);
+    fill_rect(148, 290, 512, 1, COL_BORDER);
+    static const char *const st_name[4] = {"FREE", "RUN", "READY", "SLEEP"};
+    int row = 0;
+    for (int i = 0; i < 8 && row < 8; i++) {
+        int pid, st; const char *nm; uint64_t tk;
+        if (thread_info(i, &pid, &nm, &st, &tk) != 0) continue;
+        int y = 298 + row * 18;
+        /* PID */
+        num_to_dec(pid, line);
+        draw_text(150, y, line, COL_TEXT);
+        /* Name */
+        text_fit(190, y, nm, COL_TEXT, 140);
+        /* State */
+        draw_text(330, y, (st >= 0 && st < 4) ? st_name[st] : "?",
+                  st == 1 ? COL_GREEN : COL_DIM);
+        /* Ticks */
+        num_to_dec((int64_t)tk, line);
+        draw_text(430, y, line, COL_ACCENT);
+        row++;
+    }
+    if (row == 0) draw_text(150, 298, "(no threads)", COL_DIM);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1382,45 +1619,214 @@ static void snake_on_timer(void) {
 /* ------------------------------------------------------------------ */
 /* Terminal                                                            */
 /* ------------------------------------------------------------------ */
+/* --- Terminal: dynamic history + FAT16 + process commands --- */
+static void term_print(const char *s) {
+    if (!term_hist) return;
+    if (term_hist_n >= TERM_HIST_LINES) {
+        /* drop the oldest line */
+        for (int i = 1; i < TERM_HIST_LINES; i++) {
+            char *dst = term_hist + (i - 1) * TERM_LINE_LEN;
+            char *src = term_hist + i * TERM_LINE_LEN;
+            for (int k = 0; k < TERM_LINE_LEN; k++) dst[k] = src[k];
+        }
+        term_hist_n = TERM_HIST_LINES - 1;
+    }
+    char *dst = term_hist + term_hist_n * TERM_LINE_LEN;
+    int n = 0;
+    while (s[n] && n < TERM_LINE_LEN - 1) { dst[n] = s[n]; n++; }
+    dst[n] = 0;
+    term_hist_n++;
+}
+
+static void term_join_path(const char *arg, char *out, int cap) {
+    if (!arg || !arg[0]) { str_copy(out, term_cwd); return; }
+    if (arg[0] == '/') { str_copy(out, arg); return; }
+    str_copy(out, term_cwd);
+    int n = str_len(out);
+    if (n > 0 && out[n - 1] != '/') str_append(out, "/", cap);
+    str_append(out, arg, cap);
+}
+
+static int term_split_args(char *line, char *argv[], int max) {
+    int argc = 0;
+    char *p = line;
+    while (*p && argc < max) {
+        while (*p == ' ') *p++ = 0;
+        if (!*p) break;
+        argv[argc++] = p;
+        while (*p && *p != ' ') p++;
+    }
+    return argc;
+}
+
 static void term_draw(void) {
     draw_window_frame(WIN_TERM, 100, 60, 600, 460, WIN_TITLE[WIN_TERM]);
     fill_rect(112, 100, 576, 320, 0xFF0A0E17u);
-    draw_text(124, 112, "DimonOS Terminal CLI", COL_ACCENT);
-    draw_text(124, 132, term_out, COL_TEXT);
+    /* history: newest lines at the bottom */
+    int visible = 16; /* (320 - 24) / 18 */
+    int start = term_hist_n - visible - term_hist_scroll;
+    if (start < 0) start = 0;
+    for (int i = 0; i < visible; i++) {
+        int idx = start + i;
+        if (idx >= term_hist_n) break;
+        text_fit(124, 112 + i * 18,
+                 term_hist ? term_hist + idx * TERM_LINE_LEN : "",
+                 COL_TEXT, 560);
+    }
+    /* prompt */
     fill_rect(112, 430, 576, 28, COL_PANEL2);
     draw_text(124, 436, "> ", COL_START);
     draw_text(148, 436, term_buf, COL_TEXT);
     draw_text(148 + term_len * 8, 436, "_", COL_TEXT);
 }
 
-static void term_on_key(int key) {
-    if (key == 13) {
-        /* execute */
-        char cmd[64];
-        str_copy(cmd, term_buf);
-        if (str_eq(cmd, "help")) {
-            str_copy(term_out, "help info clear exit pwd ls run");
-        } else if (str_eq(cmd, "info")) {
-            str_copy(term_out, "DimonOS-64 Bare-Metal Native C");
-        } else if (str_eq(cmd, "clear")) {
-            term_out[0] = 0;
-        } else if (str_eq(cmd, "exit")) {
-            window_close();
+static void term_exec(char *cmdline) {
+    char work[80];
+    int n = 0;
+    while (cmdline[n] && n < 79) { work[n] = cmdline[n]; n++; }
+    work[n] = 0;
+    /* echo the command */
+    char echo[84];
+    str_copy(echo, "> ");
+    str_append(echo, work, sizeof(echo));
+    term_print(echo);
+
+    char *argv[6];
+    int argc = term_split_args(work, argv, 6);
+    if (argc == 0) return;
+    char out[TERM_LINE_LEN];
+    DimonDisk *dk = (DimonDisk *)g_vm;
+
+    if (str_eq(argv[0], "help")) {
+        term_print("help info clear exit pwd cd ls mkdir rm cat ps kill");
+    } else if (str_eq(argv[0], "info")) {
+        term_print("DimonOS-64 bare-metal native C");
+    } else if (str_eq(argv[0], "clear")) {
+        term_hist_n = 0;
+    } else if (str_eq(argv[0], "exit")) {
+        window_close();
+        return;
+    } else if (str_eq(argv[0], "pwd")) {
+        term_print(term_cwd);
+    } else if (str_eq(argv[0], "cd")) {
+        char path[260];
+        term_join_path(argc > 1 ? argv[1] : "/", path, sizeof(path));
+        if (argc > 1 && str_eq(argv[1], "..")) {
+            int l = str_len(term_cwd);
+            while (l > 1 && term_cwd[l - 1] != '/') l--;
+            if (l > 1) l--;
+            term_cwd[l] = 0;
+            if (!term_cwd[0]) { term_cwd[0] = '/'; term_cwd[1] = 0; }
+            term_print(term_cwd);
             return;
-        } else if (str_eq(cmd, "pwd")) {
-            str_copy(term_out, "/");
-        } else if (str_eq(cmd, "ls")) {
-            term_out[0] = 0;
-            for (uint32_t i = 0; i < 16; i++) {
-                Dimon64DirEnt ent;
-                if (dimonfs_list((DimonDisk *)g_vm, "/", i, &ent) != DFS_OK) break;
-                if (term_out[0]) str_append(term_out, " ", sizeof(term_out));
-                str_append(term_out, ent.name, sizeof(term_out));
-            }
-            if (!term_out[0]) str_copy(term_out, "(empty)");
-        } else if (cmd[0]) {
-            str_copy(term_out, "Unknown command");
         }
+        Dimon64DirEnt ent;
+        if (dimonfs_stat(dk, path, &ent) == DFS_OK && (ent.attributes & 0x10)) {
+            str_copy(term_cwd, path);
+            term_print(term_cwd);
+        } else {
+            term_print("cd: not a directory");
+        }
+    } else if (str_eq(argv[0], "ls")) {
+        char path[260];
+        term_join_path(argc > 1 ? argv[1] : ".", path, sizeof(path));
+        if (argc > 1 && argv[1][0] == '/') str_copy(path, argv[1]);
+        int shown = 0;
+        for (uint32_t i = 0; i < 32; i++) {
+            Dimon64DirEnt ent;
+            if (dimonfs_list(dk, path, i, &ent) != DFS_OK) break;
+            char row[TERM_LINE_LEN];
+            row[0] = 0;
+            str_append(row, ent.name, sizeof(row));
+            if (ent.attributes & 0x10) {
+                str_append(row, " <DIR>", sizeof(row));
+            } else {
+                str_append(row, " ", sizeof(row));
+                char sz[16];
+                num_to_dec((int64_t)ent.size, sz);
+                str_append(row, sz, sizeof(row));
+                str_append(row, "B", sizeof(row));
+            }
+            term_print(row);
+            shown++;
+        }
+        if (!shown) term_print("(empty)");
+    } else if (str_eq(argv[0], "mkdir")) {
+        if (argc < 2) { term_print("mkdir <dir>"); return; }
+        char path[260];
+        term_join_path(argv[1], path, sizeof(path));
+        int rc = dimonfs_mkdir(dk, path);
+        term_print(rc == DFS_OK ? "created" :
+                   rc == DFS_ERR_EXISTS ? "mkdir: already exists" : "mkdir: error");
+    } else if (str_eq(argv[0], "rm")) {
+        if (argc < 2) { term_print("rm <file>"); return; }
+        char path[260];
+        term_join_path(argv[1], path, sizeof(path));
+        int rc = dimonfs_remove(dk, path);
+        term_print(rc == DFS_OK ? "removed" : "rm: error");
+    } else if (str_eq(argv[0], "cat")) {
+        if (argc < 2) { term_print("cat <file>"); return; }
+        char path[260];
+        term_join_path(argv[1], path, sizeof(path));
+        char *buf = (char *)kmalloc(4096);
+        if (!buf) { term_print("cat: out of memory"); return; }
+        uint32_t sz = 0;
+        int rc = dimonfs_read(dk, path, 0, buf, 4095, &sz);
+        if (rc < 0) {
+            term_print("cat: cannot read");
+        } else {
+            buf[sz < 4095 ? sz : 4095] = 0;
+            /* split into lines for history */
+            char *p = buf;
+            while (*p) {
+                char line[TERM_LINE_LEN];
+                int k = 0;
+                while (*p && *p != '\n' && k < TERM_LINE_LEN - 1) line[k++] = *p++;
+                line[k] = 0;
+                if (*p == '\n') p++;
+                term_print(line);
+            }
+        }
+        kfree(buf);
+    } else if (str_eq(argv[0], "ps")) {
+        term_print("PID Name           State   Ticks");
+        for (int i = 0; i < 8; i++) {
+            int pid, st; const char *nm; uint64_t tk;
+            if (thread_info(i, &pid, &nm, &st, &tk) != 0) continue;
+            char row[TERM_LINE_LEN];
+            row[0] = 0;
+            char num[12];
+            num_to_dec(pid, num);
+            str_append(row, num, sizeof(row));
+            str_append(row, " ", sizeof(row));
+            str_append(row, nm, sizeof(row));
+            str_append(row, " ", sizeof(row));
+            static const char *const st_name[4] = {"FREE", "RUN", "READY", "SLEEP"};
+            str_append(row, (st >= 0 && st < 4) ? st_name[st] : "?", sizeof(row));
+            str_append(row, " ", sizeof(row));
+            num_to_dec((int64_t)tk, num);
+            str_append(row, num, sizeof(row));
+            term_print(row);
+        }
+    } else if (str_eq(argv[0], "kill")) {
+        if (argc < 2) { term_print("kill <pid>"); return; }
+        int pid = 0;
+        char *p = argv[1];
+        while (*p >= '0' && *p <= '9') { pid = pid * 10 + (*p - '0'); p++; }
+        term_print(thread_kill(pid) == 0 ? "killed" : "kill: no such pid");
+    } else {
+        str_copy(out, "Unknown: ");
+        str_append(out, argv[0], sizeof(out));
+        term_print(out);
+    }
+}
+
+static void term_on_key(int key) {
+    if (!term_hist && key == 13) {
+        /* lazy init */
+    }
+    if (key == 13) {
+        term_exec(term_buf);
         term_len = 0;
         term_buf[0] = 0;
         flag_redraw();
@@ -1431,7 +1837,9 @@ static void term_on_key(int key) {
         flag_redraw();
         return;
     }
-    if (key >= 32 && key < 127 && term_len < 62) {
+    if (key == KEY_PGUP) { if (term_hist_scroll < term_hist_n - 4) term_hist_scroll += 4; flag_redraw(); return; }
+    if (key == KEY_PGDN) { if (term_hist_scroll > 0) term_hist_scroll -= 4; if (term_hist_scroll < 0) term_hist_scroll = 0; flag_redraw(); return; }
+    if (key >= 32 && key < 127 && term_len < (int)sizeof(term_buf) - 1) {
         term_buf[term_len++] = (char)key;
         term_buf[term_len] = 0;
         flag_redraw();
@@ -1523,10 +1931,18 @@ static void handle_click(int x, int y, int btn) {
     /* Dialog first */
     if (dlg_active) { dlg_on_click(x, y); return; }
 
-    /* Taskbar / start button */
+    /* Taskbar / start button / clock */
     if (y >= 568) {
         if (x >= 8 && x < 92) {
+            calendar_open = 0;
             start_menu_open = !start_menu_open;
+            flag_redraw();
+            return;
+        }
+        /* Clock hitbox: bottom-right of the taskbar toggles the calendar. */
+        if (x >= 660 && x < 800) {
+            calendar_open = !calendar_open;
+            start_menu_open = 0;
             flag_redraw();
             return;
         }
@@ -1535,6 +1951,7 @@ static void handle_click(int x, int y, int btn) {
             int bx = 100 + i * 78;
             if (x >= bx && x < bx + 74) {
                 int id = taskbar_map[i];
+                calendar_open = 0;
                 if (active_window == id) window_minimize();
                 else {
                     win_flags[id] &= ~WIN_FLAG_MIN;
@@ -1547,12 +1964,24 @@ static void handle_click(int x, int y, int btn) {
         return;
     }
 
+    /* Calendar: click inside keeps it; outside closes it. */
+    if (calendar_open) {
+        if (x >= 590 && x < 790 && y >= 350 && y < 560) {
+            flag_redraw();
+            return;
+        }
+        calendar_open = 0;
+        flag_redraw();
+        /* fall through */
+    }
+
     /* Start menu */
     if (start_menu_open) {
         if (x >= 8 && x < 228 && y >= 250 && y < 564) {
             int row = (y - 288) / 32;
             if (row >= 0 && row < 7) {
                 start_menu_open = 0;
+                calendar_open = 0;
                 window_open(row + 1);
             } else if (row == 7) {
                 start_menu_open = 0;
@@ -1565,12 +1994,12 @@ static void handle_click(int x, int y, int btn) {
         /* fall through to window hit test */
     }
 
-    /* Desktop icons */
-    if (x < 160 && y >= 50 && y < 384) {
-        static const int iy[8] = {0, 50, 120, 190, 260, 330, 50, 120};
-        static const int ix[8] = {0, 40, 40, 40, 40, 40, 170, 170};
+    /* Desktop icons — hitboxes cover both columns (48x48 square + label). */
+    {
+        static const int iy[8] = {0, 50, 130, 210, 290, 370, 50, 130};
+        static const int ix[8] = {0, 48, 48, 48, 48, 48, 160, 160};
         for (int i = 1; i <= 7; i++) {
-            if (x >= ix[i] && x < ix[i] + 110 && y >= iy[i] && y < iy[i] + 54) {
+            if (x >= ix[i] && x < ix[i] + 48 && y >= iy[i] && y < iy[i] + 68) {
                 window_open(i);
                 return;
             }
@@ -1729,6 +2158,8 @@ static void desktop_init(VM *vm) {
     str_copy(calc_buf, "0");
     str_copy(fm_cwd, "/");
     str_copy(note_title, "[ Notepad ]");
+    str_copy(term_cwd, "/");
+    note_ensure(NOTE_BUF_MAX);   /* heap-backed notepad buffer */
     files_refresh();
     need_redraw = 1;
 }

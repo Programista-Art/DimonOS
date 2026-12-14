@@ -585,6 +585,8 @@ void default_isr_c_handler(void) {
     outb(0x20, 0x20);
 }
 
+void thread_tick(void);   /* defined below */
+
 void irq0_c_handler(void) {
     g_ticks_ms++;
     /* Mute the PC speaker once its tone duration has elapsed. */
@@ -592,6 +594,190 @@ void irq0_c_handler(void) {
         speaker_stop();
     }
     outb(0x20, 0x20);
+    /* Round-robin preemption after EOI so the next thread can take IRQs. */
+    thread_tick();
+}
+
+/* --- Preemptive threads (round-robin on the PIT timer) --- */
+extern void context_switch(uint32_t **old_esp, uint32_t *new_esp);
+
+#define MAX_THREADS   8
+#define TH_STACK_WORDS (4096u)   /* 16 KB per thread */
+#define TH_TICK_SLICE 10         /* 10 ms per quantum at 1 kHz PIT */
+
+enum { TH_FREE = 0, TH_RUNNING = 1, TH_READY = 2, TH_SLEEPING = 3 };
+
+typedef struct {
+    int      pid;
+    int      state;
+    char     name[16];
+    uint32_t *stack;      /* base of the stack array (NULL = main/kernel stack) */
+    uint32_t *esp;        /* saved stack pointer */
+    uint64_t ticks;       /* cumulative CPU ticks consumed */
+    void   (*entry)(void);
+} Thread;
+
+static Thread g_threads[MAX_THREADS];
+static Thread *g_current = NULL;
+static int    g_slice = 0;
+static uint32_t g_uptime_secs = 0;   /* advanced by the test worker */
+
+/* Stacks for non-main threads (indices 1..MAX_THREADS-1). */
+static uint32_t g_th_stacks[MAX_THREADS - 1][TH_STACK_WORDS];
+
+void thread_init(void) {
+    for (int i = 0; i < MAX_THREADS; i++) {
+        g_threads[i].pid = -1;
+        g_threads[i].state = TH_FREE;
+        g_threads[i].stack = NULL;
+        g_threads[i].esp = NULL;
+        g_threads[i].ticks = 0;
+        g_threads[i].name[0] = 0;
+    }
+    /* Slot 0 is the main desktop thread (runs on the kernel stack). */
+    g_threads[0].pid = 0;
+    g_threads[0].state = TH_RUNNING;
+    snprintf(g_threads[0].name, sizeof(g_threads[0].name), "desktop");
+    g_current = &g_threads[0];
+    g_slice = 0;
+}
+
+uint32_t thread_uptime_secs(void) { return g_uptime_secs; }
+
+int thread_count(void) {
+    int n = 0;
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (g_threads[i].state != TH_FREE) n++;
+    return n;
+}
+
+/* Snapshot thread i for the task manager / `ps`. Returns 0 on success. */
+int thread_info(int idx, int *pid, const char **name, int *state, uint64_t *ticks) {
+    if (idx < 0 || idx >= MAX_THREADS) return -1;
+    Thread *t = &g_threads[idx];
+    if (t->state == TH_FREE) return -1;
+    if (pid) *pid = t->pid;
+    if (name) *name = t->name;
+    if (state) *state = t->state;
+    if (ticks) *ticks = t->ticks;
+    return 0;
+}
+
+/* Terminate a thread by pid (never the main/idle thread). */
+int thread_kill(int pid) {
+    if (pid <= 0) return -1;
+    for (int i = 1; i < MAX_THREADS; i++) {
+        if (g_threads[i].pid == pid && g_threads[i].state != TH_FREE) {
+            g_threads[i].state = TH_FREE;
+            g_threads[i].pid = -1;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* First frame of a new thread is built by thread_create(); the entry
+ * function is reached via context_switch's ret.
+ * A new thread is first scheduled in from inside irq0_c_handler, so IF is
+ * still cleared by the interrupt gate. The trampoline re-enables interrupts
+ * before running the real entry, otherwise the timer never fires again. */
+static void thread_trampoline(void) {
+    void (*fn)(void) = g_current->entry;
+    sti();
+    if (fn) fn();
+    /* Thread returned: free the slot and spin on the scheduler. */
+    g_current->state = TH_FREE;
+    g_current->pid = -1;
+    for (;;) thread_yield();
+}
+
+int thread_create(const char *name, void (*entry)(void)) {
+    for (int i = 1; i < MAX_THREADS; i++) {
+        if (g_threads[i].state != TH_FREE) continue;
+        Thread *t = &g_threads[i];
+        t->pid = i;  /* pid == slot for simplicity */
+        t->state = TH_READY;
+        t->ticks = 0;
+        t->entry = entry;
+        snprintf(t->name, sizeof(t->name), "%s", name ? name : "worker");
+        t->stack = g_th_stacks[i - 1];
+        /* Build the initial context_switch frame at the top of the stack. */
+        uint32_t *top = t->stack + TH_STACK_WORDS;
+        /* Layout seen by context_switch's pops + ret:
+         *   [ebp][edi][esi][ebx][thread_trampoline] */
+        *--top = (uint32_t)(uintptr_t)thread_trampoline;  /* ret address */
+        *--top = 0;                            /* ebx */
+        *--top = 0;                            /* esi */
+        *--top = 0;                            /* edi */
+        *--top = 0;                            /* ebp */
+        t->esp = top;
+        return t->pid;
+    }
+    return -1;
+}
+
+static Thread *pick_next(void) {
+    int start = (int)(g_current - g_threads);
+    for (int off = 1; off <= MAX_THREADS; off++) {
+        int i = (start + off) % MAX_THREADS;
+        if (g_threads[i].state == TH_READY || g_threads[i].state == TH_RUNNING) {
+            if (g_threads[i].state == TH_SLEEPING) continue;
+            return &g_threads[i];
+        }
+    }
+    return NULL;
+}
+
+static void schedule(void) {
+    if (!g_current) return;
+    /* Only two or more runnable threads need a switch. */
+    int runnable = 0;
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (g_threads[i].state == TH_READY || g_threads[i].state == TH_RUNNING) runnable++;
+    if (runnable < 2) return;
+
+    Thread *prev = g_current;
+    Thread *next = pick_next();
+    if (!next || next == prev) return;
+    prev->state = (prev->state == TH_RUNNING) ? TH_READY : prev->state;
+    next->state = TH_RUNNING;
+    g_current = next;
+    g_slice = 0;
+    prev->ticks++;
+    context_switch(&prev->esp, next->esp);
+}
+
+/* Called from irq0 after EOI. */
+void thread_tick(void) {
+    if (!g_current) return;
+    g_current->ticks++;
+    g_slice++;
+    if (g_slice >= TH_TICK_SLICE) schedule();
+}
+
+/* Cooperative yield (used by workers and the idle loop). */
+void thread_yield(void) {
+    if (!g_current) return;
+    g_slice = TH_TICK_SLICE;
+    schedule();
+}
+
+/* Test background worker: advances a 1 Hz uptime counter to prove preemption. */
+static void worker_uptime_fn(void) {
+    uint32_t last = 0;
+    for (;;) {
+        uint32_t now = g_ticks_ms;
+        if (now - last >= 1000u) {
+            last = now;
+            g_uptime_secs++;
+        }
+        /* Tiny busy burst then yield; the timer also preempts us. */
+        for (volatile int i = 0; i < 50000; i++) { }
+    }
+}
+
+void thread_start_workers(void) {
+    thread_create("uptime", worker_uptime_fn);
 }
 
 /* --- PS/2 Keyboard Driver (Set 1 Scancodes) --- */
@@ -1125,6 +1311,11 @@ void kernel_main(uint32_t magic, uint32_t mb_info) {
     /* Enable Interrupts */
     sti();
     serial_puts("[DimonOS] Hardware initialized (PIC, IDT, PIT 1000Hz, PS/2 Kbd, PS/2 Mouse 800x600).\n");
+
+    /* Preemptive threads + background worker */
+    thread_init();
+    thread_start_workers();
+    serial_puts("[DimonOS] Thread scheduler online (round-robin, 10ms quantum).\n");
 
     /* Initialize DimonVirtualCPU-64 Virtual Machine */
     static DimonSystem vm;

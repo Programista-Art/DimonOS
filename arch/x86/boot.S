@@ -82,6 +82,26 @@ _start:
     hlt
     jmp 2b
 
+# --- Hardware context switch ---
+# void context_switch(uint32_t **old_esp, uint32_t *new_esp);
+# cdecl: 4(%esp)=old_esp, 8(%esp)=new_esp.
+# Saves callee-saved regs + esp, then restores the next thread's frame.
+.global context_switch
+.type context_switch, @function
+context_switch:
+    push %ebx
+    push %esi
+    push %edi
+    push %ebp
+    mov 20(%esp), %eax      # old_esp (ptr to slot)
+    mov %esp, (%eax)        # *old_esp = current esp
+    mov 24(%esp), %esp      # esp = new_esp
+    pop %ebp
+    pop %edi
+    pop %esi
+    pop %ebx
+    ret
+
 # --- Interrupt Handlers / ISR Stubs ---
 .extern irq0_c_handler
 .extern irq1_c_handler

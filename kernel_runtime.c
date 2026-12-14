@@ -336,3 +336,86 @@ int disk_sync(DimonDisk *dk) {
     if (dk->block_device->flush) return dk->block_device->flush(dk->block_device->context);
     return DISK_ERR_NONE;
 }
+
+/* ---------- kernel heap allocator ----------
+ * First-fit with explicit free list and coalescing on kfree.
+ * Header precedes each block; size is the usable payload length. */
+#define HEAP_SIZE (2u * 1024u * 1024u)
+#define HEAP_ALIGN 16u
+
+static uint8_t kernel_heap[HEAP_SIZE] __attribute__((aligned(16)));
+
+typedef struct HeapBlock {
+    size_t size;            /* usable payload bytes */
+    struct HeapBlock *next; /* next block in address order (NULL = end) */
+    struct HeapBlock *prev;
+    int     free;
+} HeapBlock;
+
+static HeapBlock *g_heap_head = NULL;
+
+static void heap_init(void) {
+    if (g_heap_head) return;
+    g_heap_head = (HeapBlock *)kernel_heap;
+    g_heap_head->size = HEAP_SIZE - sizeof(HeapBlock);
+    g_heap_head->next = NULL;
+    g_heap_head->prev = NULL;
+    g_heap_head->free = 1;
+}
+
+static size_t align_up(size_t n) {
+    return (n + (HEAP_ALIGN - 1)) & ~(size_t)(HEAP_ALIGN - 1);
+}
+
+void *kmalloc(size_t size) {
+    if (size == 0) return NULL;
+    heap_init();
+    size = align_up(size);
+    HeapBlock *b = g_heap_head;
+    while (b) {
+        if (b->free && b->size >= size) {
+            /* Split if the remainder can hold another block header + payload. */
+            size_t remain = b->size - size;
+            if (remain >= sizeof(HeapBlock) + HEAP_ALIGN) {
+                HeapBlock *rest = (HeapBlock *)((uint8_t *)b + sizeof(HeapBlock) + size);
+                rest->size = remain - sizeof(HeapBlock);
+                rest->free = 1;
+                rest->next = b->next;
+                rest->prev = b;
+                if (b->next) b->next->prev = rest;
+                b->next = rest;
+                b->size = size;
+            }
+            b->free = 0;
+            return (uint8_t *)b + sizeof(HeapBlock);
+        }
+        b = b->next;
+    }
+    return NULL;
+}
+
+static void coalesce(HeapBlock *b) {
+    /* Merge with next free block. */
+    if (b->next && b->next->free) {
+        b->size += sizeof(HeapBlock) + b->next->size;
+        b->next = b->next->next;
+        if (b->next) b->next->prev = b;
+    }
+    /* Merge with previous free block. */
+    if (b->prev && b->prev->free) {
+        b->prev->size += sizeof(HeapBlock) + b->size;
+        b->prev->next = b->next;
+        if (b->next) b->next->prev = b->prev;
+    }
+}
+
+void kfree(void *ptr) {
+    if (!ptr) return;
+    heap_init();
+    uint8_t *p = (uint8_t *)ptr;
+    if (p < kernel_heap + sizeof(HeapBlock) || p >= kernel_heap + HEAP_SIZE) return;
+    HeapBlock *b = (HeapBlock *)(p - sizeof(HeapBlock));
+    if (b->free) return; /* double free guard */
+    b->free = 1;
+    coalesce(b);
+}
