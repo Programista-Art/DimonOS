@@ -69,6 +69,7 @@ size_t strlen(const char *s) {
     return len;
 }
 
+#ifndef __x86_64__
 /* --- 64-bit Integer Math Helpers for 32-bit GCC Freestanding Target --- */
 static uint64_t __udivmoddi4(uint64_t num, uint64_t den, uint64_t *rem_p) {
     if (den == 0) {
@@ -124,6 +125,7 @@ int64_t __divmoddi4(int64_t a, int64_t b, int64_t *rem_p) {
     if (rem_p) *rem_p = neg_r ? -(int64_t)rem : (int64_t)rem;
     return neg_q ? -(int64_t)quot : (int64_t)quot;
 }
+#endif
 
 /* --- Lightweight Freestanding vsnprintf / snprintf --- */
 int vsnprintf(char *str, size_t size, const char *format, va_list ap) {
@@ -218,12 +220,12 @@ int vsnprintf(char *str, size_t size, const char *format, va_list ap) {
             if (pos + 1 < size) str[pos] = c;
             pos++;
         } else if (*p == 'p') {
-            uint32_t ptr = (uint32_t)va_arg(ap, void *);
+            uintptr_t ptr = (uintptr_t)va_arg(ap, void *);
             if (pos + 1 < size) str[pos] = '0';
             pos++;
             if (pos + 1 < size) str[pos] = 'x';
             pos++;
-            char buf[16];
+            char buf[20];
             int n = 0;
             if (ptr == 0) buf[n++] = '0';
             while (ptr > 0) {
@@ -611,18 +613,20 @@ static void pic_remap(void) {
     outb(0xA1, 0xEF); io_wait();
 }
 
-/* --- IDT (Interrupt Descriptor Table) --- */
+/* --- IDT (64-bit Interrupt Descriptor Table) --- */
 struct idt_entry {
     uint16_t offset_low;
     uint16_t selector;
-    uint8_t  zero;
+    uint8_t  ist;
     uint8_t  type_attr;
-    uint16_t offset_high;
+    uint16_t offset_mid;
+    uint32_t offset_high;
+    uint32_t zero;
 } __attribute__((packed));
 
 struct idt_ptr {
     uint16_t limit;
-    uint32_t base;
+    uint64_t base;
 } __attribute__((packed));
 
 static struct idt_entry g_idt[256];
@@ -634,19 +638,15 @@ extern void default_isr_stub(void);
 extern uintptr_t isr_stub_table[32];
 
 struct isr_frame {
-    uint32_t edi;
-    uint32_t esi;
-    uint32_t ebp;
-    uint32_t esp_dummy;
-    uint32_t ebx;
-    uint32_t edx;
-    uint32_t ecx;
-    uint32_t eax;
-    uint32_t vector;
-    uint32_t err_code;
-    uint32_t eip;
-    uint32_t cs;
-    uint32_t eflags;
+    uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
+    uint64_t rbp, rdi, rsi, rdx, rcx, rbx, rax;
+    uint64_t vector;
+    uint64_t err_code;
+    uint64_t rip;
+    uint64_t cs;
+    uint64_t rflags;
+    uint64_t rsp;
+    uint64_t ss;
 };
 
 static const char *const g_exc_names[32] = {
@@ -722,29 +722,31 @@ static void panic_fb_puts(int x, int y, const char *s, uint32_t fg, uint32_t bg)
     }
 }
 
-static void idt_set_gate(int num, uint32_t base, uint16_t sel, uint8_t flags) {
-    g_idt[num].offset_low  = (uint16_t)(base & 0xFFFF);
+static void idt_set_gate(int num, uintptr_t base, uint16_t sel, uint8_t ist, uint8_t flags) {
+    g_idt[num].offset_low  = (uint16_t)(base & 0xFFFFu);
     g_idt[num].selector    = sel;
-    g_idt[num].zero        = 0;
+    g_idt[num].ist         = (uint8_t)(ist & 0x07u);
     g_idt[num].type_attr   = flags;
-    g_idt[num].offset_high = (uint16_t)((base >> 16) & 0xFFFF);
+    g_idt[num].offset_mid  = (uint16_t)((base >> 16) & 0xFFFFu);
+    g_idt[num].offset_high = (uint32_t)((base >> 32) & 0xFFFFFFFFu);
+    g_idt[num].zero        = 0;
 }
 
 static void idt_init(void) {
     for (int i = 0; i < 32; i++) {
-        idt_set_gate(i, (uint32_t)isr_stub_table[i], 0x08, 0x8E);
+        idt_set_gate(i, isr_stub_table[i], 0x08, 0, 0x8E);
     }
     for (int i = 32; i < 256; i++) {
-        idt_set_gate(i, (uint32_t)(uintptr_t)default_isr_stub, 0x08, 0x8E);
+        idt_set_gate(i, (uintptr_t)default_isr_stub, 0x08, 0, 0x8E);
     }
 
-    idt_set_gate(0x20, (uint32_t)(uintptr_t)irq0_stub, 0x08, 0x8E);  /* IRQ0: Timer */
-    idt_set_gate(0x21, (uint32_t)(uintptr_t)irq1_stub, 0x08, 0x8E);  /* IRQ1: Keyboard */
-    idt_set_gate(0x2C, (uint32_t)(uintptr_t)irq12_stub, 0x08, 0x8E); /* IRQ12: PS/2 Mouse */
+    idt_set_gate(0x20, (uintptr_t)irq0_stub, 0x08, 0, 0x8E);  /* IRQ0: Timer */
+    idt_set_gate(0x21, (uintptr_t)irq1_stub, 0x08, 0, 0x8E);  /* IRQ1: Keyboard */
+    idt_set_gate(0x2C, (uintptr_t)irq12_stub, 0x08, 0, 0x8E); /* IRQ12: PS/2 Mouse */
 
     struct idt_ptr ptr;
     ptr.limit = (uint16_t)(sizeof(g_idt) - 1);
-    ptr.base  = (uint32_t)(uintptr_t)&g_idt;
+    ptr.base  = (uint64_t)(uintptr_t)&g_idt;
     __asm__ volatile("lidt %0" : : "m"(ptr));
 }
 
@@ -760,7 +762,7 @@ void exception_c_handler(struct isr_frame *f) {
     cli();
     speaker_stop();
 
-    uint32_t cr2 = 0, cr3 = 0;
+    uint64_t cr2 = 0, cr3 = 0;
     __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
 
@@ -768,14 +770,24 @@ void exception_c_handler(struct isr_frame *f) {
     serial_puts("\n=======================================================\n");
     serial_puts("  *** KERNEL PANIC: CPU EXCEPTION ***\n");
     serial_puts("=======================================================\n");
-    serial_printf("Vector : %u (%s)\n", f->vector, name);
-    serial_printf("ErrCode: 0x%X\n", f->err_code);
-    serial_printf("EIP    : 0x%X  CS: 0x%X  EFLAGS: 0x%X\n", f->eip, f->cs, f->eflags);
-    serial_printf("EAX    : 0x%X  EBX: 0x%X  ECX: 0x%X  EDX: 0x%X\n",
-                  f->eax, f->ebx, f->ecx, f->edx);
-    serial_printf("ESI    : 0x%X  EDI: 0x%X  EBP: 0x%X  ESP: 0x%X\n",
-                  f->esi, f->edi, f->ebp, f->esp_dummy);
-    serial_printf("CR2    : 0x%X  CR3: 0x%X\n", cr2, cr3);
+    serial_printf("Vector : %llu (%s)\n", (unsigned long long)f->vector, name);
+    serial_printf("ErrCode: 0x%llX\n", (unsigned long long)f->err_code);
+    serial_printf("RIP    : 0x%llX  CS: 0x%llX  RFLAGS: 0x%llX\n",
+                  (unsigned long long)f->rip, (unsigned long long)f->cs, (unsigned long long)f->rflags);
+    serial_printf("RSP    : 0x%llX  SS: 0x%llX\n",
+                  (unsigned long long)f->rsp, (unsigned long long)f->ss);
+    serial_printf("RAX    : 0x%llX  RBX: 0x%llX  RCX: 0x%llX  RDX: 0x%llX\n",
+                  (unsigned long long)f->rax, (unsigned long long)f->rbx,
+                  (unsigned long long)f->rcx, (unsigned long long)f->rdx);
+    serial_printf("RSI    : 0x%llX  RDI: 0x%llX  RBP: 0x%llX\n",
+                  (unsigned long long)f->rsi, (unsigned long long)f->rdi, (unsigned long long)f->rbp);
+    serial_printf("R8     : 0x%llX  R9 : 0x%llX  R10: 0x%llX  R11: 0x%llX\n",
+                  (unsigned long long)f->r8, (unsigned long long)f->r9,
+                  (unsigned long long)f->r10, (unsigned long long)f->r11);
+    serial_printf("R12    : 0x%llX  R13: 0x%llX  R14: 0x%llX  R15: 0x%llX\n",
+                  (unsigned long long)f->r12, (unsigned long long)f->r13,
+                  (unsigned long long)f->r14, (unsigned long long)f->r15);
+    serial_printf("CR2    : 0x%llX  CR3: 0x%llX\n", (unsigned long long)cr2, (unsigned long long)cr3);
     serial_printf("Thread : pid=%d name=%s\n", thread_current_pid(), thread_current_name());
     serial_puts("System halted.\n");
 
@@ -784,25 +796,33 @@ void exception_c_handler(struct isr_frame *f) {
     const uint32_t hi = 0xFFFDE047u;
     panic_fb_clear(bg);
     char line[128];
-    int y = 32;
-    panic_fb_puts(32, y, "*** KERNEL PANIC: CPU EXCEPTION ***", hi, bg); y += 32;
-    snprintf(line, sizeof(line), "Vector : %u (%s)", f->vector, name);
-    panic_fb_puts(32, y, line, fg, bg); y += 22;
-    snprintf(line, sizeof(line), "ErrCode: 0x%X", f->err_code);
-    panic_fb_puts(32, y, line, fg, bg); y += 22;
-    snprintf(line, sizeof(line), "EIP    : 0x%X  CS: 0x%X  EFLAGS: 0x%X", f->eip, f->cs, f->eflags);
-    panic_fb_puts(32, y, line, fg, bg); y += 22;
-    snprintf(line, sizeof(line), "EAX    : 0x%X  EBX: 0x%X  ECX: 0x%X  EDX: 0x%X",
-             f->eax, f->ebx, f->ecx, f->edx);
-    panic_fb_puts(32, y, line, fg, bg); y += 22;
-    snprintf(line, sizeof(line), "ESI    : 0x%X  EDI: 0x%X  EBP: 0x%X  ESP: 0x%X",
-             f->esi, f->edi, f->ebp, f->esp_dummy);
-    panic_fb_puts(32, y, line, fg, bg); y += 22;
-    snprintf(line, sizeof(line), "CR2    : 0x%X  CR3: 0x%X", cr2, cr3);
-    panic_fb_puts(32, y, line, fg, bg); y += 22;
-    snprintf(line, sizeof(line), "Thread : pid=%d name=%s", thread_current_pid(), thread_current_name());
-    panic_fb_puts(32, y, line, fg, bg); y += 32;
-    panic_fb_puts(32, y, "System halted.", hi, bg);
+    int y = 24;
+    panic_fb_puts(24, y, "*** KERNEL PANIC: CPU EXCEPTION (x86_64) ***", hi, bg); y += 28;
+    snprintf(line, sizeof(line), "Vector : %llu (%s)", (unsigned long long)f->vector, name);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "ErrCode: 0x%llX", (unsigned long long)f->err_code);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "RIP: 0x%llX  CS: 0x%llX  RFLAGS: 0x%llX",
+             (unsigned long long)f->rip, (unsigned long long)f->cs, (unsigned long long)f->rflags);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "RSP: 0x%llX  SS: 0x%llX",
+             (unsigned long long)f->rsp, (unsigned long long)f->ss);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "RAX: 0x%llX  RBX: 0x%llX",
+             (unsigned long long)f->rax, (unsigned long long)f->rbx);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "RCX: 0x%llX  RDX: 0x%llX",
+             (unsigned long long)f->rcx, (unsigned long long)f->rdx);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "RSI: 0x%llX  RDI: 0x%llX  RBP: 0x%llX",
+             (unsigned long long)f->rsi, (unsigned long long)f->rdi, (unsigned long long)f->rbp);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "CR2: 0x%llX  CR3: 0x%llX",
+             (unsigned long long)cr2, (unsigned long long)cr3);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "Thread: pid=%d name=%s", thread_current_pid(), thread_current_name());
+    panic_fb_puts(24, y, line, fg, bg); y += 28;
+    panic_fb_puts(24, y, "System halted.", hi, bg);
 
     for (;;) {
         cli();
@@ -822,22 +842,23 @@ void irq0_c_handler(void) {
 }
 
 /* --- Preemptive threads (round-robin on the PIT timer) --- */
-extern void context_switch(uint32_t **old_esp, uint32_t *new_esp);
+extern void context_switch(uintptr_t **old_rsp, uintptr_t *new_rsp);
 
 #define MAX_THREADS   8
-#define TH_STACK_WORDS (4096u)   /* 16 KB per thread */
+#define TH_STACK_BYTES (16384u)  /* 16 KB per thread */
+#define TH_STACK_WORDS (TH_STACK_BYTES / sizeof(uintptr_t))
 #define TH_TICK_SLICE 10         /* 10 ms per quantum at 1 kHz PIT */
 
 enum { TH_FREE = 0, TH_RUNNING = 1, TH_READY = 2, TH_SLEEPING = 3, TH_ZOMBIE = 4 };
 
 typedef struct {
-    int      pid;
-    int      state;
-    char     name[16];
-    uint32_t *stack;      /* base of the stack array (NULL = main/kernel stack) */
-    uint32_t *esp;        /* saved stack pointer */
-    uint64_t ticks;       /* cumulative CPU ticks consumed */
-    void   (*entry)(void);
+    int       pid;
+    int       state;
+    char      name[16];
+    uintptr_t *stack;     /* base of the stack array (NULL = main/kernel stack) */
+    uintptr_t *rsp;       /* saved stack pointer */
+    uint64_t  ticks;      /* cumulative CPU ticks consumed */
+    void    (*entry)(void);
 } Thread;
 
 static Thread g_threads[MAX_THREADS];
@@ -845,8 +866,8 @@ static Thread *g_current = NULL;
 static int    g_slice = 0;
 static uint32_t g_uptime_secs = 0;   /* advanced by the test worker */
 
-/* Stacks for non-main threads (indices 1..MAX_THREADS-1). */
-static uint32_t g_th_stacks[MAX_THREADS - 1][TH_STACK_WORDS];
+/* Stacks for non-main threads (indices 1..MAX_THREADS-1), 16-byte aligned. */
+static uintptr_t g_th_stacks[MAX_THREADS - 1][TH_STACK_WORDS] __attribute__((aligned(4096)));
 
 static const char *thread_current_name(void) {
     return g_current ? g_current->name : "(none)";
@@ -861,7 +882,7 @@ static void reap_zombies_locked(void) {
         if (&g_threads[i] != g_current && g_threads[i].state == TH_ZOMBIE) {
             g_threads[i].state = TH_FREE;
             g_threads[i].pid = -1;
-            g_threads[i].esp = NULL;
+            g_threads[i].rsp = NULL;
             g_threads[i].entry = NULL;
             g_threads[i].name[0] = 0;
         }
@@ -874,7 +895,7 @@ void thread_init(void) {
         g_threads[i].pid = -1;
         g_threads[i].state = TH_FREE;
         g_threads[i].stack = NULL;
-        g_threads[i].esp = NULL;
+        g_threads[i].rsp = NULL;
         g_threads[i].ticks = 0;
         g_threads[i].entry = NULL;
         g_threads[i].name[0] = 0;
@@ -933,7 +954,7 @@ int thread_kill(int pid) {
             }
             g_threads[i].state = TH_FREE;
             g_threads[i].pid = -1;
-            g_threads[i].esp = NULL;
+            g_threads[i].rsp = NULL;
             g_threads[i].entry = NULL;
             g_threads[i].name[0] = 0;
             irq_restore(flags);
@@ -974,16 +995,19 @@ int thread_create(const char *name, void (*entry)(void)) {
         t->entry = entry;
         snprintf(t->name, sizeof(t->name), "%s", name ? name : "worker");
         t->stack = g_th_stacks[i - 1];
-        /* Build the initial context_switch frame at the top of the stack. */
-        uint32_t *top = t->stack + TH_STACK_WORDS;
-        /* Layout seen by context_switch's pops + ret:
-         *   [ebp][edi][esi][ebx][thread_trampoline] */
-        *--top = (uint32_t)(uintptr_t)thread_trampoline;  /* ret address */
-        *--top = 0;                            /* ebx */
-        *--top = 0;                            /* esi */
-        *--top = 0;                            /* edi */
-        *--top = 0;                            /* ebp */
-        t->esp = top;
+        /* Build the initial SysV x86_64 context_switch frame at stack top.
+         * Stack top is 16-byte aligned; push a dummy return address first so
+         * thread_trampoline is entered with RSP % 16 == 8 (SysV ABI). */
+        uintptr_t *top = t->stack + TH_STACK_WORDS;
+        *--top = 0;                                       /* dummy ret addr */
+        *--top = (uintptr_t)thread_trampoline;            /* context_switch retq */
+        *--top = 0;                                       /* rbx */
+        *--top = 0;                                       /* rbp */
+        *--top = 0;                                       /* r12 */
+        *--top = 0;                                       /* r13 */
+        *--top = 0;                                       /* r14 */
+        *--top = 0;                                       /* r15 */
+        t->rsp = top;
         int pid = t->pid;
         irq_restore(flags);
         return pid;
@@ -1027,7 +1051,7 @@ static void schedule_locked(void) {
     g_current = next;
     g_slice = 0;
     prev->ticks++;
-    context_switch(&prev->esp, next->esp);
+    context_switch(&prev->rsp, next->rsp);
     reap_zombies_locked();
 }
 
@@ -1612,12 +1636,13 @@ extern uint8_t _dimon_iso_start[];
 extern uint8_t _dimon_iso_end[];
 
 /* --- Kernel Main --- */
-void kernel_main(uint32_t magic, uint32_t mb_info) {
+void kernel_main(uint32_t magic, uintptr_t mb_info) {
     serial_init();
     serial_puts("\n=======================================================\n");
-    serial_puts("  DimonOS-64 Native Bare-Metal Kernel (x86_32 -> RV64)  \n");
+    serial_puts("  DimonOS-64 Native Bare-Metal Kernel (x86_64 Higher-Half)\n");
     serial_puts("=======================================================\n");
     serial_puts("Starting DimonOS-64 native desktop...\n");
+    serial_printf("[DimonOS] kernel_main VMA=%p\n", (void *)(uintptr_t)kernel_main);
 
     /* Parse Multiboot information & detect LFB */
     parse_multiboot(magic, mb_info);

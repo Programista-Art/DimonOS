@@ -30,75 +30,52 @@ mb2_fb_tag_end:
     .long 8
 mb2_header_end:
 
-# Global Descriptor Tables (64-bit long mode + 32-bit protected mode)
-.section .data
+# Low-memory boot GDT (used during 32-bit -> 64-bit transition)
+.section .boot.data, "aw"
 .align 16
-gdt64_start:
-    # 0x00: Null descriptor
+gdt64_low:
     .quad 0
-    # 0x08: 64-bit Kernel Code Segment (L=1, D=0, P=1, DPL=0, S=1, Type=0xA)
-    .quad 0x00AF9A000000FFFF
-    # 0x10: 64-bit Kernel Data Segment (D=1, P=1, DPL=0, S=1, Type=0x2)
-    .quad 0x00CF92000000FFFF
-    # 0x18: 32-bit Compatibility Code Segment (L=0, D=1, P=1, DPL=0, S=1, Type=0xA)
-    .quad 0x00CF9A000000FFFF
-gdt64_end:
+    .quad 0x00AF9A000000FFFF   # 0x08: 64-bit Kernel Code
+    .quad 0x00CF92000000FFFF   # 0x10: 64-bit Kernel Data
+gdt64_low_end:
 
-gdt64_descriptor:
-    .word gdt64_end - gdt64_start - 1
-    .long gdt64_start
+gdt64_low_ptr:
+    .word gdt64_low_end - gdt64_low - 1
+    .long gdt64_low
 
-.align 16
-gdt_start:
-    # 0x00: Null descriptor
-    .quad 0
-
-    # 0x08: Kernel 32-bit Code Segment (Base=0, Limit=4GB, Ring 0, Exec/Read)
-    .word 0xFFFF, 0x0000
-    .byte 0x00, 0x9A, 0xCF, 0x00
-
-    # 0x10: Kernel 32-bit Data Segment (Base=0, Limit=4GB, Ring 0, Read/Write)
-    .word 0xFFFF, 0x0000
-    .byte 0x00, 0x92, 0xCF, 0x00
-gdt_end:
-
-gdt_descriptor:
-    .word gdt_end - gdt_start - 1
-    .long gdt_start
-
-.global g_boot_long_mode_ok
-.global g_boot_efer_lo
-g_boot_long_mode_ok:
-    .long 0
-g_boot_efer_lo:
-    .long 0
-
-.section .bss
+# Low-memory boot page tables and temporary boot stack
+.section .boot.bss, "aw", @nobits
 .align 4096
+.global boot_pml4
 boot_pml4:
     .skip 4096
-boot_pdpt:
+boot_pdpt_lo:
     .skip 4096
-boot_pd:
+boot_pd_lo:
     .skip 4096 * 4
+boot_pdpt_hi:
+    .skip 4096
+boot_pd_hi:
+    .skip 4096
 
 .align 16
-stack_bottom:
-.skip 16384
-stack_top:
+boot_stack_bottom:
+    .skip 4096
+boot_stack_top:
 
-.section .text
+# 32-bit Multiboot2 entry & Long Mode trampoline
+.section .boot.text, "ax"
 .code32
 .global _start
 .type _start, @function
 _start:
     cli
-    # Preserve Multiboot2 magic (EAX) and info pointer (EBX)
+    # Preserve Multiboot2 magic (EAX) and info physical pointer (EBX)
     mov %eax, %edi
     mov %ebx, %esi
-    mov $stack_top, %esp
+    mov $boot_stack_top, %esp
 
-    # Verify CPUID extended function and Long Mode (bit 29)
+    # Verify CPUID extended leaf and Long Mode (EDX bit 29)
     mov $0x80000000, %eax
     cpuid
     cmp $0x80000001, %eax
@@ -108,24 +85,29 @@ _start:
     test $(1 << 29), %edx
     jz no_long_mode
 
-    # Zero boot page tables (PML4 + PDPT + 4 PDs = 6 pages = 6144 dwords)
+    # Zero boot page tables (PML4 + PDPT_lo + 4 PD_lo + PDPT_hi + PD_hi = 8 pages)
     push %edi
     mov $boot_pml4, %edi
     xor %eax, %eax
-    mov $(6 * 1024), %ecx
+    mov $(8 * 1024), %ecx
     cld
     rep stosl
     pop %edi
 
-    # PML4[0] -> boot_pdpt | Present | Writable
-    mov $boot_pdpt, %eax
+    # PML4[0] -> boot_pdpt_lo | P | RW (identity map 0..4 GiB)
+    mov $boot_pdpt_lo, %eax
     or $0x03, %eax
     mov %eax, boot_pml4
 
-    # PDPT[0..3] -> boot_pd[0..3] | Present | Writable (4 GiB identity map)
-    mov $boot_pd, %eax
+    # PML4[511] -> boot_pdpt_hi | P | RW (higher half 0xFFFFFFFF80000000..)
+    mov $boot_pdpt_hi, %eax
     or $0x03, %eax
-    mov $boot_pdpt, %ebx
+    mov %eax, boot_pml4 + 511 * 8
+
+    # PDPT_lo[0..3] -> boot_pd_lo[0..3] | P | RW
+    mov $boot_pd_lo, %eax
+    or $0x03, %eax
+    mov $boot_pdpt_lo, %ebx
     mov $4, %ecx
 1:
     mov %eax, (%ebx)
@@ -133,8 +115,8 @@ _start:
     add $8, %ebx
     loop 1b
 
-    # Populate 2048 x 2 MiB identity pages in boot_pd (0 .. 4 GiB)
-    mov $boot_pd, %ebx
+    # Populate 2048 x 2 MiB identity pages in boot_pd_lo (0 .. 4 GiB)
+    mov $boot_pd_lo, %ebx
     mov $0x00000083, %eax      # Present | Writable | PS (2 MiB)
     mov $2048, %ecx
 2:
@@ -143,6 +125,22 @@ _start:
     add $0x00200000, %eax
     add $8, %ebx
     loop 2b
+
+    # PDPT_hi[510] -> boot_pd_hi | P | RW (0xFFFFFFFF80000000 .. 0xFFFFFFFFBFFFFFFF -> phys 0..1 GiB)
+    mov $boot_pd_hi, %eax
+    or $0x03, %eax
+    mov %eax, boot_pdpt_hi + 510 * 8
+
+    # Populate 512 x 2 MiB pages in boot_pd_hi (0 .. 1 GiB)
+    mov $boot_pd_hi, %ebx
+    mov $0x00000083, %eax      # Present | Writable | PS (2 MiB)
+    mov $512, %ecx
+3:
+    mov %eax, (%ebx)
+    movl $0, 4(%ebx)
+    add $0x00200000, %eax
+    add $8, %ebx
+    loop 3b
 
     # Enable PAE (CR4.PAE = bit 5)
     mov %cr4, %eax
@@ -153,20 +151,20 @@ _start:
     mov $boot_pml4, %eax
     mov %eax, %cr3
 
-    # Set EFER.LME (bit 8 in MSR 0xC0000080)
+    # Enable IA32_EFER.LME (bit 8)
     mov $0xC0000080, %ecx
     rdmsr
     or $(1 << 8), %eax
     wrmsr
 
-    # Enable paging (CR0.PG = bit 31) -> activates IA-32e compatibility mode
+    # Enable paging (CR0.PG = bit 31)
     mov %cr0, %eax
     or $(1 << 31), %eax
     mov %eax, %cr0
 
-    # Load 64-bit GDT and far jump into 64-bit long mode
-    lgdt gdt64_descriptor
-    ljmp $0x08, $long_mode_trampoline
+    # Load 64-bit GDT and far-jump into 64-bit long mode
+    lgdt gdt64_low_ptr
+    ljmp $0x08, $long_mode_low
 
 no_long_mode:
     cli
@@ -174,7 +172,7 @@ no_long_mode:
     jmp no_long_mode
 
 .code64
-long_mode_trampoline:
+long_mode_low:
     mov $0x10, %ax
     mov %ax, %ds
     mov %ax, %es
@@ -182,92 +180,147 @@ long_mode_trampoline:
     mov %ax, %gs
     mov %ax, %ss
 
-    # Record IA32_EFER (confirming EFER.LMA = bit 10) while executing in 64-bit mode
+    # Jump to higher-half kernel at 0xFFFFFFFF80xxxxxx
+    movabs $long_mode_high, %rax
+    jmp *%rax
+
+# ================= Higher-Half 64-bit Kernel Sections =================
+.section .data
+.align 16
+.global gdt64_high
+gdt64_high:
+    .quad 0                    # 0x00: Null
+    .quad 0x00AF9A000000FFFF   # 0x08: 64-bit Kernel Code
+    .quad 0x00CF92000000FFFF   # 0x10: 64-bit Kernel Data
+gdt64_high_end:
+
+gdt64_high_ptr:
+    .word gdt64_high_end - gdt64_high - 1
+    .quad gdt64_high
+
+.global g_boot_long_mode_ok
+.global g_boot_efer_lo
+g_boot_long_mode_ok:
+    .long 0
+g_boot_efer_lo:
+    .long 0
+
+.section .bss
+.align 4096
+.global kernel_stack_bottom
+.global kernel_stack_top
+kernel_stack_bottom:
+    .skip 16384
+kernel_stack_top:
+
+.section .text
+.code64
+long_mode_high:
+    # Reload higher-half GDTR and segments
+    lgdt gdt64_high_ptr(%rip)
+    pushq $0x08
+    leaq 1f(%rip), %rax
+    pushq %rax
+    lretq
+1:
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+    mov %ax, %ss
+
+    # Switch to higher-half 16-byte aligned kernel stack
+    leaq kernel_stack_top(%rip), %rsp
+    xor %rbp, %rbp
+
+    # Record IA32_EFER in higher-half globals
     mov $0xC0000080, %ecx
     rdmsr
     movl %eax, g_boot_efer_lo(%rip)
     movl $1, g_boot_long_mode_ok(%rip)
 
-    # Step 1 only: transition back to 32-bit protected mode so the i386 C kernel
-    # runs and passes regression until Step 2 switches the kernel build to -m64.
-    sub $8, %rsp
-    movl $compat32_return, (%rsp)
-    movl $0x18, 4(%rsp)
-    lretl
-
-.code32
-compat32_return:
-    # Disable paging (CR0.PG = 0)
-    mov %cr0, %eax
-    and $~(1 << 31), %eax
-    mov %eax, %cr0
-
-    # Clear EFER.LME
-    mov $0xC0000080, %ecx
-    rdmsr
-    and $~(1 << 8), %eax
-    wrmsr
-
-    # Disable PAE (CR4.PAE = 0)
-    mov %cr4, %eax
-    and $~(1 << 5), %eax
-    mov %eax, %cr4
-
-    # Load 32-bit GDT and reload segments
-    lgdt gdt_descriptor
-    ljmp $0x08, $3f
-3:
-    mov $0x10, %cx
-    mov %cx, %ds
-    mov %cx, %es
-    mov %cx, %fs
-    mov %cx, %gs
-    mov %cx, %ss
-    mov $stack_top, %esp
-
-    # Call kernel_main(uint32_t magic, uint32_t mb_info)
-    push %esi           # Multiboot2 info pointer
-    push %edi           # Multiboot2 magic
+    # Zero-extend 32-bit Multiboot2 args for SysV x86_64 kernel_main(rdi, rsi)
+    movl %edi, %edi
+    movl %esi, %esi
+    cld
     call kernel_main
 
     cli
-4:
+2:
     hlt
-    jmp 4b
+    jmp 2b
 
-# --- Hardware context switch ---
-# void context_switch(uint32_t **old_esp, uint32_t *new_esp);
-# cdecl: 4(%esp)=old_esp, 8(%esp)=new_esp.
-# Saves callee-saved regs + esp, then restores the next thread's frame.
+# --- Hardware context switch (SysV x86_64 ABI) ---
+# void context_switch(uintptr_t **old_rsp, uintptr_t *new_rsp);
 .global context_switch
 .type context_switch, @function
 context_switch:
-    push %ebx
-    push %esi
-    push %edi
-    push %ebp
-    mov 20(%esp), %eax      # old_esp (ptr to slot)
-    mov %esp, (%eax)        # *old_esp = current esp
-    mov 24(%esp), %esp      # esp = new_esp
-    pop %ebp
-    pop %edi
-    pop %esi
-    pop %ebx
-    ret
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, (%rdi)
+    movq %rsi, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    retq
 
-# --- Interrupt Handlers / ISR Stubs ---
+# --- 64-bit Interrupt / Exception Stubs ---
 .extern irq0_c_handler
 .extern irq1_c_handler
 .extern irq12_c_handler
 .extern default_isr_c_handler
 .extern exception_c_handler
 
+.macro PUSH_ALL_GPRS
+    pushq %rax
+    pushq %rbx
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %rbp
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+.endm
+
+.macro POP_ALL_GPRS
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rbp
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rbx
+    popq %rax
+.endm
+
 .macro ISR_NOERR num
 .global isr\num\()_stub
 .type isr\num\()_stub, @function
 isr\num\()_stub:
-    pushl $0
-    pushl $\num
+    pushq $0
+    pushq $\num
     jmp isr_common_stub
 .endm
 
@@ -275,7 +328,7 @@ isr\num\()_stub:
 .global isr\num\()_stub
 .type isr\num\()_stub, @function
 isr\num\()_stub:
-    pushl $\num
+    pushq $\num
     jmp isr_common_stub
 .endm
 
@@ -313,72 +366,70 @@ ISR_ERR   30
 ISR_NOERR 31
 
 isr_common_stub:
-    pushal
+    PUSH_ALL_GPRS
+    movq %rsp, %rdi
     cld
-    push %esp
     call exception_c_handler
-    add $4, %esp
-    popal
-    add $8, %esp
-    iretl
+    POP_ALL_GPRS
+    addq $16, %rsp
+    iretq
 
 .section .rodata
-.align 4
+.align 8
 .global isr_stub_table
 isr_stub_table:
-    .long isr0_stub,  isr1_stub,  isr2_stub,  isr3_stub
-    .long isr4_stub,  isr5_stub,  isr6_stub,  isr7_stub
-    .long isr8_stub,  isr9_stub,  isr10_stub, isr11_stub
-    .long isr12_stub, isr13_stub, isr14_stub, isr15_stub
-    .long isr16_stub, isr17_stub, isr18_stub, isr19_stub
-    .long isr20_stub, isr21_stub, isr22_stub, isr23_stub
-    .long isr24_stub, isr25_stub, isr26_stub, isr27_stub
-    .long isr28_stub, isr29_stub, isr30_stub, isr31_stub
+    .quad isr0_stub,  isr1_stub,  isr2_stub,  isr3_stub
+    .quad isr4_stub,  isr5_stub,  isr6_stub,  isr7_stub
+    .quad isr8_stub,  isr9_stub,  isr10_stub, isr11_stub
+    .quad isr12_stub, isr13_stub, isr14_stub, isr15_stub
+    .quad isr16_stub, isr17_stub, isr18_stub, isr19_stub
+    .quad isr20_stub, isr21_stub, isr22_stub, isr23_stub
+    .quad isr24_stub, isr25_stub, isr26_stub, isr27_stub
+    .quad isr28_stub, isr29_stub, isr30_stub, isr31_stub
 
 .section .text
-
 .global irq0_stub
 .type irq0_stub, @function
 irq0_stub:
-    pushal
+    PUSH_ALL_GPRS
     cld
     call irq0_c_handler
-    popal
-    iretl
+    POP_ALL_GPRS
+    iretq
 
 .global irq1_stub
 .type irq1_stub, @function
 irq1_stub:
-    pushal
+    PUSH_ALL_GPRS
     cld
     call irq1_c_handler
-    popal
-    iretl
+    POP_ALL_GPRS
+    iretq
 
 .global irq12_stub
 .type irq12_stub, @function
 irq12_stub:
-    pushal
+    PUSH_ALL_GPRS
     cld
     call irq12_c_handler
-    popal
-    iretl
+    POP_ALL_GPRS
+    iretq
 
 .global default_isr_stub
 .type default_isr_stub, @function
 default_isr_stub:
-    pushal
+    PUSH_ALL_GPRS
     cld
     call default_isr_c_handler
-    popal
-    iretl
+    POP_ALL_GPRS
+    iretq
 
 # --- Embedded Assets ---
 #ifndef DISK_IMAGE_PATH
 #define DISK_IMAGE_PATH "dimon-disk.img"
 #endif
 .section .rodata
-.align 4
+.align 8
 .global _dimon_iso_start
 .global _dimon_iso_end
 _dimon_iso_start:
