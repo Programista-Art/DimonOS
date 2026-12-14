@@ -62,10 +62,17 @@ static int ata_wait_drq(uint32_t timeout) {
     return 0;
 }
 
+static void ata_delay_400ns(void) {
+    (void)inb(ATA_PRIMARY_CTRL);
+    (void)inb(ATA_PRIMARY_CTRL);
+    (void)inb(ATA_PRIMARY_CTRL);
+    (void)inb(ATA_PRIMARY_CTRL);
+}
+
 static int ata_select_master(uint32_t lba) {
     if (!ata_wait_not_busy(ATA_TIMEOUT_POLLS)) return 0;
-    outb(ATA_PRIMARY_BASE + ATA_REG_DRIVE, 0xE0 | ((lba >> 24) & 0x0F));
-    io_wait();
+    outb(ATA_PRIMARY_BASE + ATA_REG_DRIVE, (uint8_t)(0xE0u | ((lba >> 24) & 0x0Fu)));
+    ata_delay_400ns();
     return ata_wait_not_busy(ATA_TIMEOUT_POLLS);
 }
 
@@ -208,8 +215,9 @@ int ata_detect(Dimon64BlockDevice *device) {
     context.writable = 0;
     context.flush_supported = 0;
 
-    outb(ATA_PRIMARY_CTRL, 0x00);
-    io_wait();
+    /* Pure PIO polling: set nIEN to mask spurious primary IDE interrupts. */
+    outb(ATA_PRIMARY_CTRL, ATA_CTL_nIEN);
+    ata_delay_400ns();
 
     uint8_t status = inb(ATA_PRIMARY_BASE + ATA_REG_STATUS);
     if (status == 0xFF) {

@@ -1494,8 +1494,8 @@ static void paint_on_drag(int x, int y) {
 /* ------------------------------------------------------------------ */
 static void info_draw(void) {
     draw_window_frame(WIN_INFO, 120, 70, 560, 440, WIN_TITLE[WIN_INFO]);
-    draw_text(150, 110, "CPU: x86 32-bit native (bare-metal)", COL_ACCENT);
-    draw_text(150, 132, "RAM: 64 MB guest pool + 2 MB kernel heap", COL_GREEN);
+    draw_text(150, 110, "CPU: x86_64 Long Mode (higher-half bare-metal)", COL_ACCENT);
+    draw_text(150, 132, "RAM: 4-level paging + PMM + dynamic kernel heap", COL_GREEN);
     draw_text(150, 154, "GPU: 800x600 TrueColor LFB", COL_ACCENT);
     draw_text(150, 176, "FS:  FAT16 8.3 via dimonfs", COL_GREEN);
     char line[80];

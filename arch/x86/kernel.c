@@ -146,9 +146,24 @@ int vsnprintf(char *str, size_t size, const char *format, va_list ap) {
             continue;
         }
 
+        int zero_pad = 0;
+        int width = 0;
+        if (*p == '0') {
+            zero_pad = 1;
+            p++;
+        }
+        while (*p >= '0' && *p <= '9') {
+            width = width * 10 + (*p - '0');
+            p++;
+        }
+
         int is_long_long = 0;
         int is_long = 0;
-        if (*p == 'l') {
+        if (*p == 'z') {
+            is_long_long = (sizeof(size_t) == 8);
+            is_long = (sizeof(size_t) == 4);
+            p++;
+        } else if (*p == 'l') {
             p++;
             if (*p == 'l') {
                 is_long_long = 1;
@@ -168,18 +183,25 @@ int vsnprintf(char *str, size_t size, const char *format, va_list ap) {
             }
         } else if (*p == 'd' || *p == 'i') {
             int64_t val = is_long_long ? va_arg(ap, int64_t) : (is_long ? va_arg(ap, long) : va_arg(ap, int));
+            uint64_t u;
             if (val < 0) {
                 if (pos + 1 < size) str[pos] = '-';
                 pos++;
-                val = -val;
+                u = (uint64_t)(-(val + 1)) + 1ULL;
+            } else {
+                u = (uint64_t)val;
             }
             char buf[24];
             int n = 0;
-            uint64_t u = (uint64_t)val;
             if (u == 0) buf[n++] = '0';
             while (u > 0) {
                 buf[n++] = (char)('0' + (u % 10));
                 u /= 10;
+            }
+            while (n < width) {
+                if (pos + 1 < size) str[pos] = zero_pad ? '0' : ' ';
+                pos++;
+                width--;
             }
             while (n > 0) {
                 if (pos + 1 < size) str[pos] = buf[--n];
@@ -194,6 +216,11 @@ int vsnprintf(char *str, size_t size, const char *format, va_list ap) {
             while (u > 0) {
                 buf[n++] = (char)('0' + (u % 10));
                 u /= 10;
+            }
+            while (n < width) {
+                if (pos + 1 < size) str[pos] = zero_pad ? '0' : ' ';
+                pos++;
+                width--;
             }
             while (n > 0) {
                 if (pos + 1 < size) str[pos] = buf[--n];
@@ -210,6 +237,11 @@ int vsnprintf(char *str, size_t size, const char *format, va_list ap) {
             while (u > 0) {
                 buf[n++] = hex_digits[u & 0x0F];
                 u >>= 4;
+            }
+            while (n < width) {
+                if (pos + 1 < size) str[pos] = zero_pad ? '0' : ' ';
+                pos++;
+                width--;
             }
             while (n > 0) {
                 if (pos + 1 < size) str[pos] = buf[--n];
@@ -276,7 +308,9 @@ void baremetal_putchar(char c) {
 }
 
 static void serial_puts(const char *s) {
+    uintptr_t flags = irq_save();
     while (*s) baremetal_putchar(*s++);
+    irq_restore(flags);
 }
 
 void serial_printf(const char *fmt, ...) __attribute__((used));
@@ -349,8 +383,9 @@ struct mb2_tag_framebuffer {
 } __attribute__((packed));
 
 /* Linear Framebuffer Global Parameters */
-static uint64_t  g_lfb_base   = 0;
-static uintptr_t g_lfb_virt   = 0;
+static uint64_t  g_lfb_base        = 0;
+static uintptr_t g_lfb_virt        = 0;
+static uint64_t  g_lfb_mapped_size = 0;
 static uint32_t  g_lfb_pitch  = 0;
 static uint32_t  g_lfb_width  = 0;
 static uint32_t  g_lfb_height = 0;
@@ -532,13 +567,16 @@ static void on_baremetal_psg_play(void *userdata, uint32_t freq, uint32_t durati
     (void)userdata;
     (void)wave;
     (void)vol; /* PC speaker has no software volume; amplitude is fixed. */
+    uintptr_t flags = irq_save();
     if (freq == 0 || duration_ms == 0) {
         speaker_stop();
+        irq_restore(flags);
         return;
     }
     speaker_start(freq);
     g_speaker_end_ms = g_ticks_ms + duration_ms;
     g_speaker_on = 1;
+    irq_restore(flags);
 }
 
 /* --- CMOS Real-Time Clock (ports 0x70/0x71) --- */
@@ -568,33 +606,58 @@ static int64_t days_from_civil(int y, int m, int d) {
 
 /* Returns Unix UTC seconds from the CMOS RTC, or -1 if unavailable. */
 int64_t baremetal_rtc_unix(void) {
-    /* Wait for any update-in-progress to finish (bounded). */
-    for (int i = 0; i < 1000000; i++) {
-        if (!cmos_update_in_progress()) break;
-        if (i == 999999) return -1;
+    uint8_t sec = 0, min = 0, hour = 0, day = 0, mon = 0, year = 0, cent = 0, regb = 0;
+    uint8_t p_sec = 0, p_min = 0, p_hour = 0, p_day = 0, p_mon = 0, p_year = 0, p_cent = 0;
+
+    /* Read twice until stable with UIP clear, under IRQ lock so 0x70/0x71 never split. */
+    int stable = 0;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        uintptr_t flags = irq_save();
+        int uip_ready = 0;
+        for (int i = 0; i < 100000; i++) {
+            if (!cmos_update_in_progress()) { uip_ready = 1; break; }
+        }
+        if (uip_ready) {
+            sec  = cmos_read(0x00);
+            min  = cmos_read(0x02);
+            hour = cmos_read(0x04);
+            day  = cmos_read(0x07);
+            mon  = cmos_read(0x08);
+            year = cmos_read(0x09);
+            cent = cmos_read(0x32);
+            regb = cmos_read(0x0B);
+        }
+        irq_restore(flags);
+        if (!uip_ready) return -1;
+        if (attempt > 0 && sec == p_sec && min == p_min && hour == p_hour &&
+            day == p_day && mon == p_mon && year == p_year && cent == p_cent) {
+            stable = 1;
+            break;
+        }
+        p_sec = sec; p_min = min; p_hour = hour;
+        p_day = day; p_mon = mon; p_year = year; p_cent = cent;
     }
-    uint8_t sec  = cmos_read(0x00);
-    uint8_t min  = cmos_read(0x02);
-    uint8_t hour = cmos_read(0x04);
-    uint8_t day  = cmos_read(0x07);
-    uint8_t mon  = cmos_read(0x08);
-    uint8_t year = cmos_read(0x09);
-    uint8_t cent = cmos_read(0x32);
-    uint8_t regb = cmos_read(0x0B);
+    if (!stable) return -1;
 
-    /* Sanity-check the fields before converting. */
-    if (sec > 59 || min > 59 || hour > 23 || day < 1 || day > 31 || mon < 1 || mon > 12)
-        return -1;
-
+    int pm = (hour & 0x80) != 0;
     if (!(regb & 0x04)) { /* BCD mode */
         sec  = bcd_to_bin(sec);
         min  = bcd_to_bin(min);
-        hour = bcd_to_bin(hour);
+        hour = bcd_to_bin((uint8_t)(hour & 0x7F));
         day  = bcd_to_bin(day);
         mon  = bcd_to_bin(mon);
         year = bcd_to_bin(year);
         cent = bcd_to_bin(cent);
+    } else {
+        hour &= 0x7F;
     }
+    if (!(regb & 0x02) && pm) { /* 12-hour PM conversion */
+        hour = (uint8_t)((hour % 12) + 12);
+    }
+
+    /* Validate decoded binary values (after BCD conversion). */
+    if (sec > 59 || min > 59 || hour > 23 || day < 1 || day > 31 || mon < 1 || mon > 12)
+        return -1;
 
     int full_year;
     if (cent >= 19 && cent <= 21) {
@@ -603,7 +666,6 @@ int64_t baremetal_rtc_unix(void) {
         full_year = (year >= 70) ? (1900 + year) : (2000 + year);
     }
     if (full_year < 1970 || full_year > 2200) return -1;
-    if (day < 1 || mon < 1 || mon > 12) return -1;
 
     int64_t days = days_from_civil(full_year, mon, day);
     return days * 86400 + (int64_t)hour * 3600 + (int64_t)min * 60 + (int64_t)sec;
@@ -760,14 +822,17 @@ static void panic_fb_putpixel(int x, int y, uint32_t color) {
     int h = g_lfb_height ? (int)g_lfb_height : DIMON64_LFB_HEIGHT;
     if (x >= w || y >= h) return;
     uint32_t pitch = g_lfb_pitch ? g_lfb_pitch : (uint32_t)(w * 4);
+    size_t px_bytes = (g_lfb_bpp == 24) ? 3u : 4u;
+    size_t off = (size_t)y * pitch + (size_t)x * px_bytes;
+    if (g_lfb_mapped_size && (uint64_t)off + px_bytes > g_lfb_mapped_size) return;
     uint8_t *dst = (uint8_t *)g_lfb_virt;
     if (g_lfb_bpp == 24) {
-        uint8_t *p = dst + (size_t)y * pitch + (size_t)x * 3;
+        uint8_t *p = dst + off;
         p[0] = (uint8_t)(color & 0xFF);
         p[1] = (uint8_t)((color >> 8) & 0xFF);
         p[2] = (uint8_t)((color >> 16) & 0xFF);
     } else {
-        *(uint32_t *)(dst + (size_t)y * pitch + (size_t)x * 4) = color;
+        *(uint32_t *)(dst + off) = color;
     }
 }
 
@@ -1410,9 +1475,9 @@ static void mouse_init(void) {
 
     /* IntelliMouse enable: magic sample-rate sequence switches the device
      * into 4-byte packets with a Z scroll-wheel nibble and a 3rd button. */
-    mouse_write(0xF3); mouse_read(); outb(0x60, 200); io_wait(); mouse_read();
-    mouse_write(0xF3); mouse_read(); outb(0x60, 100); io_wait(); mouse_read();
-    mouse_write(0xF3); mouse_read(); outb(0x60, 80);  io_wait(); mouse_read();
+    mouse_write(0xF3); mouse_read(); mouse_write(200); mouse_read();
+    mouse_write(0xF3); mouse_read(); mouse_write(100); mouse_read();
+    mouse_write(0xF3); mouse_read(); mouse_write(80);  mouse_read();
     mouse_write(0xF2); mouse_read();
     uint8_t id = mouse_read();
     if (id == 0x03 || id == 0x04) {
@@ -1640,9 +1705,14 @@ static void on_baremetal_gui_poll(void *userdata) {
         vm->gui_dirty = 0;
     }
 
-    /* If event queue is empty, halt CPU until next hardware interrupt */
-    if (vm->event_head == vm->event_tail) {
-        hlt();
+    /* Atomically check queues under CLI before HLT so no IRQ is missed. */
+    cli();
+    if (vm->event_head == vm->event_tail &&
+        g_kbd_head == g_kbd_tail &&
+        g_mouse_head == g_mouse_tail) {
+        __asm__ volatile("sti\n\thlt" : : : "memory");
+    } else {
+        sti();
     }
 }
 
@@ -1762,6 +1832,7 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     uint64_t lfb_bytes = (uint64_t)(g_lfb_pitch ? g_lfb_pitch : (DIMON64_LFB_WIDTH * 4u))
                        * (uint64_t)(g_lfb_height ? g_lfb_height : DIMON64_LFB_HEIGHT);
     if (lfb_bytes < DIMON64_VRAM_SIZE) lfb_bytes = DIMON64_VRAM_SIZE;
+    g_lfb_mapped_size = lfb_bytes;
     uintptr_t guard_pages[3] = {
         (uintptr_t)kernel_stack_guard,
         (uintptr_t)g_ist1_df.guard,
