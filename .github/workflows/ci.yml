@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build and QEMU dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc \
+            qemu-system-x86 \
+            grub-pc-bin \
+            grub-efi-amd64-bin \
+            xorriso \
+            mtools
+
+      - name: Build release artifacts
+        run: make all
+
+      - name: Run regression suite
+        run: make regression REG_BUILD=/tmp/dr
+
+      - name: Upload QEMU serial logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-serial-logs
+          path: |
+            /tmp/dr/**/serial.log
+            /tmp/dr/**/qemu.log
+            /tmp/dr/grub.log
+            /tmp/dr/mkiso.log
+          if-no-files-found: ignore
