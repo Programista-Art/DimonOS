@@ -2126,7 +2126,13 @@ static void fill_api(AppAPI *api) {
     api->ticks_ms = app_ticks;
 }
 
-#define NAPP_MAX_FILE_SIZE (64u * 1024u)
+#ifndef NAPP_MAX_SIZE
+#define NAPP_MAX_SIZE (256u * 1024u)
+#endif
+#ifndef NAPP_MAX_CODE_SIZE
+#define NAPP_MAX_CODE_SIZE NAPP_MAX_SIZE
+#endif
+#define NAPP_MAX_FILE_SIZE ((uint32_t)NAPP_MAX_SIZE + (uint32_t)sizeof(NAppHeader))
 
 static int napp_load_file(const char *path) {
     uint8_t *raw = (uint8_t *)kmalloc(NAPP_MAX_FILE_SIZE);
@@ -2150,7 +2156,7 @@ static int napp_load_file(const char *path) {
         kfree(raw);
         return -3;
     }
-    if (h.version != NAPP_VERSION) {
+    if (h.version != NAPP_VERSION || h.reserved != 0) {
         kfree(raw);
         return -4;
     }
@@ -2167,8 +2173,15 @@ static int napp_load_file(const char *path) {
         kfree(raw);
         return -5;
     }
-    /* Code+rodata reside in the first code window [0, code_bytes); data/BSS follow at 4K. */
-    uint32_t code_bytes = (h.image_size > NAPP_CODE_SIZE) ? (uint32_t)NAPP_CODE_SIZE : h.image_size;
+    /* Validate page-aligned .text + .rodata code window against image_size and NAPP_MAX_CODE_SIZE. */
+    if (h.code_size == 0 ||
+        (h.code_size & (uint32_t)(PAGE_SIZE - 1u)) != 0 ||
+        h.code_size > NAPP_MAX_CODE_SIZE ||
+        h.code_size > h.image_size) {
+        kfree(raw);
+        return -5;
+    }
+    uint32_t code_bytes = h.code_size;
     if (h.entry_main >= code_bytes ||
         h.entry_key >= code_bytes ||
         h.entry_timer >= code_bytes ||
@@ -2213,6 +2226,8 @@ int desktop_selftest_napp(VM *vm, const char *path) {
     g_vm = vm;
     /* Reject non-NAPP file (bad magic) before loading real app. */
     if (napp_load_file("/NOTES.TXT") != -3) return -10;
+    /* Reject legacy NAPP64 v1 header on the regression disk. */
+    if (napp_load_file("/OLDVER.APP") != -4) return -11;
     int rc = napp_load_file(path);
     if (rc != 0) return rc;
     AppAPI api;

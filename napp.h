@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define NAPP_MAGIC "NAPP64"
-#define NAPP_VERSION 1u
+#define NAPP_VERSION 2u
 
 typedef struct {
     char     magic[8];      /* "NAPP64\0" */
@@ -14,11 +14,13 @@ typedef struct {
     uint32_t entry_key;
     uint32_t entry_timer;
     uint32_t entry_draw;
-    uint32_t image_size;
+    uint32_t image_size;    /* total flat image bytes (code + data/BSS) */
+    uint32_t code_size;     /* page-aligned .text + .rodata bytes (mapped R-X) */
+    uint32_t reserved;      /* must be 0 */
     char     name[16];
 } NAppHeader;
 
-_Static_assert(sizeof(NAppHeader) == 48, "NAppHeader must be 48 bytes");
+_Static_assert(sizeof(NAppHeader) == 56, "NAppHeader must be 56 bytes");
 
 typedef struct {
     void *sys;

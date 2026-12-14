@@ -147,9 +147,8 @@ _start:
     add $8, %ebx
     loop 3b
 
-    # Enable PAE (CR4.PAE = bit 5)
-    mov %cr4, %eax
-    or $(1 << 5), %eax
+    # Enable PAE only (CR4.PAE = bit 5), clearing any stray firmware/bootloader bits
+    mov $(1 << 5), %eax
     mov %eax, %cr4
 
     # Load PML4 physical address into CR3
@@ -166,8 +165,10 @@ _start:
 4:
     wrmsr
 
-    # Enable paging (CR0.PG = bit 31) and supervisor write-protect (CR0.WP = bit 16)
+    # Enable paging (CR0.PG = bit 31) and supervisor write-protect (CR0.WP = bit 16),
+    # clearing EM, TS, NW, and CD.
     mov %cr0, %eax
+    and $~((1 << 2) | (1 << 3) | (1 << 29) | (1 << 30)), %eax
     or $((1 << 31) | (1 << 16)), %eax
     mov %eax, %cr0
 

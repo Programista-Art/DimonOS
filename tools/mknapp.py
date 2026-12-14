@@ -7,6 +7,59 @@ import sys
 from pathlib import Path
 
 ALLOWED_RELOCS = {"R_X86_64_PC32", "R_X86_64_PLT32"}
+NAPP_VERSION = 2
+NAPP_HEADER_SIZE = 56
+PAGE_SIZE = 4096
+NAPP_MAX_SIZE = 256 * 1024
+NAPP_MAX_CODE_SIZE = NAPP_MAX_SIZE
+
+
+def compute_code_size(elf_path, image_len):
+    """Compute page-aligned .text + .rodata size from ELF sections and verify layout."""
+    out = subprocess.check_output(["readelf", "-S", "-W", str(elf_path)], text=True)
+    # Match lines like: [ 1] .text PROGBITS 0000000000000000 001000 000600 00 AX 0 0 16
+    sec_re = re.compile(
+        r"^\s*\[\s*\d+\]\s+(\S+)\s+(\S+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+(\S*)"
+    )
+    code_end = 0
+    has_exec = False
+    data_start = None
+    for line in out.splitlines():
+        m = sec_re.match(line)
+        if not m:
+            continue
+        name, stype, addr_s, _off_s, size_s, flags = m.groups()
+        if "A" not in flags or stype == "NULL":
+            continue
+        addr = int(addr_s, 16)
+        size = int(size_s, 16)
+        if "W" in flags:
+            if data_start is None or addr < data_start:
+                data_start = addr
+        else:
+            if "X" in flags and size > 0:
+                has_exec = True
+            if addr + size > code_end:
+                code_end = addr + size
+
+    if not has_exec or code_end == 0:
+        raise ValueError(f"mknapp.py: no executable code section found in {elf_path}")
+
+    code_size = (code_end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+    if data_start is not None and data_start < code_size:
+        raise ValueError(
+            f"mknapp.py: writable section at 0x{data_start:x} overlaps R-X code window "
+            f"[0, 0x{code_size:x}) in {elf_path}"
+        )
+    if code_size > NAPP_MAX_CODE_SIZE:
+        raise ValueError(
+            f"mknapp.py: code_size {code_size} exceeds NAPP_MAX_CODE_SIZE ({NAPP_MAX_CODE_SIZE})"
+        )
+    if code_size > image_len:
+        raise ValueError(
+            f"mknapp.py: code_size {code_size} exceeds flat image size {image_len}"
+        )
+    return code_size
 
 
 def parse_symtab(elf_path):
@@ -156,28 +209,43 @@ def main():
     if not ok:
         return 1
 
+    try:
+        code_size = compute_code_size(elf, len(data))
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+
+    if len(data) > NAPP_MAX_SIZE:
+        print(f"mknapp.py: image size {len(data)} exceeds NAPP_MAX_SIZE ({NAPP_MAX_SIZE})", file=sys.stderr)
+        return 1
+
     required = ("app_main", "snake_key", "snake_timer", "snake_draw")
     for sym in required:
         if sym not in syms:
             print(f"mknapp.py: missing required symbol {sym} in {elf}", file=sys.stderr)
             return 1
-        if syms[sym] >= len(data):
-            print(f"mknapp.py: symbol {sym} offset {syms[sym]} >= image size {len(data)}", file=sys.stderr)
+        if syms[sym] >= code_size:
+            print(
+                f"mknapp.py: symbol {sym} offset 0x{syms[sym]:x} >= code_size 0x{code_size:x}",
+                file=sys.stderr,
+            )
             return 1
 
-    hdr = bytearray(48)
+    hdr = bytearray(NAPP_HEADER_SIZE)
     hdr[0:7] = b"NAPP64\0"
-    struct.pack_into("<I", hdr, 8, 1)
+    struct.pack_into("<I", hdr, 8, NAPP_VERSION)
     struct.pack_into("<I", hdr, 12, syms["app_main"])
     struct.pack_into("<I", hdr, 16, syms["snake_key"])
     struct.pack_into("<I", hdr, 20, syms["snake_timer"])
     struct.pack_into("<I", hdr, 24, syms["snake_draw"])
     struct.pack_into("<I", hdr, 28, len(data))
+    struct.pack_into("<I", hdr, 32, code_size)
+    struct.pack_into("<I", hdr, 36, 0)  # reserved
     nb = name.encode()[:15]
-    hdr[32:32 + len(nb)] = nb
+    hdr[40:40 + len(nb)] = nb
     Path(out).write_bytes(bytes(hdr) + data)
-    print(f"{out}: NAPP64-x86_64-PIC {name} image={len(data)}B relocs={nrelocs} "
-          f"main=0x{syms['app_main']:x} key=0x{syms['snake_key']:x} "
+    print(f"{out}: NAPP64-v{NAPP_VERSION}-x86_64-PIC {name} image={len(data)}B code={code_size}B "
+          f"relocs={nrelocs} main=0x{syms['app_main']:x} key=0x{syms['snake_key']:x} "
           f"timer=0x{syms['snake_timer']:x} draw=0x{syms['snake_draw']:x}")
     return 0
 

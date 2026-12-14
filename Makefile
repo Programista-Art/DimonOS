@@ -2,11 +2,11 @@
 CC      = gcc
 CFLAGS  = -std=c11 -Wall -Wextra -Werror -O2
 BM_CC   = gcc -m64
-BM_CFLAGS = -std=c11 -Wall -Wextra -Werror -Wframe-larger-than=1024 -O2 -ffreestanding -nostdlib -DBAREMETAL -mno-red-zone -mcmodel=kernel -mno-mmx -mno-sse -mno-sse2 -fno-pic -fno-pie -fno-stack-protector -I.
+BM_CFLAGS = -std=c11 -Wall -Wextra -Werror -Wframe-larger-than=1024 -O2 -march=x86-64 -ffreestanding -nostdlib -fno-builtin -fno-tree-loop-distribute-patterns -DBAREMETAL -mno-red-zone -mcmodel=kernel -mgeneral-regs-only -mno-mmx -mno-sse -mno-sse2 -mno-avx -mno-80387 -fno-pic -fno-pie -fno-stack-protector -fno-stack-clash-protection -fcf-protection=none -I.
 REG_CFLAGS = $(BM_CFLAGS) -DDIMON_SELFTEST
 BM_LD   = ld -m elf_x86_64 -z noexecstack -z max-page-size=0x1000
 APP_CC  = gcc -m64
-APP_CFLAGS = -std=c11 -Wall -Wextra -Werror -ffreestanding -nostdlib -fpie -fvisibility=hidden -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -fno-stack-protector -O2
+APP_CFLAGS = -std=c11 -Wall -Wextra -Werror -march=x86-64 -ffreestanding -nostdlib -fno-builtin -fno-tree-loop-distribute-patterns -fpie -fvisibility=hidden -mno-red-zone -mgeneral-regs-only -mno-mmx -mno-sse -mno-sse2 -mno-avx -mno-80387 -fno-stack-protector -fno-stack-clash-protection -fcf-protection=none -O2
 APP_LD  = ld -m elf_x86_64 -z noexecstack --emit-relocs
 
 REG_BUILD ?= build/regression
@@ -104,18 +104,25 @@ test: dimon-mkiso apps dimon-disk.img
 	python3 tests/fs_unit_test.py
 	@echo "=== FS unit tests passed ==="
 
-regression: test test-mknapp regression-qemu regression-selftest regression-persistent
+regression: test test-mknapp regression-qemu regression-selftest regression-persistent regression-uefi
 
-test-mknapp: apps
+test-mknapp: apps $(REG_BUILD)/apps/BIGCODE.APP
 	python3 tests/mknapp_test.py --build-dir $(REG_BUILD)
 
 $(REG_BUILD):
 	mkdir -p $(REG_BUILD)
 
-$(REG_DISK): dimon-mkiso apps | $(REG_BUILD)
+$(REG_BUILD)/apps/BIGCODE.APP: apps/bigcode.c apps/napp.ld napp.h tools/mknapp.py | $(REG_BUILD)
+	mkdir -p $(REG_BUILD)/apps
+	$(APP_CC) $(APP_CFLAGS) -c apps/bigcode.c -o $(REG_BUILD)/apps/bigcode.o
+	$(APP_LD) -T apps/napp.ld -nostdlib -o $(REG_BUILD)/apps/bigcode.elf $(REG_BUILD)/apps/bigcode.o
+	objcopy -O binary $(REG_BUILD)/apps/bigcode.elf $(REG_BUILD)/apps/bigcode.bin
+	python3 tools/mknapp.py $(REG_BUILD)/apps/bigcode.elf $(REG_BUILD)/apps/bigcode.bin $@ BIGCODE
+
+$(REG_DISK): dimon-mkiso apps $(REG_BUILD)/apps/BIGCODE.APP | $(REG_BUILD)
 	mkdir -p $(REG_BUILD)/fixtures
-	python3 -c "open('$(REG_BUILD)/fixtures/LARGE.TXT','wb').write(b'A'*4500); open('$(REG_BUILD)/fixtures/BADENC.BIN','wb').write(bytes([0xFF, 0xFE, 0xFD, 0xFC, 0x80, 0x81, 0xC0, 0xAF, 0xE0, 0x80])); open('$(REG_BUILD)/fixtures/sub_notes.txt','w').write('Subdirectory notes content\n')"
-	./dimon-mkiso -o $@ build/apps/SNAKE.APP:SNAKE.APP $(REG_BUILD)/fixtures/LARGE.TXT:LARGE.TXT $(REG_BUILD)/fixtures/BADENC.BIN:BADENC.BIN --force > $(REG_BUILD)/mkiso.log
+	python3 -c "import struct; open('$(REG_BUILD)/fixtures/LARGE.TXT','wb').write(b'A'*4500); open('$(REG_BUILD)/fixtures/BADENC.BIN','wb').write(bytes([0xFF, 0xFE, 0xFD, 0xFC, 0x80, 0x81, 0xC0, 0xAF, 0xE0, 0x80])); open('$(REG_BUILD)/fixtures/sub_notes.txt','w').write('Subdirectory notes content\n'); h=bytearray(56); h[0:7]=b'NAPP64\0'; struct.pack_into('<I',h,8,1); struct.pack_into('<I',h,28,4096); struct.pack_into('<I',h,32,4096); h[40:46]=b'OLDVER'; open('$(REG_BUILD)/fixtures/OLDVER.APP','wb').write(bytes(h)+b'\x90'*4096)"
+	./dimon-mkiso -o $@ build/apps/SNAKE.APP:SNAKE.APP $(REG_BUILD)/apps/BIGCODE.APP:BIGCODE.APP $(REG_BUILD)/fixtures/OLDVER.APP:OLDVER.APP $(REG_BUILD)/fixtures/LARGE.TXT:LARGE.TXT $(REG_BUILD)/fixtures/BADENC.BIN:BADENC.BIN --force > $(REG_BUILD)/mkiso.log
 	./dimon-mkiso --mkdir $@ /DOCS >> $(REG_BUILD)/mkiso.log
 	./dimon-mkiso --add $@ $(REG_BUILD)/fixtures/sub_notes.txt:/DOCS/NOTES.TXT >> $(REG_BUILD)/mkiso.log
 
@@ -163,6 +170,9 @@ regression-selftest: regression-artifacts
 regression-persistent: regression-artifacts
 	python3 tests/qemu_persistent_regression.py --build-dir $(REG_BUILD)
 
+regression-uefi: regression-artifacts
+	python3 tests/qemu_uefi_test.py --build-dir $(REG_BUILD)
+
 clean:
 	rm -f -- dimon-mkiso dimon-kernel.elf dimon-baremetal.iso dimon-disk.img dimon.iso
 	rm -f -- *.o arch/x86/*.o
@@ -183,5 +193,5 @@ help:
 	@echo "  make run-qemu-persistent  boot ISO + IDE data disk"
 
 .PHONY: all apps disk-new baremetal baremetal-iso qemu kill-qemu run-qemu-persistent \
-        test test-mknapp regression regression-artifacts regression-qemu regression-selftest regression-persistent \
+        test test-mknapp regression regression-artifacts regression-qemu regression-selftest regression-persistent regression-uefi \
         data-disk-new data-disk-new-force data-disk-list clean help

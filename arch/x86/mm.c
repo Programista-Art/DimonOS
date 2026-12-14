@@ -67,17 +67,37 @@ static void pmm_mark_range_used(uint64_t start, uint64_t end) {
 
 static void pmm_mark_range_free(uint64_t start, uint64_t end) {
     if (end <= start) return;
+    if (start > PMM_MAX_PHYS - PAGE_SIZE) return;
     uint64_t a = (start + PAGE_SIZE - 1ULL) & PAGE_MASK;
-    uint64_t b = end & PAGE_MASK;
+    uint64_t b = (end > PMM_MAX_PHYS) ? PMM_MAX_PHYS : (end & PAGE_MASK);
     if (b <= a) return;
-    if (b > PMM_MAX_PHYS) b = PMM_MAX_PHYS;
     uint64_t f0 = a / PAGE_SIZE;
     uint64_t f1 = b / PAGE_SIZE;
     for (uint64_t f = f0; f < f1; f++) {
-        bmp_clear(f);
-        g_pmm_total_ram++;
+        if (bmp_test(f)) {
+            bmp_clear(f);
+            g_pmm_total_ram++;
+        }
     }
     if (f1 > g_pmm_max_frame) g_pmm_max_frame = f1;
+}
+
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+} PhysSpan;
+
+static PhysSpan g_pmm_usable[MM_MAX_REGIONS];
+
+static const char *mb2_type_name(uint32_t type) {
+    switch (type) {
+    case 1u: return "AVAILABLE";
+    case 2u: return "RESERVED";
+    case 3u: return "ACPI_RECLAIMABLE";
+    case 4u: return "ACPI_NVS";
+    case 5u: return "BAD_RAM";
+    default: return "OTHER";
+    }
 }
 
 void pmm_init(const PhysMemRegion *regions, uint32_t count,
@@ -90,23 +110,91 @@ void pmm_init(const PhysMemRegion *regions, uint32_t count,
 
     uint64_t kstart = (uint64_t)(uintptr_t)_kernel_phys_start;
     uint64_t kend   = (uint64_t)(uintptr_t)_kernel_phys_end;
-    int kernel_covered = 0;
 
+    /* Collect all usable (type == 1) Multiboot2 memory regions. */
+    uint32_t n_usable = 0;
     for (uint32_t i = 0; i < count; i++) {
         if (regions[i].type != 1u || regions[i].len == 0) continue;
+        if (n_usable >= MM_MAX_REGIONS) break;
         uint64_t rstart = regions[i].addr;
         uint64_t rend   = rstart + regions[i].len;
-        if (rend < rstart) rend = PMM_MAX_PHYS; /* overflow guard */
-
-        if (rstart <= kstart && kend <= rend) {
-            kernel_covered = 1;
-        }
-        pmm_mark_range_free(rstart, rend);
+        if (rend < rstart) rend = ~0ULL; /* overflow guard */
+        g_pmm_usable[n_usable].start = rstart;
+        g_pmm_usable[n_usable].end   = rend;
+        n_usable++;
     }
 
-    if (!kernel_covered) {
-        serial_printf("[PMM] FATAL: kernel physical [0x%llX..0x%llX) not inside usable Multiboot2 RAM!\n",
-                      (unsigned long long)kstart, (unsigned long long)kend);
+    /* Sort usable spans by start address (insertion sort). */
+    for (uint32_t i = 1; i < n_usable; i++) {
+        PhysSpan cur = g_pmm_usable[i];
+        uint32_t j = i;
+        while (j > 0 && g_pmm_usable[j - 1].start > cur.start) {
+            g_pmm_usable[j] = g_pmm_usable[j - 1];
+            j--;
+        }
+        g_pmm_usable[j] = cur;
+    }
+
+    /* Merge adjacent or overlapping usable regions (common under UEFI/OVMF). */
+    uint32_t n_merged = 0;
+    for (uint32_t i = 0; i < n_usable; i++) {
+        if (n_merged > 0 && g_pmm_usable[i].start <= g_pmm_usable[n_merged - 1].end) {
+            if (g_pmm_usable[i].end > g_pmm_usable[n_merged - 1].end) {
+                g_pmm_usable[n_merged - 1].end = g_pmm_usable[i].end;
+            }
+        } else {
+            g_pmm_usable[n_merged++] = g_pmm_usable[i];
+        }
+    }
+
+    int kernel_covered = 0;
+    for (uint32_t i = 0; i < n_merged; i++) {
+        uint64_t mstart = g_pmm_usable[i].start;
+        uint64_t mend   = g_pmm_usable[i].end;
+        if (mstart <= kstart && kend <= mend) {
+            kernel_covered = 1;
+        }
+        pmm_mark_range_free(mstart, mend);
+    }
+
+    /* Re-reserve any explicitly non-usable Multiboot2 regions and check for
+     * conflicts with the kernel physical range [kstart..kend). */
+    int kernel_conflict = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (regions[i].type == 1u || regions[i].len == 0) continue;
+        uint64_t rstart = regions[i].addr;
+        uint64_t rend   = rstart + regions[i].len;
+        if (rend < rstart) rend = ~0ULL;
+        if (rstart < PMM_MAX_PHYS) {
+            uint64_t clamp_end = (rend > PMM_MAX_PHYS) ? PMM_MAX_PHYS : rend;
+            pmm_mark_range_used(rstart, clamp_end);
+        }
+        if (rstart < kend && rend > kstart) {
+            kernel_conflict = 1;
+        }
+    }
+
+    if (!kernel_covered || kernel_conflict) {
+        serial_printf("[PMM] FATAL: kernel physical [0x%llX..0x%llX) not safely inside usable Multiboot2 RAM (covered=%d conflict=%d)!\n",
+                      (unsigned long long)kstart, (unsigned long long)kend,
+                      kernel_covered, kernel_conflict);
+        for (uint32_t i = 0; i < count; i++) {
+            uint64_t rstart = regions[i].addr;
+            uint64_t rend   = rstart + regions[i].len;
+            if (rend < rstart) rend = ~0ULL;
+            if (rstart < kend && rend > kstart) {
+                serial_printf("[PMM]   overlapping mmap[%u]: [0x%llX..0x%llX) len=0x%llX type=%u (%s)\n",
+                              i, (unsigned long long)rstart, (unsigned long long)rend,
+                              (unsigned long long)regions[i].len, regions[i].type,
+                              mb2_type_name(regions[i].type));
+            }
+        }
+        for (uint32_t i = 0; i < n_merged; i++) {
+            serial_printf("[PMM]   merged usable[%u]: [0x%llX..0x%llX)\n",
+                          i, (unsigned long long)g_pmm_usable[i].start,
+                          (unsigned long long)g_pmm_usable[i].end);
+        }
+        serial_printf("System halted.\n");
         for (;;) { cli(); hlt(); }
     }
 
@@ -117,6 +205,10 @@ void pmm_init(const PhysMemRegion *regions, uint32_t count,
         pmm_mark_range_used(mb_phys, mb_phys + (uint64_t)mb_size);
     }
 
+    if (n_usable != n_merged) {
+        serial_printf("[PMM] Merged %u usable Multiboot2 regions into %u contiguous range(s).\n",
+                      n_usable, n_merged);
+    }
     serial_printf("[PMM] Kernel phys [0x%llX..0x%llX) verified in usable RAM (%llu KB).\n",
                   (unsigned long long)kstart, (unsigned long long)kend,
                   (unsigned long long)((kend - kstart) / 1024ULL));
@@ -438,14 +530,14 @@ void *vmm_napp_begin_load(size_t image_size) {
 
 int vmm_napp_finish_load(size_t code_bytes, size_t image_size) {
     if (image_size == 0 || image_size > NAPP_MAX_SIZE) return -1;
+    if (code_bytes == 0 || (code_bytes & (PAGE_SIZE - 1ULL)) != 0) return -1;
+    if (code_bytes > NAPP_MAX_CODE_SIZE || code_bytes > image_size) return -1;
+
     size_t total_pages = (image_size + PAGE_SIZE - 1ULL) / PAGE_SIZE;
-    if (total_pages > g_napp_mapped_pages) return -1;
+    size_t code_pages  = code_bytes / PAGE_SIZE;
+    if (total_pages > g_napp_mapped_pages || code_pages == 0 || code_pages > total_pages) return -1;
 
-    size_t code_pages = (code_bytes + PAGE_SIZE - 1ULL) / PAGE_SIZE;
-    if (code_pages == 0) code_pages = 1;
-    if (code_pages > total_pages) code_pages = total_pages;
-
-    /* Flip code pages from RW+NX to RX (read-only + executable, never RWX). */
+    /* Flip code+rodata pages from RW+NX to R-X (never RWX). */
     for (size_t i = 0; i < code_pages; i++) {
         uintptr_t va = (uintptr_t)(NAPP_VIRT_BASE + i * PAGE_SIZE);
         if (vmm_map_page(va, g_napp_frames[i], 0) != 0) return -1;
@@ -461,6 +553,9 @@ int vmm_napp_finish_load(size_t code_bytes, size_t image_size) {
                   (unsigned long long)code_pages,
                   (unsigned long long)(total_pages - code_pages));
     log_region_perm("NAPP(code)   ", (uintptr_t)NAPP_VIRT_BASE);
+    if (code_pages > 1) {
+        log_region_perm("NAPP(codeHi) ", (uintptr_t)(NAPP_VIRT_BASE + (code_pages - 1) * PAGE_SIZE));
+    }
     if (total_pages > code_pages) {
         log_region_perm("NAPP(data)   ", (uintptr_t)(NAPP_VIRT_BASE + code_pages * PAGE_SIZE));
     }
@@ -568,9 +663,9 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
     }
     g_lfb_virt_saved = lfb_virt;
 
-    /* 4. Pre-map initial 4 MiB paged kernel heap at KHEAP_VIRT_BASE (RW+NX). */
+    /* 4. Pre-map initial 8 MiB paged kernel heap at KHEAP_VIRT_BASE (RW+NX). */
     g_heap_mapped = 0;
-    size_t init_heap = vmm_heap_grow(4u * 1024u * 1024u);
+    size_t init_heap = vmm_heap_grow(8u * 1024u * 1024u);
 
     /* 5. Activate our 4-level page table (PML4[0] is now UNMAPPED!). */
     __asm__ volatile("movq %0, %%cr3" : : "r"(g_pml4_phys) : "memory");

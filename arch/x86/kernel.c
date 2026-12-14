@@ -9,58 +9,56 @@
 #include "../../desktop.h"
 #include "../../font8x16.h"
 
-/* --- Standard Memory Functions (Freestanding) --- */
+/* --- Standard Memory Functions (Freestanding) ---
+ * Explicitly prevent GCC's -ftree-loop-distribute-patterns from rewriting
+ * these implementations into recursive self-calls (GCC PR56888), and use
+ * explicit x86_64 string instructions where available. */
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
 void *memset(void *s, int c, size_t n) {
-    uint8_t *p = (uint8_t *)s;
-    uint8_t v = (uint8_t)c;
-    size_t i = 0;
-    if (n >= sizeof(uintptr_t)) {
-        uintptr_t word = v;
-        word |= word << 8;
-        word |= word << 16;
-#if UINTPTR_MAX > 0xFFFFFFFFu
-        word |= word << 32;
-#endif
-        while (i < n && (((uintptr_t)(p + i) & (sizeof(uintptr_t) - 1)) != 0)) {
-            p[i++] = v;
-        }
-        uintptr_t *wp = (uintptr_t *)(p + i);
-        size_t words = (n - i) / sizeof(uintptr_t);
-        for (size_t w = 0; w < words; w++) wp[w] = word;
-        i += words * sizeof(uintptr_t);
-    }
-    for (; i < n; i++) p[i] = v;
+#if defined(__x86_64__)
+    void *dst = s;
+    __asm__ volatile("cld\n\trep stosb"
+                     : "+D"(dst), "+c"(n)
+                     : "a"((uint8_t)c)
+                     : "memory");
     return s;
+#else
+    volatile uint8_t *p = (volatile uint8_t *)s;
+    uint8_t v = (uint8_t)c;
+    for (size_t i = 0; i < n; i++) p[i] = v;
+    return s;
+#endif
 }
 
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
 void *memcpy(void *dest, const void *src, size_t n) {
-    uint8_t *d = (uint8_t *)dest;
-    const uint8_t *s = (const uint8_t *)src;
-    size_t i = 0;
-    if (n >= sizeof(uintptr_t) &&
-        (((uintptr_t)d ^ (uintptr_t)s) & (sizeof(uintptr_t) - 1)) == 0) {
-        while (i < n && (((uintptr_t)(d + i) & (sizeof(uintptr_t) - 1)) != 0)) {
-            d[i] = s[i];
-            i++;
-        }
-        uintptr_t *wd = (uintptr_t *)(d + i);
-        const uintptr_t *ws = (const uintptr_t *)(s + i);
-        size_t words = (n - i) / sizeof(uintptr_t);
-        for (size_t w = 0; w < words; w++) wd[w] = ws[w];
-        i += words * sizeof(uintptr_t);
-    }
-    for (; i < n; i++) d[i] = s[i];
+#if defined(__x86_64__)
+    void *d = dest;
+    const void *s = src;
+    __asm__ volatile("cld\n\trep movsb"
+                     : "+D"(d), "+S"(s), "+c"(n)
+                     :
+                     : "memory");
     return dest;
+#else
+    volatile uint8_t *d = (volatile uint8_t *)dest;
+    const volatile uint8_t *s = (const volatile uint8_t *)src;
+    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    return dest;
+#endif
 }
 
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
 void *memmove(void *dest, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dest;
     const uint8_t *s = (const uint8_t *)src;
-    if (d < s) {
-        for (size_t i = 0; i < n; i++) d[i] = s[i];
-    } else if (d > s) {
-        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+    if (d == s || n == 0) return dest;
+    if (d < s || d >= s + n) {
+        return memcpy(dest, src, n);
     }
+    volatile uint8_t *vd = (volatile uint8_t *)d;
+    const volatile uint8_t *vs = (const volatile uint8_t *)s;
+    for (size_t i = n; i > 0; i--) vd[i - 1] = vs[i - 1];
     return dest;
 }
 
@@ -522,8 +520,8 @@ static void parse_multiboot(uint32_t magic, uintptr_t mb_addr) {
         g_lfb_height = DIMON64_LFB_HEIGHT;
         g_lfb_bpp    = 32;
     }
-    /* Identity-mapped LFB until vmm_init() maps it at LFB_VIRT_BASE. */
-    g_lfb_virt = (uintptr_t)g_lfb_base;
+    /* Identity-mapped LFB (< 4 GiB) until vmm_init() maps it at LFB_VIRT_BASE. */
+    g_lfb_virt = (g_lfb_base < 0x100000000ULL) ? (uintptr_t)g_lfb_base : 0;
 }
 
 /* --- PIT Timer (Channel 0 at 1000 Hz) --- */
@@ -719,7 +717,13 @@ static struct guarded_ist_stack g_ist1_df  __attribute__((aligned(4096)));
 static struct guarded_ist_stack g_ist2_nmi __attribute__((aligned(4096)));
 static struct tss64 g_tss __attribute__((aligned(16)));
 
+struct gdt_ptr {
+    uint16_t limit;
+    uint64_t base;
+} __attribute__((packed));
+
 extern uint64_t gdt64_high[5];
+extern struct gdt_ptr gdt64_high_ptr;
 extern uint8_t kernel_stack_guard[];
 extern uint8_t kernel_stack_top[];
 
@@ -742,9 +746,11 @@ static void tss_init(void) {
     gdt64_high[3] = desc_lo;
     gdt64_high[4] = desc_hi;
 
+    /* Reload higher-half GDTR so GDT + TSS descriptor are active before ltr. */
+    __asm__ volatile("lgdt %0" : : "m"(gdt64_high_ptr) : "memory");
     uint16_t tr_sel = 0x18;
     __asm__ volatile("ltr %0" : : "r"(tr_sel) : "memory");
-    serial_printf("[DimonOS] 64-bit TSS loaded (TR=0x18, IST1=#DF@%p, IST2=NMI@%p)\n",
+    serial_printf("[DimonOS] 64-bit GDT & TSS loaded (TR=0x18, IST1=#DF@%p, IST2=NMI@%p)\n",
                   (void *)(uintptr_t)g_tss.ist[0], (void *)(uintptr_t)g_tss.ist[1]);
 }
 
@@ -1731,9 +1737,10 @@ static void on_baremetal_gui_poll(void *userdata) {
  * carries a valid DimonOS FAT16 BPB/signature plus the recognizable
  * "DIMONOS FAT" volume label / serial. No write is issued until every check
  * passes; otherwise the desktop falls back to the embedded read-only volume.
- * Sector cache: g_data_disk mirrors the validated volume; guest reads/writes
- * go through the cache and are written through to ATA before success. */
-static uint8_t g_data_disk[(size_t)DISK_MAX_SECTORS * DISK_SECTOR_SIZE] __attribute__((aligned(4)));
+ * Sector cache: g_data_disk is dynamically allocated from the paged kernel
+ * heap when a validated ATA volume is mounted, keeping kernel .bss small
+ * enough to fit below UEFI/OVMF low-RAM ACPI_NVS reservations (0x800000). */
+static uint8_t *g_data_disk = NULL;
 static uint8_t g_probe_sector[DISK_SECTOR_SIZE] __attribute__((aligned(2)));
 
 static uint16_t st_rd16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
@@ -1794,6 +1801,19 @@ static int storage_try_mount_writable(DimonSystem *vm, Dimon64BlockDevice *dev) 
         serial_puts("[STORAGE] Expected DimonOS FAT16 BPB + \"DIMONOS FAT\" label.\n");
         return 0;
     }
+    /* Allocate the writable ATA sector cache from the paged kernel heap
+     * (growing the heap mapping on demand up to KHEAP_MAX_SIZE). */
+    size_t cache_bytes = (size_t)DISK_MAX_SECTORS * DISK_SECTOR_SIZE;
+    if (!g_data_disk) {
+        g_data_disk = (uint8_t *)kmalloc(cache_bytes);
+        if (!g_data_disk) {
+            serial_printf("[PANIC] Failed to allocate %u KB kernel heap cache for writable ATA disk!\n",
+                          (unsigned)(cache_bytes / 1024u));
+            serial_puts("System halted.\n");
+            for (;;) { cli(); hlt(); }
+        }
+        memset(g_data_disk, 0, cache_bytes);
+    }
     /* Copy the whole validated volume into the RAM cache in bounded chunks.
      * No guest write has occurred yet, so a copy failure simply falls back. */
     uint32_t lba = 0, remaining = total;
@@ -1833,6 +1853,12 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     serial_puts("Starting DimonOS-64 native desktop...\n");
     serial_printf("[DimonOS] kernel_main VMA=%p\n", (void *)(uintptr_t)kernel_main);
 
+    /* Load higher-half GDT, 64-bit TSS (IST1=#DF, IST2=NMI), and 64-bit IDT
+     * before Multiboot2/PMM/VMM initialization so any early CPU exception
+     * prints a COM1 panic dump instead of causing a silent triple fault.
+     * Hardware IRQs remain masked (cli) until PIC/PIT/PS2 setup finishes. */
+    idt_init();
+
     if (!g_boot_nx_ok || !(g_boot_efer_lo & (1u << 11))) {
         serial_puts("[PANIC] CPU lacks NX/XD support (CPUID 0x80000001 EDX bit 20 missing); W^X cannot be enforced.\n");
         serial_puts("System halted.\n");
@@ -1855,9 +1881,8 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     };
     vmm_init(g_lfb_base, lfb_bytes, guard_pages, 3, &g_lfb_virt);
 
-    /* Initialize Hardware */
+    /* Initialize Hardware IRQs (IDT/TSS already loaded above) */
     pic_remap();
-    idt_init();
     pit_init();
     mouse_init();
 
@@ -1973,7 +1998,9 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     if (cmdline_has_token("test=napp")) {
         int nrc = desktop_selftest_napp(&vm, "/SNAKE.APP");
         serial_printf("[TEST] NAPP64 /SNAKE.APP 64-bit PIC selftest rc=%d\n", nrc);
-        if (nrc == 0) serial_puts("[TEST] NAPP64 PASS\n");
+        int brc = desktop_selftest_napp(&vm, "/BIGCODE.APP");
+        serial_printf("[TEST] NAPP64 /BIGCODE.APP >4KB code selftest rc=%d\n", brc);
+        if (nrc == 0 && brc == 0) serial_puts("[TEST] NAPP64 PASS\n");
     }
 #endif
     serial_puts("[DimonOS] Starting native C desktop (no vm_step)...\n");
@@ -1983,7 +2010,8 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     on_baremetal_gui_flush(&vm);
     serial_puts("[DimonOS] Shutdown requested; final frame flushed.\n");
     serial_puts("[DimonOS] Requesting QEMU ACPI power-off.\n");
-    outw(0x604, 0x2000);
+    outw(0x604, 0x2000);  /* QEMU PIIX4/ICH9 ACPI S5 (SeaBIOS) */
+    outw(0xB004, 0x2000); /* QEMU PIIX4 ACPI S5 (OVMF / Bochs) */
     serial_puts("[DimonOS] System halted. You may close QEMU.\n");
     for (;;) {
         cli();

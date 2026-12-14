@@ -78,9 +78,9 @@ Starting DimonOS-64 native desktop...
 
 ---
 
-## 2. QEMU (UEFI with OVMF) — Currently Unsupported (Observed Failure)
+## 2. QEMU (UEFI with OVMF) — Supported and Verified
 
-Required packages on Debian / Ubuntu / Linux Mint to build a hybrid UEFI ISO and test with OVMF:
+Required packages on Debian / Ubuntu / Linux Mint to build a hybrid BIOS + UEFI ISO and boot under OVMF:
 
 ```bash
 sudo apt install ovmf grub-efi-amd64-bin
@@ -90,6 +90,8 @@ When `grub-efi-amd64-bin` is installed, `grub-mkrescue` produces a hybrid BIOS +
 
 - Image 1 (BIOS): `/boot/grub/i386-pc/eltorito.img`
 - Image 2 (UEFI): `/efi.img`
+
+`arch/x86/grub.cfg` gates BIOS-only modules (`vbe`, `vga`) behind `if [ "${grub_platform}" = "pc" ]`, so UEFI boot loads cleanly via GRUB `all_video` / GOP without missing-module warnings.
 
 ### Tested OVMF Command
 
@@ -101,42 +103,43 @@ qemu-system-x86_64 \
   -cdrom dimon-baremetal.iso -boot d -m 256M -vga std -serial stdio -no-reboot
 ```
 
-### Exact Observed Result
-
-UEFI boot **fails during PMM initialization**. OVMF boots GRUB EFI from `/efi.img`, GRUB loads `/boot/dimon-kernel.elf` via Multiboot2, sets up the GOP framebuffer (`800x600x32` at `0x80000000`), enters 64-bit long mode with `EFER.NXE=1`, and reaches `kernel_main`, where `pmm_init()` halts the kernel:
+### Expected COM1 Serial Output (UEFI / OVMF)
 
 ```text
 BdsDxe: loading Boot0001 "UEFI QEMU DVD-ROM QM00003 " from PciRoot(0x0)/Pci(0x1,0x1)/Ata(Secondary,Master,0x0)
 BdsDxe: starting Boot0001 "UEFI QEMU DVD-ROM QM00003 " from PciRoot(0x0)/Pci(0x1,0x1)/Ata(Secondary,Master,0x0)
-error: file `/boot/grub/x86_64-efi/vbe.mod' not found.
-error: file `/boot/grub/x86_64-efi/vga.mod' not found.
-
 =======================================================
   DimonOS-64 Native Bare-Metal Kernel (x86_64 Higher-Half)
 =======================================================
 Starting DimonOS-64 native desktop...
-[DimonOS] kernel_main VMA=0xFFFFFFFF8010E510
+[DimonOS] kernel_main VMA=0xFFFFFFFF8010E6E0
+[DimonOS] 64-bit GDT & TSS loaded (TR=0x18, IST1=#DF@0xFFFFFFFF8040B000, IST2=NMI@0xFFFFFFFF80406000)
+[DimonOS] 64-bit IDT loaded (256 gates, IST1=#DF, IST2=NMI).
 [DimonOS] Long mode trampoline verified: EFER=0xD00 (LMA=1, NXE=1)
-[DimonOS] Multiboot2 info at 0x7000 (total_size=7920 B)
+[DimonOS] Multiboot2 info at 0x7000 (total_size=8016 B)
 [DimonOS] Bootloader: GRUB 2.12-1ubuntu7.3
 [DimonOS] Multiboot2 mmap: 7 usable RAM regions (~249 MB)
 [DimonOS] Basic memory: lower=640 KB, upper=7168 KB (total ~8 MB)
 [DimonOS] Detected LFB via Multiboot2 FB: base=0x80000000 pitch=3200 res=800x600 bpp=32 type=1
-[PMM] FATAL: kernel physical [0x100000..0x92B000) not inside usable Multiboot2 RAM!
+[PMM] Kernel phys [0x100000..0x52C000) verified in usable RAM (4272 KB).
+[PMM] Frame allocator online: 62716 / 63944 frames free (~244 MB available).
+[VMM] 4-level paging + W^X active (CR3=0x52C000, PML4[0] unmapped, 3 guard pages unmapped).
+[VMM] HHDM=0xFFFF880000000000 LFB=0xFFFF900000000000 KHEAP=0xFFFFB00000000000 (8192 KB mapped).
+...
+[DimonOS] Starting native C desktop (no vm_step)...
 ```
 
-### Failure Breakdown
+### Fixed Physical Load Address Caveat
 
-1. **Non-fatal GRUB EFI warnings:** `arch/x86/grub.cfg` runs `insmod vbe` and `insmod vga`, which are BIOS-only modules not present in `/boot/grub/x86_64-efi/` (GRUB still continues using `all_video` / GOP).
-2. **Fatal PMM check:** Under OVMF, the UEFI memory map reports a reserved/non-available region inside low memory near `0x800000` (notice `upper=7168 KB`), splitting the low-RAM Multiboot2 `AVAILABLE` region below `0x92B000`. Because the kernel's static physical span `[0x100000..0x92B000)` (~8.2 MiB, including the embedded 1 MiB disk image and static kernel BSS) crosses that boundary, `pmm_init()` rejects the memory map and halts.
+`pmm_init()` merges adjacent or overlapping usable Multiboot2 memory regions and verifies that the kernel physical span does not overlap any reserved / `ACPI_NVS` memory (panicking with the conflicting region type and range if it does). Currently, the kernel still loads at a fixed physical address (`0x100000`, spanning `~4.2 MiB` well below OVMF's `ACPI_NVS` reservations at `0x800000..0x900000`). On UEFI firmware whose memory map reserves part of `[0x100000..0x52C000)`, boot will intentionally halt at the PMM conflict check; fixed-address loading will be replaced by Multiboot2 relocatable loading in Phase 1.
 
-Use **Legacy BIOS** mode until UEFI memory-map / kernel placement support is added in a future phase.
+Automated UEFI verification is wired into `make regression` (`make regression-uefi REG_BUILD=/tmp/dr`).
 
 ---
 
 ## 3. VirtualBox (Legacy BIOS, 64-bit Machine Type)
 
-Dimon OS requires a **64-bit** VirtualBox guest profile with Legacy BIOS (do **not** enable EFI).
+Dimon OS requires a **64-bit** VirtualBox guest profile. Legacy BIOS is recommended (UEFI firmware layouts vary until Phase 1 adds Multiboot2 relocatable loading).
 
 ### Recommended VM Configuration
 
