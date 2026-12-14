@@ -34,13 +34,15 @@ typedef struct {
     uint32_t type; /* 1 = Multiboot2 available RAM */
 } PhysMemRegion;
 
-/* Physical frame allocator (bitmap over Multiboot2 memory map). */
+/* Physical frame allocator (dynamic bitmap over Multiboot2 memory map, supports > 4 GiB). */
 void     pmm_init(const PhysMemRegion *regions, uint32_t count,
                   uint64_t mb_phys, uint32_t mb_size);
 uint64_t pmm_alloc_frame(void);
+uint64_t pmm_alloc_frame_range(uint64_t min_phys, uint64_t max_phys);
 void     pmm_free_frame(uint64_t phys_addr);
 uint64_t pmm_free_frames(void);
 uint64_t pmm_total_frames(void);
+uint64_t pmm_max_phys(void);
 
 /* 4-level paging / virtual memory manager (with NX and W^X enforcement). */
 void     vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
@@ -50,6 +52,7 @@ int      vmm_map_page(uintptr_t virt, uint64_t phys, uint64_t flags);
 void     vmm_unmap_page(uintptr_t virt);
 uint64_t vmm_virt_to_phys(uintptr_t virt);
 uint64_t vmm_query_pte(uintptr_t virt);
+uint64_t vmm_hhdm_size(void);
 void     vmm_print_region_summary(void);
 
 /* Guarded thread stack allocator (16 KiB RW+NX stack with unmapped 4 KiB guard page below). */

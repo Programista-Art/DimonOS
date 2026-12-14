@@ -22,13 +22,14 @@ static inline uint64_t kernel_va_to_pa(uintptr_t va) {
 }
 
 /* ---------------- Physical Frame Allocator (PMM) ----------------
- * Supports up to 4 GiB physical RAM via a 128 KiB bitmap (1 bit per 4 KiB frame).
- * Bit = 1 -> reserved/allocated; Bit = 0 -> free. */
-#define PMM_MAX_PHYS   (4ULL * 1024ULL * 1024ULL * 1024ULL)
-#define PMM_MAX_FRAMES (PMM_MAX_PHYS / PAGE_SIZE)
-#define PMM_BMP_BYTES  (PMM_MAX_FRAMES / 8ULL)
+ * Dynamic bitmap placed in usable RAM below 4 GiB, supporting up to 64 GiB
+ * physical RAM (1 bit per 4 KiB frame; bit = 1 -> reserved/allocated, 0 -> free). */
+#define PMM_MAX_SUPPORTED_PHYS (64ULL * 1024ULL * 1024ULL * 1024ULL)
+#define PMM_BOOT_IDENT_LIMIT   (4ULL * 1024ULL * 1024ULL * 1024ULL)
 
-static uint8_t  g_pmm_bmp[PMM_BMP_BYTES];
+static uint64_t g_pmm_bmp_phys    = 0;
+static uint64_t g_pmm_bmp_bytes   = 0;
+static uint64_t g_pmm_max_phys    = 0;
 static uint64_t g_pmm_max_frame   = 0;
 static uint64_t g_pmm_total_free  = 0;
 static uint64_t g_pmm_total_ram   = 0;
@@ -42,49 +43,86 @@ static inline void *phys_to_virt(uint64_t phys) {
     return (void *)(uintptr_t)(phys + g_phys_map_offset);
 }
 
+static inline uint8_t *pmm_bmp(void) {
+    return (uint8_t *)phys_to_virt(g_pmm_bmp_phys);
+}
+
 static inline int bmp_test(uint64_t frame) {
-    return (g_pmm_bmp[frame >> 3] >> (frame & 7u)) & 1;
+    return (pmm_bmp()[frame >> 3] >> (frame & 7u)) & 1;
 }
 
 static inline void bmp_set(uint64_t frame) {
-    if (frame >= PMM_MAX_FRAMES) return;
-    if (!bmp_test(frame)) {
-        g_pmm_bmp[frame >> 3] |= (uint8_t)(1u << (frame & 7u));
+    if (frame >= g_pmm_max_frame) return;
+    uint8_t *bmp = pmm_bmp();
+    uint8_t mask = (uint8_t)(1u << (frame & 7u));
+    if (!(bmp[frame >> 3] & mask)) {
+        bmp[frame >> 3] |= mask;
         if (g_pmm_total_free > 0) g_pmm_total_free--;
     }
 }
 
 static inline void bmp_clear(uint64_t frame) {
-    if (frame >= PMM_MAX_FRAMES) return;
-    if (bmp_test(frame)) {
-        g_pmm_bmp[frame >> 3] &= (uint8_t)~(1u << (frame & 7u));
+    if (frame >= g_pmm_max_frame) return;
+    uint8_t *bmp = pmm_bmp();
+    uint8_t mask = (uint8_t)(1u << (frame & 7u));
+    if (bmp[frame >> 3] & mask) {
+        bmp[frame >> 3] &= (uint8_t)~mask;
         g_pmm_total_free++;
     }
 }
 
 static void pmm_mark_range_used(uint64_t start, uint64_t end) {
-    if (end <= start) return;
+    if (end <= start || g_pmm_max_frame == 0) return;
+    if (start >= g_pmm_max_phys) return;
+    uint64_t clamped_end = (end > g_pmm_max_phys) ? g_pmm_max_phys : end;
     uint64_t f0 = start / PAGE_SIZE;
-    uint64_t f1 = (end + PAGE_SIZE - 1ULL) / PAGE_SIZE;
-    if (f1 > PMM_MAX_FRAMES) f1 = PMM_MAX_FRAMES;
+    uint64_t f1 = (clamped_end + PAGE_SIZE - 1ULL) / PAGE_SIZE;
+    if (f1 > g_pmm_max_frame) f1 = g_pmm_max_frame;
     for (uint64_t f = f0; f < f1; f++) bmp_set(f);
 }
 
 static void pmm_mark_range_free(uint64_t start, uint64_t end) {
-    if (end <= start) return;
-    if (start > PMM_MAX_PHYS - PAGE_SIZE) return;
+    if (end <= start || g_pmm_max_frame == 0) return;
+    if (start > g_pmm_max_phys - PAGE_SIZE) return;
     uint64_t a = (start + PAGE_SIZE - 1ULL) & PAGE_MASK;
-    uint64_t b = (end > PMM_MAX_PHYS) ? PMM_MAX_PHYS : (end & PAGE_MASK);
+    uint64_t b = (end > g_pmm_max_phys) ? g_pmm_max_phys : (end & PAGE_MASK);
     if (b <= a) return;
     uint64_t f0 = a / PAGE_SIZE;
     uint64_t f1 = b / PAGE_SIZE;
-    for (uint64_t f = f0; f < f1; f++) {
+    if (f1 > g_pmm_max_frame) f1 = g_pmm_max_frame;
+
+    uint8_t *bmp = pmm_bmp();
+    uint64_t f = f0;
+    while (f < f1 && (f & 7u) != 0) {
         if (bmp_test(f)) {
             bmp_clear(f);
             g_pmm_total_ram++;
         }
+        f++;
     }
-    if (f1 > g_pmm_max_frame) g_pmm_max_frame = f1;
+    while (f + 8ULL <= f1) {
+        uint64_t bi = f >> 3;
+        if (bmp[bi] == 0xFFu) {
+            bmp[bi] = 0x00u;
+            g_pmm_total_free += 8ULL;
+            g_pmm_total_ram  += 8ULL;
+        } else {
+            for (uint64_t k = 0; k < 8ULL; k++) {
+                if (bmp_test(f + k)) {
+                    bmp_clear(f + k);
+                    g_pmm_total_ram++;
+                }
+            }
+        }
+        f += 8ULL;
+    }
+    while (f < f1) {
+        if (bmp_test(f)) {
+            bmp_clear(f);
+            g_pmm_total_ram++;
+        }
+        f++;
+    }
 }
 
 typedef struct {
@@ -93,6 +131,50 @@ typedef struct {
 } PhysSpan;
 
 static PhysSpan g_pmm_usable[MM_MAX_REGIONS];
+
+static uint64_t pmm_find_bitmap_slot(uint64_t needed_bytes, uint32_t n_merged,
+                                     uint64_t kstart, uint64_t kend,
+                                     uint64_t mb_start, uint64_t mb_end,
+                                     const PhysMemRegion *regions, uint32_t count) {
+    for (uint32_t i = 0; i < n_merged; i++) {
+        uint64_t lo = g_pmm_usable[i].start;
+        uint64_t hi = g_pmm_usable[i].end;
+        if (lo < 0x100000ULL) lo = 0x100000ULL;
+        if (hi > PMM_BOOT_IDENT_LIMIT) hi = PMM_BOOT_IDENT_LIMIT;
+        lo = (lo + PAGE_SIZE - 1ULL) & PAGE_MASK;
+        hi = hi & PAGE_MASK;
+        if (hi <= lo || hi - lo < needed_bytes) continue;
+
+        uint64_t cand = lo;
+        while (cand <= hi - needed_bytes) {
+            uint64_t cand_end = cand + needed_bytes;
+            uint64_t jump_to = 0;
+
+            if (cand < kend && cand_end > kstart) {
+                jump_to = kend;
+            } else if (mb_end > mb_start && cand < mb_end && cand_end > mb_start) {
+                jump_to = mb_end;
+            } else {
+                for (uint32_t r = 0; r < count; r++) {
+                    if (regions[r].type == 1u || regions[r].len == 0) continue;
+                    uint64_t rs = regions[r].addr;
+                    uint64_t re = rs + regions[r].len;
+                    if (re < rs) re = ~0ULL;
+                    if (cand < re && cand_end > rs) {
+                        jump_to = re;
+                        break;
+                    }
+                }
+            }
+
+            if (jump_to == 0) return cand;
+            uint64_t next = (jump_to + PAGE_SIZE - 1ULL) & PAGE_MASK;
+            if (next <= cand || next > hi) break;
+            cand = next;
+        }
+    }
+    return 0;
+}
 
 static const char *mb2_type_name(uint32_t type) {
     switch (type) {
@@ -107,7 +189,9 @@ static const char *mb2_type_name(uint32_t type) {
 
 void pmm_init(const PhysMemRegion *regions, uint32_t count,
               uint64_t mb_phys, uint32_t mb_size) {
-    memset(g_pmm_bmp, 0xFF, sizeof(g_pmm_bmp));
+    g_pmm_bmp_phys   = 0;
+    g_pmm_bmp_bytes  = 0;
+    g_pmm_max_phys   = 0;
     g_pmm_max_frame  = 0;
     g_pmm_total_free = 0;
     g_pmm_total_ram  = 0;
@@ -115,6 +199,7 @@ void pmm_init(const PhysMemRegion *regions, uint32_t count,
 
     uint64_t kstart = (uint64_t)(uintptr_t)_kernel_phys_start + g_kernel_phys_delta;
     uint64_t kend   = (uint64_t)(uintptr_t)_kernel_phys_end   + g_kernel_phys_delta;
+    uint64_t mb_end = (mb_phys && mb_size) ? (mb_phys + (uint64_t)mb_size) : 0;
 
     /* Collect all usable (type == 1) Multiboot2 memory regions. */
     uint32_t n_usable = 0;
@@ -152,28 +237,26 @@ void pmm_init(const PhysMemRegion *regions, uint32_t count,
         }
     }
 
+    /* Validate kernel coverage and find top of physical usable RAM (up to 64 GiB). */
     int kernel_covered = 0;
+    uint64_t max_usable = 0;
     for (uint32_t i = 0; i < n_merged; i++) {
         uint64_t mstart = g_pmm_usable[i].start;
         uint64_t mend   = g_pmm_usable[i].end;
         if (mstart <= kstart && kend <= mend) {
             kernel_covered = 1;
         }
-        pmm_mark_range_free(mstart, mend);
+        uint64_t clamped = (mend > PMM_MAX_SUPPORTED_PHYS) ? PMM_MAX_SUPPORTED_PHYS : mend;
+        if (clamped > max_usable) max_usable = clamped;
     }
 
-    /* Re-reserve any explicitly non-usable Multiboot2 regions and check for
-     * conflicts with the kernel physical range [kstart..kend). */
+    /* Check for explicit non-usable Multiboot2 region conflicts with kernel range. */
     int kernel_conflict = 0;
     for (uint32_t i = 0; i < count; i++) {
         if (regions[i].type == 1u || regions[i].len == 0) continue;
         uint64_t rstart = regions[i].addr;
         uint64_t rend   = rstart + regions[i].len;
         if (rend < rstart) rend = ~0ULL;
-        if (rstart < PMM_MAX_PHYS) {
-            uint64_t clamp_end = (rend > PMM_MAX_PHYS) ? PMM_MAX_PHYS : rend;
-            pmm_mark_range_used(rstart, clamp_end);
-        }
         if (rstart < kend && rend > kstart) {
             kernel_conflict = 1;
         }
@@ -203,12 +286,43 @@ void pmm_init(const PhysMemRegion *regions, uint32_t count,
         for (;;) { cli(); hlt(); }
     }
 
-    /* Reserve low 1 MiB (BIOS/IVT/EBDA/VGA), kernel image, and Multiboot2 info. */
+    g_pmm_max_phys  = max_usable & PAGE_MASK;
+    g_pmm_max_frame = g_pmm_max_phys / PAGE_SIZE;
+    uint64_t raw_bmp_bytes = (g_pmm_max_frame + 7ULL) / 8ULL;
+    g_pmm_bmp_bytes = (raw_bmp_bytes + PAGE_SIZE - 1ULL) & PAGE_MASK;
+
+    g_pmm_bmp_phys = pmm_find_bitmap_slot(g_pmm_bmp_bytes, n_merged,
+                                          kstart, kend, mb_phys, mb_end,
+                                          regions, count);
+    if (!g_pmm_bmp_phys) {
+        serial_printf("[PMM] FATAL: cannot place %llu KB PMM bitmap in usable RAM below 4 GiB!\n",
+                      (unsigned long long)(g_pmm_bmp_bytes / 1024ULL));
+        serial_printf("System halted.\n");
+        for (;;) { cli(); hlt(); }
+    }
+
+    /* Mark entire bitmap reserved, then free merged usable spans. */
+    memset(pmm_bmp(), 0xFF, (size_t)g_pmm_bmp_bytes);
+    for (uint32_t i = 0; i < n_merged; i++) {
+        pmm_mark_range_free(g_pmm_usable[i].start, g_pmm_usable[i].end);
+    }
+
+    /* Re-reserve all non-usable Multiboot2 regions. */
+    for (uint32_t i = 0; i < count; i++) {
+        if (regions[i].type == 1u || regions[i].len == 0) continue;
+        uint64_t rstart = regions[i].addr;
+        uint64_t rend   = rstart + regions[i].len;
+        if (rend < rstart) rend = ~0ULL;
+        pmm_mark_range_used(rstart, rend);
+    }
+
+    /* Reserve low 1 MiB (BIOS/IVT/EBDA/VGA), kernel image, Multiboot2 info, and PMM bitmap. */
     pmm_mark_range_used(0, 0x100000ULL);
     pmm_mark_range_used(kstart, kend);
     if (mb_phys && mb_size) {
-        pmm_mark_range_used(mb_phys, mb_phys + (uint64_t)mb_size);
+        pmm_mark_range_used(mb_phys, mb_end);
     }
+    pmm_mark_range_used(g_pmm_bmp_phys, g_pmm_bmp_phys + g_pmm_bmp_bytes);
 
     if (n_usable != n_merged) {
         serial_printf("[PMM] Merged %u usable Multiboot2 regions into %u contiguous range(s).\n",
@@ -217,32 +331,56 @@ void pmm_init(const PhysMemRegion *regions, uint32_t count,
     serial_printf("[PMM] Kernel phys [0x%llX..0x%llX) verified in usable RAM (%llu KB).\n",
                   (unsigned long long)kstart, (unsigned long long)kend,
                   (unsigned long long)((kend - kstart) / 1024ULL));
+    serial_printf("[PMM] Dynamic bitmap @ phys 0x%llX (%llu KB, max_phys=0x%llX).\n",
+                  (unsigned long long)g_pmm_bmp_phys,
+                  (unsigned long long)(g_pmm_bmp_bytes / 1024ULL),
+                  (unsigned long long)g_pmm_max_phys);
     serial_printf("[PMM] Frame allocator online: %llu / %llu frames free (~%llu MB available).\n",
                   (unsigned long long)g_pmm_total_free,
                   (unsigned long long)g_pmm_total_ram,
                   (unsigned long long)((g_pmm_total_free * PAGE_SIZE) / (1024ULL * 1024ULL)));
 }
 
-uint64_t pmm_alloc_frame(void) {
+uint64_t pmm_alloc_frame_range(uint64_t min_phys, uint64_t max_phys) {
     uintptr_t flags = irq_save();
-    if (g_pmm_total_free == 0 || g_pmm_max_frame <= 256) {
+    if (g_pmm_total_free == 0 || g_pmm_max_frame <= 256 || !g_pmm_bmp_phys) {
         irq_restore(flags);
         return 0;
     }
 
-    uint64_t start = g_pmm_next_hint;
-    if (start < 256 || start >= g_pmm_max_frame) start = 256;
+    uint64_t fmin = (min_phys + PAGE_SIZE - 1ULL) / PAGE_SIZE;
+    if (fmin < 256) fmin = 256;
+    uint64_t fmax = (max_phys == ~0ULL || max_phys > g_pmm_max_phys)
+                    ? g_pmm_max_frame
+                    : (max_phys / PAGE_SIZE);
+    if (fmax > g_pmm_max_frame) fmax = g_pmm_max_frame;
+    if (fmin >= fmax) {
+        irq_restore(flags);
+        return 0;
+    }
+
+    uint64_t start = (g_pmm_next_hint >= fmin && g_pmm_next_hint < fmax)
+                     ? g_pmm_next_hint : fmin;
+    uint8_t *bmp = pmm_bmp();
 
     for (int pass = 0; pass < 2; pass++) {
-        uint64_t lo = (pass == 0) ? start : 256;
-        uint64_t hi = (pass == 0) ? g_pmm_max_frame : start;
-        for (uint64_t f = lo; f < hi; f++) {
+        uint64_t lo = (pass == 0) ? start : fmin;
+        uint64_t hi = (pass == 0) ? fmax  : start;
+        uint64_t f = lo;
+        while (f < hi) {
+            if ((f & 7u) == 0 && f + 8ULL <= hi && bmp[f >> 3] == 0xFFu) {
+                f += 8ULL;
+                continue;
+            }
             if (!bmp_test(f)) {
                 bmp_set(f);
-                g_pmm_next_hint = f + 1;
+                if (fmin == 256 && fmax == g_pmm_max_frame) {
+                    g_pmm_next_hint = f + 1;
+                }
                 irq_restore(flags);
                 return f * PAGE_SIZE;
             }
+            f++;
         }
     }
 
@@ -250,10 +388,14 @@ uint64_t pmm_alloc_frame(void) {
     return 0;
 }
 
+uint64_t pmm_alloc_frame(void) {
+    return pmm_alloc_frame_range(0x100000ULL, ~0ULL);
+}
+
 void pmm_free_frame(uint64_t phys_addr) {
     if ((phys_addr & (PAGE_SIZE - 1ULL)) != 0) return;
     uint64_t frame = phys_addr / PAGE_SIZE;
-    if (frame < 256 || frame >= g_pmm_max_frame) return;
+    if (frame < 256 || frame >= g_pmm_max_frame || !g_pmm_bmp_phys) return;
     uintptr_t flags = irq_save();
     bmp_clear(frame);
     if (frame < g_pmm_next_hint) g_pmm_next_hint = frame;
@@ -262,15 +404,22 @@ void pmm_free_frame(uint64_t phys_addr) {
 
 uint64_t pmm_free_frames(void)  { return g_pmm_total_free; }
 uint64_t pmm_total_frames(void) { return g_pmm_total_ram; }
+uint64_t pmm_max_phys(void)     { return g_pmm_max_phys; }
 
 /* ---------------- 4-Level Paging (VMM) with NX & W^X ---------------- */
 static uint64_t  g_pml4_phys = 0;
+static uint64_t  g_hhdm_mapped_size = 0;
 static uintptr_t g_guard_saved[8];
 static size_t    g_guard_saved_count = 0;
 static uintptr_t g_lfb_virt_saved    = 0;
 
+uint64_t vmm_hhdm_size(void) { return g_hhdm_mapped_size; }
+
 static uint64_t alloc_zero_table(void) {
-    uint64_t pa = pmm_alloc_frame();
+    /* Before CR3 switches to our HHDM page tables, boot.S identity-maps only 0..4 GiB. */
+    uint64_t pa = (g_phys_map_offset == 0)
+                  ? pmm_alloc_frame_range(0x100000ULL, PMM_BOOT_IDENT_LIMIT)
+                  : pmm_alloc_frame();
     if (!pa) {
         serial_printf("[VMM] FATAL: out of physical frames for page table!\n");
         for (;;) { cli(); hlt(); }
@@ -364,6 +513,9 @@ uint64_t vmm_query_pte(uintptr_t virt) {
 uint64_t vmm_virt_to_phys(uintptr_t virt) {
     uint64_t pte = vmm_query_pte(virt);
     if (!(pte & PTE_PRESENT)) return 0;
+    if (pte & PTE_PS) {
+        return (pte & (PTE_ADDR_MASK & ~0x1FFFFFULL)) | ((uint64_t)virt & 0x1FFFFFULL);
+    }
     return (pte & PTE_ADDR_MASK) | ((uint64_t)virt & (PAGE_SIZE - 1ULL));
 }
 
@@ -584,6 +736,9 @@ void vmm_print_region_summary(void) {
     log_region_perm("HHDM(ktext)  ", (uintptr_t)(HHDM_VIRT_BASE + txt_pa));
     log_region_perm("HHDM(krodata)", (uintptr_t)(HHDM_VIRT_BASE + ro_pa));
     log_region_perm("HHDM(RAM)    ", (uintptr_t)HHDM_VIRT_BASE);
+    if (g_hhdm_mapped_size > PMM_BOOT_IDENT_LIMIT) {
+        log_region_perm("HHDM(>4GiB)  ", (uintptr_t)(HHDM_VIRT_BASE + PMM_BOOT_IDENT_LIMIT));
+    }
     if (g_lfb_virt_saved) {
         log_region_perm("LFB(MMIO)    ", g_lfb_virt_saved);
     }
@@ -614,10 +769,16 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
     uint64_t ro_phys_start  = kernel_va_to_pa(ro_start);
     uint64_t ro_phys_end    = kernel_va_to_pa(ro_end);
 
-    /* 1. Direct Physical Map (HHDM) at 0xFFFF880000000000 covering 0..4 GiB, all NX.
+    /* 1. Direct Physical Map (HHDM) at 0xFFFF880000000000 covering [0, hhdm_end),
+     *    where hhdm_end = max(4 GiB, align_up_2M(pmm_max_phys)), all NX.
      *    Any 2 MiB chunk overlapping kernel .text or .rodata physical frames is split
      *    to 4 KiB pages with kernel .text/.rodata mapped R+NX (no writable alias!). */
-    for (uint64_t pa = 0; pa < PMM_MAX_PHYS; pa += 0x200000ULL) {
+    uint64_t hhdm_end = (g_pmm_max_phys + 0x1FFFFFULL) & ~0x1FFFFFULL;
+    if (hhdm_end < PMM_BOOT_IDENT_LIMIT) hhdm_end = PMM_BOOT_IDENT_LIMIT;
+    if (hhdm_end > PMM_MAX_SUPPORTED_PHYS) hhdm_end = PMM_MAX_SUPPORTED_PHYS;
+    g_hhdm_mapped_size = hhdm_end;
+
+    for (uint64_t pa = 0; pa < hhdm_end; pa += 0x200000ULL) {
         uint64_t chunk_end = pa + 0x200000ULL;
         int overlaps_ro = (pa < txt_phys_end && chunk_end > txt_phys_start) ||
                           (pa < ro_phys_end  && chunk_end > ro_phys_start);
@@ -680,8 +841,9 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
 
     serial_printf("[VMM] 4-level paging + W^X active (CR3=0x%llX, PML4[0] unmapped, %llu guard pages unmapped).\n",
                   (unsigned long long)g_pml4_phys, (unsigned long long)unmapped_guards);
-    serial_printf("[VMM] HHDM=%p LFB=%p KHEAP=%p (%u KB mapped).\n",
+    serial_printf("[VMM] HHDM=%p (%llu MB mapped) LFB=%p KHEAP=%p (%u KB mapped).\n",
                   (void *)(uintptr_t)HHDM_VIRT_BASE,
+                  (unsigned long long)(g_hhdm_mapped_size / (1024ULL * 1024ULL)),
                   (void *)lfb_virt,
                   (void *)(uintptr_t)KHEAP_VIRT_BASE,
                   (unsigned)(init_heap / 1024u));
