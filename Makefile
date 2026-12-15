@@ -26,7 +26,7 @@ dimon-mkiso: mkiso.c dimonfs.c dimonfs.h dimon64.h
 	$(CC) $(CFLAGS) -o dimon-mkiso mkiso.c dimonfs.c
 
 # ---- Native kernel ----
-kernel_runtime_baremetal.o: kernel_runtime.c kernel_runtime.h dimon64.h dimonfs.h font8x16.h
+kernel_runtime_baremetal.o: kernel_runtime.c kernel_runtime.h dimon64.h dimonfs.h font8x16.h lock.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ kernel_runtime.c
 
 desktop_baremetal.o: desktop.c desktop.h kernel_runtime.h dimon64.h dimonfs.h napp.h arch/x86/mm.h
@@ -354,7 +354,7 @@ $(REG_BUILD)/lock.o: arch/x86/lock.c lock.h arch/x86/io.h arch/x86/percpu.h arch
 $(REG_BUILD)/desktop.o: desktop.c | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ desktop.c
 
-$(REG_BUILD)/kernel_runtime.o: kernel_runtime.c | $(REG_BUILD)
+$(REG_BUILD)/kernel_runtime.o: kernel_runtime.c lock.h | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ kernel_runtime.c
 
 $(REG_BUILD)/dimonfs.o: dimonfs.c | $(REG_BUILD)

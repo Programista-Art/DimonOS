@@ -655,16 +655,17 @@ static void pit_init(void) {
 }
 
 /* --- PC Speaker (PIT channel 2 + port 0x61) --- */
+static SpinLock g_speaker_lock   = SPINLOCK_INIT_RANK(LOCK_RANK_SPEAKER, "speaker");
 static uint32_t g_speaker_end_ms = 0;
-static int g_speaker_on = 0;
+static int      g_speaker_on     = 0;
 
-static void speaker_stop(void) {
+static void speaker_stop_unlocked(void) {
     outb(0x61, (uint8_t)(inb(0x61) & 0xFC));
-    g_speaker_on = 0;
+    atomic_store_release(&g_speaker_on, 0);
     g_speaker_end_ms = 0;
 }
 
-static void speaker_start(uint32_t freq_hz) {
+static void speaker_start_unlocked(uint32_t freq_hz) {
     if (freq_hz < 18) freq_hz = 18;
     if (freq_hz > 20000) freq_hz = 20000;
     uint32_t divisor = 1193182u / freq_hz;
@@ -675,25 +676,25 @@ static void speaker_start(uint32_t freq_hz) {
     outb(0x42, (uint8_t)((divisor >> 8) & 0xFF));
     uint8_t gate = inb(0x61);
     if ((gate & 0x03) != 0x03) outb(0x61, (uint8_t)(gate | 0x03));
-    g_speaker_on = 1;
+    atomic_store_release(&g_speaker_on, 1);
 }
 
-/* Non-blocking tone: starts playback, irq0 mutes it when duration elapses. */
+/* Non-blocking tone: starts playback, timer IRQ mutes it when duration elapses. */
 static void on_baremetal_psg_play(void *userdata, uint32_t freq, uint32_t duration_ms,
                                   uint8_t wave, uint8_t vol) {
     (void)userdata;
     (void)wave;
     (void)vol; /* PC speaker has no software volume; amplitude is fixed. */
-    uintptr_t flags = irq_save();
+    uintptr_t flags = spin_lock_irqsave(&g_speaker_lock);
     if (freq == 0 || duration_ms == 0) {
-        speaker_stop();
-        irq_restore(flags);
+        speaker_stop_unlocked();
+        spin_unlock_irqrestore(&g_speaker_lock, flags);
         return;
     }
-    speaker_start(freq);
-    g_speaker_end_ms = g_ticks_ms + duration_ms;
-    g_speaker_on = 1;
-    irq_restore(flags);
+    speaker_start_unlocked(freq);
+    g_speaker_end_ms = kernel_get_ticks_ms() + duration_ms;
+    atomic_store_release(&g_speaker_on, 1);
+    spin_unlock_irqrestore(&g_speaker_lock, flags);
 }
 
 /* --- CMOS Real-Time Clock (ports 0x70/0x71) --- */
@@ -882,6 +883,7 @@ static uint64_t read_tsc_u64(void) {
     return ((uint64_t)hi << 32) | (uint64_t)lo;
 }
 
+static SpinLock g_rng_lock = SPINLOCK_INIT_RANK(LOCK_RANK_RNG, "rng");
 static int g_hw_rng_fallback_warned = 0;
 
 static int hw_rdseed_try(uint64_t *out) {
@@ -901,9 +903,9 @@ static int hw_rdrand_try(uint64_t *out) {
 }
 
 static uint64_t arch_random_weak_prng(void) {
-    uintptr_t fl = irq_save();
+    uintptr_t fl = spin_lock_irqsave(&g_rng_lock);
     uint64_t z = (g_prng_state += 0x9E3779B97F4A7C15ULL) ^ read_tsc_u64();
-    irq_restore(fl);
+    spin_unlock_irqrestore(&g_rng_lock, fl);
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
     return z ^ (z >> 31);
@@ -932,8 +934,14 @@ static uint64_t arch_random_u64_with_ops(int (*rdseed_fn)(uint64_t *),
         }
     }
     if (rdseed_fn || rdrand_fn) {
+        int do_warn = 0;
+        uintptr_t fl = spin_lock_irqsave(&g_rng_lock);
         if (!g_hw_rng_fallback_warned) {
             g_hw_rng_fallback_warned = 1;
+            do_warn = 1;
+        }
+        spin_unlock_irqrestore(&g_rng_lock, fl);
+        if (do_warn) {
             serial_puts("[WARN] Hardware RNG (RDSEED/RDRAND) failed or returned 0/0xFFFFFFFFFFFFFFFF; falling back to weak TSC-mixed PRNG\n");
         }
     }
@@ -1479,7 +1487,7 @@ static void panic_claim_and_stop_others(uint32_t *out_cpu_idx, uint32_t *out_api
 
     serial_force_unlock_for_panic();
     fb_force_unlock_for_panic();
-    speaker_stop();
+    speaker_stop_unlocked();
 
     if (out_cpu_idx)  *out_cpu_idx  = self_idx;
     if (out_apic_id)  *out_apic_id  = self_apic;
@@ -1745,8 +1753,12 @@ void irq0_c_handler(void) {
     }
     uint32_t now = atomic_add_fetch_acq_rel(&g_ticks_ms, 1u);
     /* Mute the PC speaker once its tone duration has elapsed. */
-    if (g_speaker_on && (int32_t)(now - g_speaker_end_ms) >= 0) {
-        speaker_stop();
+    if (atomic_load_acquire(&g_speaker_on)) {
+        uintptr_t sfl = spin_lock_irqsave(&g_speaker_lock);
+        if (g_speaker_on && (int32_t)(now - g_speaker_end_ms) >= 0) {
+            speaker_stop_unlocked();
+        }
+        spin_unlock_irqrestore(&g_speaker_lock, sfl);
     }
     outb(0x20, 0x20);
     irq_exit();
@@ -1759,8 +1771,12 @@ void lapic_timer_c_handler(void) {
     atomic_fetch_add_relaxed(&g_lapic_timer_ticks, 1ULL);
     uint32_t now = atomic_add_fetch_acq_rel(&g_ticks_ms, 1u);
     /* Mute the PC speaker once its tone duration has elapsed. */
-    if (g_speaker_on && (int32_t)(now - g_speaker_end_ms) >= 0) {
-        speaker_stop();
+    if (atomic_load_acquire(&g_speaker_on)) {
+        uintptr_t sfl = spin_lock_irqsave(&g_speaker_lock);
+        if (g_speaker_on && (int32_t)(now - g_speaker_end_ms) >= 0) {
+            speaker_stop_unlocked();
+        }
+        spin_unlock_irqrestore(&g_speaker_lock, sfl);
     }
     lapic_eoi();
     irq_exit();
@@ -1850,6 +1866,7 @@ typedef struct Thread {
 } Thread;
 
 static Thread g_threads[MAX_THREADS];
+static SpinLock g_proc_lock = SPINLOCK_INIT_RANK(LOCK_RANK_PROC, "proc_table");
 static Thread *g_current = NULL;
 static int    g_slice = 0;
 static uint32_t g_uptime_secs = 0;   /* advanced by the test worker */
@@ -1967,20 +1984,6 @@ void dimonfs_selftest_yield_hook(void) {
 }
 #endif
 
-static void *kmalloc_irqsafe(size_t sz) {
-    uintptr_t fl = irq_save();
-    void *p = kmalloc(sz);
-    irq_restore(fl);
-    return p;
-}
-
-static void kfree_irqsafe(void *p) {
-    if (!p) return;
-    uintptr_t fl = irq_save();
-    kfree(p);
-    irq_restore(fl);
-}
-
 static const char *thread_current_name(void) {
     return g_current ? g_current->name : "(none)";
 }
@@ -2021,7 +2024,7 @@ void user_kill_exception_c_locked(uint64_t vector, uint64_t err_code, uint64_t r
     user_kill_current_locked(-(int64_t)vector);
 }
 
-static void reap_zombies_locked(void) {
+static void reap_zombies_under_proc_lock(void) {
     for (int i = 1; i < MAX_THREADS; i++) {
         Thread *t = &g_threads[i];
         if (t != g_current && t->state == TH_ZOMBIE) {
@@ -2081,8 +2084,14 @@ static void reap_zombies_locked(void) {
     }
 }
 
+static void reap_zombies_locked(void) {
+    uintptr_t fl = spin_lock_irqsave(&g_proc_lock);
+    reap_zombies_under_proc_lock();
+    spin_unlock_irqrestore(&g_proc_lock, fl);
+}
+
 void thread_init(void) {
-    uintptr_t flags = irq_save();
+    uintptr_t flags = spin_lock_irqsave(&g_proc_lock);
     for (int i = 0; i < MAX_THREADS; i++) {
         memset(&g_threads[i], 0, sizeof(g_threads[i]));
         g_threads[i].pid = -1;
@@ -2101,36 +2110,36 @@ void thread_init(void) {
     bsp->tss->rsp0      = g_threads[0].kstack_top;
     bsp->kernel_rsp     = g_threads[0].kstack_top;
     g_slice = 0;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&g_proc_lock, flags);
 }
 
-uint32_t thread_uptime_secs(void) { return g_uptime_secs; }
+uint32_t thread_uptime_secs(void) { return atomic_load_relaxed(&g_uptime_secs); }
 
 int thread_count(void) {
-    uintptr_t flags = irq_save();
-    reap_zombies_locked();
+    uintptr_t flags = spin_lock_irqsave(&g_proc_lock);
+    reap_zombies_under_proc_lock();
     int n = 0;
     for (int i = 0; i < MAX_THREADS; i++)
         if (g_threads[i].state != TH_FREE && g_threads[i].state != TH_ZOMBIE) n++;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&g_proc_lock, flags);
     return n;
 }
 
 /* Snapshot thread i for the task manager / `ps`. Returns 0 on success. */
 int thread_info(int idx, int *pid, const char **name, int *state, uint64_t *ticks) {
     if (idx < 0 || idx >= MAX_THREADS) return -1;
-    uintptr_t flags = irq_save();
-    reap_zombies_locked();
+    uintptr_t flags = spin_lock_irqsave(&g_proc_lock);
+    reap_zombies_under_proc_lock();
     Thread *t = &g_threads[idx];
     if (t->state == TH_FREE || t->state == TH_ZOMBIE) {
-        irq_restore(flags);
+        spin_unlock_irqrestore(&g_proc_lock, flags);
         return -1;
     }
     if (pid) *pid = t->pid;
     if (name) *name = t->name;
     if (state) *state = t->state;
     if (ticks) *ticks = t->ticks;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&g_proc_lock, flags);
     return 0;
 }
 
@@ -2142,32 +2151,33 @@ static void schedule_locked(void);
  * safely at the next return-to-user boundary (syscall exit or Ring 3 iret). */
 int thread_kill(int pid) {
     if (pid <= 0) return -1;
-    uintptr_t flags = irq_save();
+    uintptr_t flags = spin_lock_irqsave(&g_proc_lock);
     for (int i = 1; i < MAX_THREADS; i++) {
         if (g_threads[i].pid == pid && g_threads[i].state != TH_FREE && g_threads[i].state != TH_ZOMBIE) {
             if (g_threads[i].is_user) {
-                g_threads[i].kill_pending = 1;
+                atomic_store_release(&g_threads[i].kill_pending, 1);
                 g_threads[i].kill_code = -9;
-                int in_sys = g_threads[i].in_syscall;
+                int in_sys = atomic_load_acquire(&g_threads[i].in_syscall);
                 char nm[16];
                 memcpy(nm, g_threads[i].name, sizeof(nm));
-                irq_restore(flags);
+                spin_unlock_irqrestore(&g_proc_lock, flags);
                 serial_printf("[USER] Deferred kill queued for pid=%d (%s, in_syscall=%d)\n",
                               pid, nm, in_sys);
                 return 0;
             }
             if (&g_threads[i] == g_current) {
                 g_threads[i].state = TH_ZOMBIE;
+                spin_unlock(&g_proc_lock);
                 schedule_locked();
                 for (;;) { cli(); hlt(); }
             }
             g_threads[i].state = TH_ZOMBIE;
-            reap_zombies_locked();
-            irq_restore(flags);
+            reap_zombies_under_proc_lock();
+            spin_unlock_irqrestore(&g_proc_lock, flags);
             return 0;
         }
     }
-    irq_restore(flags);
+    spin_unlock_irqrestore(&g_proc_lock, flags);
     return -1;
 }
 
@@ -2190,14 +2200,14 @@ static void thread_trampoline(void) {
 }
 
 int thread_create(const char *name, void (*entry)(void)) {
-    uintptr_t flags = irq_save();
-    reap_zombies_locked();
+    uintptr_t flags = spin_lock_irqsave(&g_proc_lock);
+    reap_zombies_under_proc_lock();
     for (int i = 1; i < MAX_THREADS; i++) {
         if (g_threads[i].state != TH_FREE) continue;
         Thread *t = &g_threads[i];
         uintptr_t *stk = (uintptr_t *)vmm_alloc_thread_stack(i, TH_STACK_BYTES);
         if (!stk) {
-            irq_restore(flags);
+            spin_unlock_irqrestore(&g_proc_lock, flags);
             return -1;
         }
         t->pid = i;  /* pid == slot for simplicity */
@@ -2219,10 +2229,10 @@ int thread_create(const char *name, void (*entry)(void)) {
         ctx->rip = (uint64_t)(uintptr_t)thread_trampoline;
         t->rsp = (uintptr_t *)ctx;
         int pid = t->pid;
-        irq_restore(flags);
+        spin_unlock_irqrestore(&g_proc_lock, flags);
         return pid;
     }
-    irq_restore(flags);
+    spin_unlock_irqrestore(&g_proc_lock, flags);
     return -1;
 }
 
@@ -2741,16 +2751,16 @@ static int process_spawn_elf_buf_internal(const char *name, const char *argv0,
 
     /* Short critical section #1: enforce per-parent child limit and global user
      * process limit, and reserve a TH_SPAWNING slot before enabling interrupts. */
-    uintptr_t flags = irq_save();
-    reap_zombies_locked();
+    uintptr_t flags = spin_lock_irqsave(&g_proc_lock);
+    reap_zombies_under_proc_lock();
 
     Thread *parent = from_user ? g_current : NULL;
     if (parent && parent->live_children >= DIMON_PROC_MAX_CHILDREN) {
-        irq_restore(flags);
+        spin_unlock_irqrestore(&g_proc_lock, flags);
         return -DIMON_EAGAIN;
     }
     if (g_user_proc_count >= DIMON_MAX_USER_PROCS) {
-        irq_restore(flags);
+        spin_unlock_irqrestore(&g_proc_lock, flags);
         return -DIMON_EAGAIN;
     }
 
@@ -2762,7 +2772,7 @@ static int process_spawn_elf_buf_internal(const char *name, const char *argv0,
         }
     }
     if (slot < 0) {
-        irq_restore(flags);
+        spin_unlock_irqrestore(&g_proc_lock, flags);
         return -DIMON_EAGAIN;
     }
 
@@ -2777,7 +2787,7 @@ static int process_spawn_elf_buf_internal(const char *name, const char *argv0,
     t->max_pages = eff_max_pages;
     if (parent) parent->live_children++;
     g_user_proc_count++;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&g_proc_lock, flags);
 
     /* Heavy work runs with interrupts ENABLED: address space creation, ELF parsing,
      * validation, frame allocation, copying, relocations, stack setup, FPU save area,
@@ -2846,8 +2856,9 @@ static int process_spawn_elf_buf_internal(const char *name, const char *argv0,
     const uint64_t mmap_mask = (1ULL << USER_MMAP_ASLR_BITS) - 1ULL;
     uint64_t mmap_init = USER_MMAP_BASE + ((arch_random_u64() & mmap_mask) * PAGE_SIZE);
 
-    flags = irq_save();
+    flags = spin_lock_irqsave(&g_proc_lock);
     t->as_storage = as_tmp;
+    spin_lock_init(&t->as_storage.lock, LOCK_RANK_VMM_AS, 0u, "vmm_as");
     t->as = &t->as_storage;
     t->stack = stk;
     t->kstack_top = (uint64_t)stack_top;
@@ -2861,7 +2872,7 @@ static int process_spawn_elf_buf_internal(const char *name, const char *argv0,
     snprintf(t->name, sizeof(t->name), "%s", name ? name : "user");
     t->state = TH_READY;
     int pid = t->pid;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&g_proc_lock, flags);
     return pid;
 
 fail:
@@ -2874,7 +2885,7 @@ fail:
     if (as_tmp.pml4_phys != 0) vmm_as_destroy(&as_tmp);
     if (stk) vmm_free_thread_stack(slot);
 
-    flags = irq_save();
+    flags = spin_lock_irqsave(&g_proc_lock);
     if (t->parent_pid > 0 && t->parent_pid < MAX_THREADS) {
         Thread *par = &g_threads[t->parent_pid];
         if (par->state != TH_FREE && par->gen == t->parent_gen && par->live_children > 0) {
@@ -2885,7 +2896,7 @@ fail:
     memset(t, 0, sizeof(*t));
     t->pid = -1;
     t->state = TH_FREE;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&g_proc_lock, flags);
     return rc;
 }
 
@@ -2935,7 +2946,7 @@ static int process_spawn_elf_fs_ex(const char *path, uint64_t req_max_pages, int
         return -DIMON_ENOEXEC;
     }
 
-    uint8_t *buf = (uint8_t *)kmalloc_irqsafe(ent.size);
+    uint8_t *buf = (uint8_t *)kmalloc(ent.size);
     if (!buf) {
         return -DIMON_ENOMEM;
     }
@@ -2944,13 +2955,13 @@ static int process_spawn_elf_fs_ex(const char *path, uint64_t req_max_pages, int
     int rrc = dimonfs_read(g_root_disk, path, 0, buf, ent.size, &actual_size);
 
     if (rrc < 0 || (uint32_t)rrc != ent.size || actual_size != ent.size) {
-        kfree_irqsafe(buf);
+        kfree(buf);
         return -DIMON_ENOEXEC;
     }
 
     int pid_or_err = process_spawn_elf_buf_internal(path_basename(path), path, buf, (size_t)actual_size,
                                                     eff_max_pages, extra_uva, extra_pa, extra_flags);
-    kfree_irqsafe(buf);
+    kfree(buf);
     return pid_or_err;
 }
 
@@ -3019,7 +3030,8 @@ void thread_start_workers(void) {
     thread_create("uptime", worker_uptime_fn);
 }
 
-/* --- PS/2 Keyboard Driver (Set 1 Scancodes) --- */
+/* --- PS/2 Keyboard & Mouse Input Queues (protected by g_input_lock) --- */
+static SpinLock g_input_lock = SPINLOCK_INIT_RANK(LOCK_RANK_INPUT, "input");
 #define KBD_QUEUE_SIZE 128
 static uint16_t g_kbd_queue[KBD_QUEUE_SIZE];
 static uint8_t g_kbd_mod_queue[KBD_QUEUE_SIZE];
@@ -3074,8 +3086,10 @@ void irq1_c_handler(void) {
     }
     uint8_t sc = inb(0x60);
 
+    uintptr_t ifl = spin_lock_irqsave(&g_input_lock);
     if (sc == 0xE0) {
         g_extended_prefix = 1;
+        spin_unlock_irqrestore(&g_input_lock, ifl);
         irq_eoi(1u);
         irq_exit();
         return;
@@ -3098,6 +3112,7 @@ void irq1_c_handler(void) {
             else if (sc == 0x1C) kbd_push(13);  /* Keypad Enter */
             else if (sc == 0x35) kbd_push('/'); /* Keypad Slash */
         }
+        spin_unlock_irqrestore(&g_input_lock, ifl);
         irq_eoi(1u);
         irq_exit();
         return;
@@ -3121,6 +3136,7 @@ void irq1_c_handler(void) {
             if (ch != 0) kbd_push((uint16_t)ch);
         }
     }
+    spin_unlock_irqrestore(&g_input_lock, ifl);
 
     irq_eoi(1u);
     irq_exit();
@@ -3229,8 +3245,10 @@ void irq12_c_handler(void) {
     }
 
     uint8_t b = inb(0x60);
+    uintptr_t ifl = spin_lock_irqsave(&g_input_lock);
     g_mouse_bytes[g_mouse_cycle++] = b;
     if (g_mouse_cycle < g_mouse_packet_len) {
+        spin_unlock_irqrestore(&g_input_lock, ifl);
         irq_eoi(12u);
         irq_exit();
         return;
@@ -3239,6 +3257,7 @@ void irq12_c_handler(void) {
 
     /* Byte 0 bit 3 is the sync bit; drop unsynchronized packets. */
     if ((g_mouse_bytes[0] & 0x08) == 0 || (g_mouse_bytes[0] & 0xC0) != 0) {
+        spin_unlock_irqrestore(&g_input_lock, ifl);
         irq_eoi(12u);
         irq_exit();
         return;
@@ -3297,6 +3316,7 @@ void irq12_c_handler(void) {
     if (!middle_down && (g_mouse_last_btn & 0x04))
         mouse_push(EVT_MOUSE_RELEASE, (uint16_t)g_mouse_x, (uint16_t)g_mouse_y, 3);
     g_mouse_last_btn = cur_btn;
+    spin_unlock_irqrestore(&g_input_lock, ifl);
 
     irq_eoi(12u);
     irq_exit();
@@ -3354,8 +3374,10 @@ static void on_baremetal_gui_flush(void *userdata) {
     }
 
     /* 2. Overlay the hardware mouse cursor into the shadow buffer. */
+    uintptr_t ifl = spin_lock_irqsave(&g_input_lock);
     int mx = g_mouse_x;
     int my = g_mouse_y;
+    spin_unlock_irqrestore(&g_input_lock, ifl);
     for (int cy = 0; cy < 19; cy++) {
         int py = my + cy;
         if (py < 0 || py >= h) continue;
@@ -3410,44 +3432,63 @@ static void on_baremetal_gui_poll(void *userdata) {
     VM *vm = (VM *)userdata;
     if (!vm) return;
 
-    /* Transfer mouse events */
-    while (g_mouse_head != g_mouse_tail) {
+    /* Transfer mouse events under g_input_lock */
+    for (;;) {
+        uintptr_t ifl = spin_lock_irqsave(&g_input_lock);
+        if (g_mouse_head == g_mouse_tail) {
+            spin_unlock_irqrestore(&g_input_lock, ifl);
+            break;
+        }
         struct mouse_event ev = g_mouse_queue[g_mouse_head];
         g_mouse_head = (g_mouse_head + 1) % MOUSE_QUEUE_SIZE;
+        spin_unlock_irqrestore(&g_input_lock, ifl);
         vm_event_push_ext(vm, ev.type, ev.x, ev.y, ev.button);
     }
 
-    /* Transfer keyboard events */
-    while (g_kbd_head != g_kbd_tail) {
+    /* Transfer keyboard events under g_input_lock */
+    for (;;) {
+        uintptr_t ifl = spin_lock_irqsave(&g_input_lock);
+        if (g_kbd_head == g_kbd_tail) {
+            spin_unlock_irqrestore(&g_input_lock, ifl);
+            break;
+        }
         uint16_t key = g_kbd_queue[g_kbd_head];
         uint8_t modifiers = g_kbd_mod_queue[g_kbd_head];
         g_kbd_head = (g_kbd_head + 1) % KBD_QUEUE_SIZE;
+        spin_unlock_irqrestore(&g_input_lock, ifl);
         vm_event_push_mod(vm, EVT_KEY, key, 0, 0, modifiers);
     }
 
     /* Host timer tick at 20 Hz (every 50 ms) */
     static uint32_t last_timer = 0;
-    if (g_ticks_ms - last_timer >= 50) {
-        last_timer = g_ticks_ms;
+    uint32_t now_ms = kernel_get_ticks_ms();
+    if (now_ms - last_timer >= 50) {
+        last_timer = now_ms;
         vm_event_push(vm, EVT_TIMER, 0, 0);
     }
 
     /* If mouse position moved, refresh cursor immediately */
-    if (s_cursor_prev_x != g_mouse_x || s_cursor_prev_y != g_mouse_y || vm->gui_dirty) {
-        s_cursor_prev_x = g_mouse_x;
-        s_cursor_prev_y = g_mouse_y;
+    uintptr_t mfl = spin_lock_irqsave(&g_input_lock);
+    int cur_mx = g_mouse_x;
+    int cur_my = g_mouse_y;
+    spin_unlock_irqrestore(&g_input_lock, mfl);
+    if (s_cursor_prev_x != cur_mx || s_cursor_prev_y != cur_my || vm->gui_dirty) {
+        s_cursor_prev_x = cur_mx;
+        s_cursor_prev_y = cur_my;
         on_baremetal_gui_flush(vm);
         vm->gui_dirty = 0;
     }
 
-    /* Atomically check queues under CLI before HLT so no IRQ is missed. */
-    cli();
-    if (vm->event_head == vm->event_tail &&
-        g_kbd_head == g_kbd_tail &&
-        g_mouse_head == g_mouse_tail) {
+    /* Atomically check queues under g_input_lock + IF=0 before sti; hlt so no IRQ is missed. */
+    uintptr_t hfl = spin_lock_irqsave(&g_input_lock);
+    int idle = (vm->event_head == vm->event_tail &&
+                g_kbd_head == g_kbd_tail &&
+                g_mouse_head == g_mouse_tail);
+    spin_unlock(&g_input_lock); /* Drop preempt_count to 0 while keeping IF=0 */
+    if (idle) {
         __asm__ volatile("sti\n\thlt" : : : "memory");
     } else {
-        sti();
+        irq_restore(hfl);
     }
 }
 
@@ -3931,22 +3972,22 @@ static void selftest_smap(void) {
 }
 
 static int selftest_user_count(void) {
-    uintptr_t flags = irq_save();
-    reap_zombies_locked();
+    uintptr_t flags = spin_lock_irqsave(&g_proc_lock);
+    reap_zombies_under_proc_lock();
     int n = 0;
     for (int i = 1; i < MAX_THREADS; i++) {
         if (g_threads[i].is_user && g_threads[i].state != TH_FREE && g_threads[i].state != TH_ZOMBIE) {
             n++;
         }
     }
-    irq_restore(flags);
+    spin_unlock_irqrestore(&g_proc_lock, flags);
     return n;
 }
 
 static void selftest_wait_users(const char *phase) {
-    uint32_t start = g_ticks_ms;
+    uint32_t start = kernel_get_ticks_ms();
     while (selftest_user_count() > 0) {
-        if (g_ticks_ms - start > 10000u) {
+        if (kernel_get_ticks_ms() - start > 10000u) {
             selftest_fail("usermode", phase);
         }
         thread_yield();
@@ -3956,20 +3997,20 @@ static void selftest_wait_users(const char *phase) {
 /* Spawn a Ring 3 process whose 2-byte `syscall` sits at 0x00007FFFFFFFFFFE,
  * so the CPU saves non-canonical RIP 0x0000800000000000 into RCX (CVE-2012-0217). */
 static int selftest_spawn_noncanon_sysret(void) {
-    uintptr_t flags = irq_save();
-    reap_zombies_locked();
+    uintptr_t flags = spin_lock_irqsave(&g_proc_lock);
+    reap_zombies_under_proc_lock();
     int slot = -1;
     for (int i = 1; i < MAX_THREADS; i++) {
         if (g_threads[i].state == TH_FREE) { slot = i; break; }
     }
-    if (slot < 0) { irq_restore(flags); return -1; }
+    if (slot < 0) { spin_unlock_irqrestore(&g_proc_lock, flags); return -1; }
 
     Thread *t = &g_threads[slot];
     uintptr_t *stk = (uintptr_t *)vmm_alloc_thread_stack(slot, TH_STACK_BYTES);
-    if (!stk) { irq_restore(flags); return -1; }
+    if (!stk) { spin_unlock_irqrestore(&g_proc_lock, flags); return -1; }
     if (vmm_as_create(&t->as_storage) != 0) {
         vmm_free_thread_stack(slot);
-        irq_restore(flags);
+        spin_unlock_irqrestore(&g_proc_lock, flags);
         return -1;
     }
 
@@ -4035,7 +4076,7 @@ static int selftest_spawn_noncanon_sysret(void) {
     t->rsp = (uintptr_t *)ctx;
 
     int pid = t->pid;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&g_proc_lock, flags);
     return pid;
 
 fail:
@@ -4044,7 +4085,7 @@ fail:
     memset(t, 0, sizeof(*t));
     t->pid = -1;
     t->state = TH_FREE;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&g_proc_lock, flags);
     return -1;
 }
 
@@ -4291,8 +4332,8 @@ static void selftest_elf(void) {
     memset(&ent, 0, sizeof(ent));
     int st_rc = g_root_disk ? dimonfs_stat(g_root_disk, "/BIN/SPAWNER.ELF", &ent) : DFS_ERR_NODISK;
     uint8_t *orig = (st_rc == DFS_OK && ent.size >= 64u && ent.size <= ELF_MAX_FILE_SIZE)
-                    ? (uint8_t *)kmalloc_irqsafe(ent.size) : NULL;
-    uint8_t *mut  = orig ? (uint8_t *)kmalloc_irqsafe(ent.size) : NULL;
+                    ? (uint8_t *)kmalloc(ent.size) : NULL;
+    uint8_t *mut  = orig ? (uint8_t *)kmalloc(ent.size) : NULL;
     uint32_t actual = 0;
     int rd_rc = (orig && mut) ? dimonfs_read(g_root_disk, "/BIN/SPAWNER.ELF", 0, orig, ent.size, &actual) : -1;
     if (!orig || !mut || rd_rc < 0 || actual != ent.size) {
@@ -4392,8 +4433,8 @@ static void selftest_elf(void) {
         }
     }
 
-    kfree_irqsafe(mut);
-    kfree_irqsafe(orig);
+    kfree(mut);
+    kfree(orig);
 
     if (pmm_free_frames() != free_before) {
         selftest_fail("elf", "frame leak after mutation fuzzer cleanup");

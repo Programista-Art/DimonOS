@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "../../lock.h"
 
 #define PAGE_SIZE        4096ULL
 #define PAGE_MASK        (~(PAGE_SIZE - 1ULL))
@@ -118,6 +119,8 @@ typedef struct {
     uint64_t pml4_phys;
     int      is_kernel;
     uint64_t mapped_pages; /* count of currently mapped user leaf pages (image + stack + anon) */
+    uint64_t active_cpus;  /* bitmask of CPUs where this AS is or was loaded in CR3 (atomic) */
+    SpinLock lock;         /* LOCK_RANK_VMM_AS: serializes page table edits in this AS */
 } VmmAddressSpace;
 
 VmmAddressSpace *vmm_kernel_as(void);
