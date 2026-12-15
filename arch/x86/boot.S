@@ -746,6 +746,29 @@ EX_TABLE_ENTRY .Lsyscall_iretq, .Lsyscall_iretq_fault
 .extern default_pic_slave_c_handler
 .extern default_isr_c_handler
 .extern exception_c_handler
+.extern user_check_pending_kill_on_iret
+.extern user_kill_exception_c_locked
+
+# Switch off any IST stack (e.g. IST3 on Ring 3 #DB) onto the thread's own
+# private 16-byte aligned kernel stack before logging and terminating the process.
+.global user_kill_on_kstack
+.type user_kill_on_kstack, @function
+user_kill_on_kstack:
+    # rdi = thread kstack_top (16-byte aligned)
+    # rsi = vector, rdx = err_code, rcx = rip, r8 = cr2
+    cli
+    movq %rdi, %rsp
+    xorq %rbp, %rbp
+    movq %rsi, %rdi
+    movq %rdx, %rsi
+    movq %rcx, %rdx
+    movq %r8,  %rcx
+    cld
+    call user_kill_exception_c_locked
+9:
+    cli
+    hlt
+    jmp 9b
 
 .macro PUSH_ALL_GPRS
     pushq %rax
@@ -843,6 +866,13 @@ isr_common_stub:
     CLAC_SITE
     movq %rsp, %rdi
     call exception_c_handler
+    # Deferred kill check on return to Ring 3 (never on NMI vector 2).
+    cmpq $2, 120(%rsp)
+    je 3f
+    testb $3, 144(%rsp)
+    jz 3f
+    call user_check_pending_kill_on_iret
+3:
     POP_ALL_GPRS
     testb $3, 24(%rsp)         # Returning to Ring 3?
     jz 2f
@@ -877,6 +907,11 @@ isr_stub_table:
     cld
     CLAC_SITE
     call \handler
+    # Deferred kill check on interrupt return to Ring 3.
+    testb $3, 128(%rsp)
+    jz 3f
+    call user_check_pending_kill_on_iret
+3:
     POP_ALL_GPRS
     testb $3, 8(%rsp)          # Returning to Ring 3?
     jz 2f
@@ -903,26 +938,5 @@ IRQ_STUB default_isr_stub, default_isr_c_handler
 _dimon_iso_start:
     .incbin DISK_IMAGE_PATH
 _dimon_iso_end:
-
-#ifdef DIMON_SELFTEST
-.macro EMBED_USER_BIN sym, filename
-.align 8
-.global _user_bin_\sym\()_start
-.global _user_bin_\sym\()_end
-_user_bin_\sym\()_start:
-    .incbin "\filename"
-_user_bin_\sym\()_end:
-.endm
-
-EMBED_USER_BIN worker_a,         worker_a.bin
-EMBED_USER_BIN worker_b,         worker_b.bin
-EMBED_USER_BIN syscall_neg,      syscall_neg.bin
-EMBED_USER_BIN crash_null,       crash_null.bin
-EMBED_USER_BIN crash_code_write, crash_code_write.bin
-EMBED_USER_BIN crash_kern_read,  crash_kern_read.bin
-EMBED_USER_BIN crash_priv,       crash_priv.bin
-EMBED_USER_BIN crash_ud2,        crash_ud2.bin
-EMBED_USER_BIN crash_div0,       crash_div0.bin
-#endif
 
 .section .note.GNU-stack,"",@progbits

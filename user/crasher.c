@@ -1,4 +1,4 @@
-#include "user_syscall.h"
+#include "libdimon.h"
 
 #define CRASH_NULL       1
 #define CRASH_CODE_WRITE 2
@@ -6,18 +6,21 @@
 #define CRASH_PRIV       4
 #define CRASH_UD2        5
 #define CRASH_DIV0       6
+#define CRASH_TF         7
+#define CRASH_ICEBP      8
+#define CRASH_INT3       9
+#define CRASH_OF         10
 
 #ifndef CRASH_MODE
 #define CRASH_MODE CRASH_NULL
 #endif
 
-__attribute__((section(".text.entry"), noreturn))
-void _start(void) {
+int main(void) {
 #if CRASH_MODE == CRASH_NULL
     volatile uint64_t *p = (volatile uint64_t *)0ULL;
     *p = 0xDEADBEEFULL;
 #elif CRASH_MODE == CRASH_CODE_WRITE
-    volatile uint8_t *code = (volatile uint8_t *)(uintptr_t)_start;
+    volatile uint8_t *code = (volatile uint8_t *)(uintptr_t)&main;
     *code = 0x90;
 #elif CRASH_MODE == CRASH_KERN_READ
     volatile uint64_t *kern = (volatile uint64_t *)0xFFFFFFFF8020C000ULL;
@@ -32,9 +35,33 @@ void _start(void) {
     volatile uint64_t b = 0ULL;
     volatile uint64_t c = a / b;
     (void)c;
+#elif CRASH_MODE == CRASH_TF
+    __asm__ volatile(
+        "pushfq\n\t"
+        "orq $0x100, (%%rsp)\n\t"
+        "popfq\n\t"
+        "nop\n\t"
+        "nop\n\t"
+        ::: "memory"
+    );
+#elif CRASH_MODE == CRASH_ICEBP
+    __asm__ volatile(".byte 0xF1");
+#elif CRASH_MODE == CRASH_INT3
+    __asm__ volatile("int3");
+#elif CRASH_MODE == CRASH_OF
+    int64_t x = 0x7FFFFFFFFFFFFFFFLL;
+    __asm__ volatile(
+        "addq $1, %0\n\t"
+        "jno 1f\n\t"
+        "int $4\n\t"
+        "1:\n\t"
+        : "+r"(x)
+        :
+        : "cc"
+    );
 #else
 #error "Unknown CRASH_MODE"
 #endif
     /* Must never be reached; exit with error code if fault did not fire. */
-    u_exit(99);
+    return 99;
 }

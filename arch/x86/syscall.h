@@ -3,16 +3,17 @@
 
 #include <stdint.h>
 
-#define DIMON_SYSCALL_ABI_VERSION 1u
+#define DIMON_SYSCALL_ABI_VERSION 2u
 
-/* Fixed v1 syscall numbers (see docs/SYSCALL_ABI.md). */
+/* Fixed v1 + v2 syscall numbers (see docs/SYSCALL_ABI.md). */
 #define DIMON_SYS_EXIT          0ULL
 #define DIMON_SYS_DEBUG_WRITE   1ULL
 #define DIMON_SYS_YIELD         2ULL
 #define DIMON_SYS_GET_PID       3ULL
 #define DIMON_SYS_MEM_MAP_ANON  4ULL
 #define DIMON_SYS_MEM_UNMAP     5ULL
-#define DIMON_SYS_COUNT         6ULL
+#define DIMON_SYS_SPAWN         6ULL
+#define DIMON_SYS_COUNT         7ULL
 
 /* Protection flags for SYS_MEM_MAP_ANON (strict W^X enforced). */
 #define DIMON_PROT_READ   (1ULL << 0)
@@ -22,10 +23,17 @@
 
 /* Syscall limits & user virtual layout constants. */
 #define DIMON_DEBUG_WRITE_MAX 256ULL
+#define DIMON_SPAWN_PATH_MAX  128ULL
 #define DIMON_MMAP_MAX_BYTES  (4ULL * 1024ULL * 1024ULL)
 
-#define USER_IMAGE_BASE   0x0000000000400000ULL
+#ifndef DIMON_PROC_MAX_PAGES
+#define DIMON_PROC_MAX_PAGES  512ULL /* 2 MiB default per-process page limit (image + stack + anon) */
+#endif
+
+#define USER_PIE_BIAS_MIN 0x0000000010000000ULL
+#define USER_PIE_BIAS_MAX 0x0000000050000000ULL
 #define USER_MMAP_BASE    0x0000001000000000ULL
+#define USER_IMAGE_MAX    USER_MMAP_BASE
 #define USER_MMAP_END     0x0000002000000000ULL
 #define USER_STACK_TOP    0x00007FFFFFFFF000ULL
 #define USER_STACK_SIZE   16384ULL
@@ -33,17 +41,21 @@
 #define USER_STACK_GUARD  (USER_STACK_BASE - 4096ULL)
 
 /* Negated errno values returned in rax on error. */
-#define DIMON_EPERM       1
-#define DIMON_ENOMEM      12
-#define DIMON_EACCES      13
-#define DIMON_EFAULT      14
-#define DIMON_EEXIST      17
-#define DIMON_EINVAL      22
-#define DIMON_ENOSYS      38
+#define DIMON_EPERM        1
+#define DIMON_ENOENT       2
+#define DIMON_ENOEXEC      8
+#define DIMON_ENOMEM       12
+#define DIMON_EACCES       13
+#define DIMON_EFAULT       14
+#define DIMON_EEXIST       17
+#define DIMON_EINVAL       22
+#define DIMON_ENAMETOOLONG 36
+#define DIMON_ENOSYS       38
 
 #ifdef BAREMETAL
 #include <stddef.h>
-int process_spawn_flat(const char *name, const uint8_t *image, size_t code_bytes, size_t total_bytes);
+int process_spawn_elf_buf(const char *name, const char *argv0, const uint8_t *buf, size_t len);
+int process_spawn_elf_fs(const char *path);
 #endif
 
 #endif /* ARCH_X86_SYSCALL_H */

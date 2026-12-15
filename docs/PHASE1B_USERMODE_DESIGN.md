@@ -24,10 +24,12 @@ Phase 1B extends the existing preemptive round-robin `Thread` table (`MAX_THREAD
   2. Update `g_cpu0.kernel_rsp = next->kstack_top` (software `syscall` entry stack via `GS`).
   3. Switch `CR3` via `vmm_as_switch(next->as)` whenever `next->as->pml4_phys != vmm_current_cr3()`.
   4. Switch kernel stacks via `context_switch(&prev->rsp, next->rsp)`.
-- **Full zero-leak reaping (`reap_zombies_locked()`):** Once `schedule_locked()` has switched away from a `TH_ZOMBIE` user process (guaranteeing neither its `CR3` nor its kernel stack is active), reaping:
-  1. Calls `vmm_as_destroy(&t->as_storage)` — frees all `PTE_OWNED` user leaf frames (code, data, stack, anonymous mmap) and all user `PT`/`PD`/`PDPT`/`PML4` frames while leaving shared kernel `PML4[256..511]` intact.
+- **Zero-leak reaping (`reap_zombies_locked()`):** Once `schedule_locked()` has switched away from a `TH_ZOMBIE` user process (guaranteeing neither its `CR3` nor its kernel stack is active), reaping:
+  1. Calls `vmm_as_destroy(&t->as_storage)` — frees all `PTE_OWNED` user leaf frames (code, data, stack, anonymous mmap), resets `mapped_pages = 0`, and frees all user `PT`/`PD`/`PDPT`/`PML4` frames while leaving shared kernel `PML4[256..511]` intact.
   2. Calls `vmm_free_thread_stack(slot)` — unmaps and frees the 4 physical frames backing the process's kernel stack.
   3. Resets the slot to `TH_FREE`.
+- **Per-process memory limit:** `VmmAddressSpace.mapped_pages` tracks every mapped user leaf page (image + stack + anonymous `mem_map_anon` mappings, decremented by `mem_unmap` and reset on `vmm_as_destroy`). Both process creation and `DIMON_SYS_MEM_MAP_ANON` enforce a configurable limit (`DIMON_PROC_MAX_PAGES`, default `512` pages = `2 MiB`), returning `-DIMON_ENOMEM` when exceeded.
+- **Deferred kill (`kill_pending`):** Calling `thread_kill(pid)` on a user process never reaps it immediately (the process may be suspended mid-syscall on its kernel stack). Instead, it sets `t->kill_pending = 1` and performs termination cleanly at the next return-to-user boundary: end of `syscall_c_dispatch()` or Ring 3 return in `IRQ_STUB` / `isr_common_stub` (explicitly skipped for NMI vector 2).
 
 ---
 
@@ -49,7 +51,7 @@ Therefore **User Data must immediately precede 64-bit User Code** in `gdt64_high
 | `0x10` | 2 | Kernel Data | `0x00CF92000000FFFF` | Ring 0 data/stack (`DPL=0`) |
 | `0x18` (`0x1B`) | 3 | User Data | `0x00CFF2000000FFFF` | Ring 3 data/stack (`DPL=3`) |
 | `0x20` (`0x23`) | 4 | User Code 64 | `0x00AFFA000000FFFF` | Ring 3 code (`L=1, DPL=3`) |
-| `0x28` | 5–6 | 64-bit TSS | Filled by `tss_init()` | `RSP0` + `IST1=#DF`, `IST2=NMI` |
+| `0x28` | 5–6 | 64-bit TSS | Filled by `tss_init()` | `RSP0` + `IST1=#DF`, `IST2=NMI`, `IST3=#DB`, `IST4=#MC` |
 
 - `IA32_STAR` = `(0x0010ULL << 48) | (0x0008ULL << 32)`:
   - `syscall`: `CS = 0x08`, `SS = 0x10`.
@@ -71,6 +73,8 @@ Every Ring 3 <-> Ring 0 boundary preserves this invariant:
 - `enter_usermode_trampoline`: executes `swapgs` immediately before initial `iretq` to Ring 3.
 - `syscall_entry`: executes `swapgs` on entry (with `IF=0` via `FMASK`), saves `%rsp` to `%gs:CPU_USER_RSP`, switches `%rsp` to `%gs:CPU_KERNEL_RSP`, and executes `swapgs` immediately before returning to Ring 3.
 - `isr_common_stub` and all `irq*_stub` / `default_*_stub`: inspect `CS & 3` on the hardware interrupt frame; if `== 3` (arrived from Ring 3), execute `swapgs` on entry and `swapgs` again right before `iretq` when returning to Ring 3.
+
+> **Pre-SMP Invariant — No `%gs` in Exception or Interrupt C Code:** C handlers called on exception and interrupt paths (`exception_c_handler`, `irq*_c_handler`, `default_*_c_handler`) **must never access `%gs`**. IST-based exceptions (`IST1=#DF`, `IST2=NMI`, `IST3=#DB`, `IST4=#MC`) can preempt Ring 0 during the narrow `syscall`/`sysret` `swapgs` window where `CS & 3 == 0` while `GS_BASE` still holds user `GS`. Keeping exception/interrupt C code completely independent of `%gs` guarantees safe NMI resumption on single-core today and documents the exact point where SMP (Milestone 1E) must validate `MSR_IA32_GS_BASE` before reading per-CPU `%gs`.
 
 ### MSR Configuration (`syscall_init()`)
 
@@ -103,6 +107,7 @@ Right after `idt_init()` and **before** `vmm_init()` locks kernel `.text` to `R-
    - **SMAP** (`EBX` bit 20): if present, set `CR4.SMAP` (bit 21); otherwise log a clear COM1 `[WARN]` that SMAP is missing and patch all `stac`/`clac` instructions to NOPs.
 2. **Single boot-patched path (no scattered runtime checks):** All `stac` (`0F 01 CB`) and `clac` (`0F 01 CA`) instructions exist only via `STAC_SITE` / `CLAC_SITE` macros in `arch/x86/boot.S`, which emit their code addresses into the `.smap_patch` section (placed in `.rodata`). When SMAP is absent, `cpu_security_init()` walks `[_smap_patch_start, _smap_patch_end)` once before `vmm_init()` and overwrites each 3-byte site with `0x90 0x90 0x90` (NOPs), followed by a serializing `cpuid`. Once `vmm_init()` activates W^X, `.text` and `.smap_patch` are permanently non-writable.
 3. On interrupt/exception entry (`isr_common_stub` and `irq*_stub`), `CLAC_SITE` ensures C handlers always execute with `AC=0` even if an interrupt or page fault fires while `copy_from_user`/`copy_to_user` has `AC=1`.
+4. **Opt-in strict SMEP/SMAP enforcement (off by default):** Passing `require_smep_smap=1` on the Multiboot2 kernel command line (or compiling with `-DDIMON_REQUIRE_SMEP_SMAP`) refuses to start any Ring 3 user process when either SMEP or SMAP is unavailable, logging `[SEC] Refusing to start user process ...` and returning `-DIMON_EPERM` while allowing the kernel/desktop itself to remain operational.
 
 ### `copy_from_user` and `copy_to_user` + Exception Fixup Table (`.ex_table`)
 
@@ -134,21 +139,23 @@ All newly allocated user physical frames are zero-filled through HHDM before map
 
 ---
 
-## 6. User Fault Containment
+## 6. User Fault Containment & Exception Vector Filtering
 
 In `exception_c_handler(struct isr_frame *f)`:
 
-1. **Ring 0 fixup check (`(f->cs & 3) == 0`):** If `f->rip` is in `[_ex_table_start, _ex_table_end)`, apply the fixup and return.
-2. **Ring 3 fault (`(f->cs & 3) == 3`):** Never panic the kernel. Log:
+1. **NMI (`vector == 2`, `IST2`):** Asynchronous kernel event — never triggers `.ex_table`, never kills a user process, never touches UART/locks, and never panics. Records `(RIP, CS)` snapshot, atomically increments `g_nmi_count`, and returns immediately via `iretq`; COM1 logging (`[NMI] Received NMI ...; deferred log (resumed).`) is deferred to normal kernel context (`nmi_flush_log()`).
+2. **Fatal kernel-only vectors (`#DF = 8` on `IST1`, `#MC = 18` on `IST4`):** Always bypass `.ex_table` and user-kill, proceeding directly to kernel panic. `#DB = 1` runs on its own guarded `IST3` stack, and `#BP = 3` / `#OF = 4` use `DPL=3` interrupt gates (`0xEE`) so user-mode `int3` and overflow (`int $4`) traps deliver their native vectors while all other gates stay `DPL=0` (`0x8E`).
+3. **Ring 0 fixup check (`(f->cs & 3) == 0` and vector in `{#PF=14, #GP=13, #SS=12}`):** If `f->rip` is in `[_ex_table_start, _ex_table_end)`, clear `AC` in `f->rflags`, redirect `f->rip` to the fixup handler, and return.
+4. **Ring 3 catch-all fault containment (`(f->cs & 3) == 3`, every vector except NMI, `#DF`, and `#MC`):** Never panic the kernel for any user-originated exception (including `#DB`, `#BP`, `#OF`, `#NM`, `#MF`, `#DE`, `#UD`, `#SS`, `#GP`, `#PF`, `#AC`, `#XM`, and reserved vectors). Immediately switch off any IST stack (e.g., `IST3` on `#DB`) onto the thread's own private kernel stack (`user_kill_on_kstack()`), clear `DR6` on `#DB`, log:
    `[USER] Process pid=<id> (<name>) killed by exception <vec> (<name>) Err=0x<err> RIP=0x<rip> CR2=0x<cr2>`
-   Mark the process `TH_ZOMBIE`, switch `CR3` back to `vmm_kernel_as()`, and call `schedule_locked()` so the desktop and all other processes keep running uninterrupted. Reaping destroys the process's `VmmAddressSpace` and frees its kernel stack with zero frame leaks.
-3. **Unrecoverable Ring 0 fault:** Print full COM1 + framebuffer panic dump and halt (unchanged from Phase 0; SMEP/SMAP violations triggered by kernel code still panic here as expected).
+   mark the process `TH_ZOMBIE`, switch `CR3` back to `vmm_kernel_as()`, and call `schedule_locked()` so the desktop and all other processes keep running uninterrupted. Reaping destroys the process's `VmmAddressSpace` and frees its kernel stack with zero frame leaks.
+5. **Unrecoverable Ring 0 fault:** Print full COM1 + framebuffer panic dump and halt (unchanged from Phase 0; SMEP/SMAP violations triggered by kernel code still panic here as expected).
 
 ---
 
 ## 7. Flat PIC User Test Programs (1B Temporary Loader)
 
-Until Milestone 1C introduces the ELF64 PIE loader, user test binaries (`user/*.c` linked with `user/uapp.ld`, freestanding `-fpie -mno-red-zone -mgeneral-regs-only`) are compiled to flat binary images in `$(REG_BUILD)/user/` and embedded via `.incbin` only when `DIMON_SELFTEST` is defined (keeping the release `dimon-kernel.elf` free of test binaries and selftest symbols). `process_spawn_flat()` maps the page-aligned code prefix as `R-X | PTE_OWNED`, any trailing data pages as `RW- | PTE_OWNED`, and the 16 KiB guarded user stack as `RW- | PTE_OWNED`.
+In Milestone 1B, user test binaries were temporarily loaded as flat images embedded via `.incbin`. In Milestone 1C, the flat loader was removed and replaced by the static PIE ELF64 loader from the FAT16 filesystem (`docs/PHASE1C_ELF_LOADER_DESIGN.md`).
 
 ---
 
