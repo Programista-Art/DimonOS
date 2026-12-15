@@ -4496,6 +4496,71 @@ static void selftest_acpi_apic(void) {
         selftest_fail("acpi_apic", "vmm_map_mmio accepted invalid cache_type");
     neg_ok++;
 
+    /* S0.2: Hostile LAPIC/IOAPIC/HPET addresses pointing into usable RAM must be rejected. */
+    uint64_t ram_frame = pmm_alloc_frame();
+    if (!ram_frame) selftest_fail("acpi_apic", "pmm_alloc_frame failed for S0.2 test");
+    if (vmm_map_mmio(ram_frame, PAGE_SIZE, VMM_CACHE_UC) != NULL)
+        selftest_fail("acpi_apic", "S0.2: vmm_map_mmio accepted usable RAM");
+    neg_ok++;
+    if (vmm_map_mmio(ram_frame, PAGE_SIZE, VMM_CACHE_WC) != NULL)
+        selftest_fail("acpi_apic", "S0.2: vmm_map_mmio WC accepted usable RAM");
+    neg_ok++;
+    if (vmm_map_mmio(0x00100000ULL, PAGE_SIZE, VMM_CACHE_UC) != NULL)
+        selftest_fail("acpi_apic", "S0.2: vmm_map_mmio accepted low usable RAM 0x100000");
+    neg_ok++;
+
+    /* Crafted MADT with LAPIC pointing into usable RAM -> rejected. */
+    memset(buf, 0, 96u);
+    memcpy(buf, "APIC", 4u);
+    st_wr32(buf + 4, 56u);
+    st_wr32(buf + 36, (uint32_t)ram_frame);
+    buf[44] = 1u; buf[45] = 12u; st_wr32(buf + 48, 0xFEC00000u); st_wr32(buf + 52, 0u);
+    st_fix_csum(buf, 56u, 9u);
+    if (acpi_parse_madt(buf, 56u, &parsed) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "S0.2: MADT LAPIC pointing into usable RAM not rejected");
+    neg_ok++;
+
+    /* Crafted MADT with IOAPIC pointing into usable RAM -> rejected. */
+    st_wr32(buf + 36, 0xFEE00000u);
+    st_wr32(buf + 48, (uint32_t)ram_frame);
+    st_fix_csum(buf, 56u, 9u);
+    if (acpi_parse_madt(buf, 56u, &parsed) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "S0.2: MADT IOAPIC pointing into usable RAM not rejected");
+    neg_ok++;
+
+    /* Crafted HPET pointing into usable RAM -> rejected. */
+    memset(buf, 0, 64u);
+    memcpy(buf, "HPET", 4u);
+    st_wr32(buf + 4, 56u);
+    buf[40] = 0u;
+    st_wr64(buf + 44, ram_frame);
+    st_fix_csum(buf, 56u, 9u);
+    if (acpi_parse_hpet(buf, 56u, &parsed) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "S0.2: HPET pointing into usable RAM not rejected");
+    neg_ok++;
+    pmm_free_frame(ram_frame);
+
+    /* S0.2: Table straddling a real RAM/Reserved boundary must be rejected by acpi_map_window & vmm_map_mmio. */
+    int straddle_tested = 0;
+    uint32_t n_spans = vmm_hhdm_span_count();
+    for (uint32_t i = 0; i < n_spans; i++) {
+        uint64_t sp_s = 0, sp_e = 0;
+        if (vmm_hhdm_get_span(i, &sp_s, &sp_e) == 0 && sp_e > sp_s + 64ULL) {
+            if (!vmm_hhdm_range_mapped(sp_e, 64u)) {
+                uint64_t straddle_pa = sp_e - 16ULL;
+                if (acpi_test_map_window(straddle_pa, 64u) == 0)
+                    selftest_fail("acpi_apic", "S0.2: acpi_map_window accepted RAM/Reserved straddling range");
+                if (vmm_map_mmio(straddle_pa, 64u, VMM_CACHE_UC) != NULL)
+                    selftest_fail("acpi_apic", "S0.2: vmm_map_mmio accepted RAM/Reserved straddling range");
+                straddle_tested = 1;
+                neg_ok += 2u;
+                break;
+            }
+        }
+    }
+    if (!straddle_tested) selftest_fail("acpi_apic", "S0.2: could not locate RAM/Reserved boundary");
+
+    /* S0.3: vmm_map_mmio + vmm_unmap_mmio unmaps PTE, flushes TLB, and returns VA range for reuse. */
     void *test_mmio = vmm_map_mmio(0xFEE00000ULL, PAGE_SIZE, VMM_CACHE_UC);
     if (!test_mmio) selftest_fail("acpi_apic", "vmm_map_mmio UC test mapping failed");
     uintptr_t test_va = (uintptr_t)test_mmio;
@@ -4509,6 +4574,23 @@ static void selftest_acpi_apic(void) {
     }
     if (vmm_query_pte(test_va + PAGE_SIZE) != 0ULL) {
         selftest_fail("acpi_apic", "vmm_map_mmio trailing guard page is not unmapped");
+    }
+    if (vmm_unmap_mmio(test_mmio, PAGE_SIZE) != 0) {
+        selftest_fail("acpi_apic", "S0.3: vmm_unmap_mmio failed on valid mapping");
+    }
+    if (vmm_query_pte(test_va) != 0ULL) {
+        selftest_fail("acpi_apic", "S0.3: PTE still present after vmm_unmap_mmio");
+    }
+    if (vmm_unmap_mmio(test_mmio, PAGE_SIZE) == 0) {
+        selftest_fail("acpi_apic", "S0.3: double vmm_unmap_mmio unexpectedly succeeded");
+    }
+    neg_ok++;
+    void *reused_mmio = vmm_map_mmio(0xFEE00000ULL, PAGE_SIZE, VMM_CACHE_UC);
+    if (reused_mmio != test_mmio) {
+        selftest_fail("acpi_apic", "S0.3: unmapped MMIO VA slot was not returned to allocator");
+    }
+    if (vmm_unmap_mmio(reused_mmio, PAGE_SIZE) != 0) {
+        selftest_fail("acpi_apic", "S0.3: second vmm_unmap_mmio failed");
     }
 
     /* 2. Hostile crafted RSDP validation tests. */
@@ -4605,10 +4687,10 @@ static void selftest_acpi_apic(void) {
     neg_ok++;
     st_wr32(buf + 4, 52u);
     st_wr64(buf + 36, 0x00100000ULL);
-    st_wr64(buf + 44, 0x00100000ULL); /* duplicate child pointer */
+    st_wr64(buf + 44, 0x00100000ULL); /* S0.7: duplicate child pointer skipped with warning */
     st_fix_csum(buf, 52u, 9u);
-    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_ERR_OVERLAP)
-        selftest_fail("acpi_apic", "XSDT duplicate child table pointer not rejected");
+    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_OK || cnt != 1u || addrs[0] != 0x00100000ULL)
+        selftest_fail("acpi_apic", "S0.7: duplicate XSDT child pointer was not deduplicated cleanly");
     neg_ok++;
     st_wr64(buf + 44, 0ULL); /* null child pointer */
     st_fix_csum(buf, 52u, 9u);
@@ -4798,12 +4880,13 @@ static void selftest_acpi_apic(void) {
         selftest_fail("acpi_apic", "PIT IRQ0 unexpectedly fired in APIC mode");
     }
 
-    /* Prove LAPIC timer drives preemptive scheduling without cooperative yield. */
+    /* Prove LAPIC timer drives preemptive scheduling without cooperative yield.
+     * Sleep with hlt() between ticks so QEMU TCG timer delivery is never starved. */
     uint64_t t0 = g_lapic_timer_ticks;
     uint32_t w0 = g_threads[1].ticks;
-    for (uint64_t spin = 0; spin < 200000000ULL; spin++) {
+    for (uint32_t iter = 0; iter < 500u; iter++) {
         if (g_lapic_timer_ticks >= t0 + 50ULL && g_threads[1].ticks > w0) break;
-        __asm__ volatile("pause");
+        hlt();
     }
     uint64_t t_delta = g_lapic_timer_ticks - t0;
     uint32_t w_delta = g_threads[1].ticks - w0;

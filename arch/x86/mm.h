@@ -73,10 +73,16 @@ uint64_t vmm_query_pte(uintptr_t virt);
 uint64_t vmm_hhdm_size(void);
 void    *vmm_phys_to_hhdm(uint64_t phys_addr);
 int      vmm_hhdm_range_mapped(uint64_t phys_addr, size_t len);
+int      vmm_phys_intersects_ram(uint64_t phys_addr, uint64_t len);
 void    *vmm_map_mmio(uint64_t phys, size_t size, VmmCacheType cache_type);
+int      vmm_unmap_mmio(void *va, size_t size);
 int      vmm_pat_supported(void);
 uint64_t vmm_pat_msr_value(void);
 void     vmm_print_region_summary(void);
+#ifdef DIMON_SELFTEST
+uint32_t vmm_hhdm_span_count(void);
+int      vmm_hhdm_get_span(uint32_t idx, uint64_t *out_start, uint64_t *out_end);
+#endif
 
 /* Guarded thread stack allocator (16 KiB RW+NX stack with unmapped 4 KiB guard page below). */
 void    *vmm_alloc_thread_stack(int slot, size_t stack_bytes);

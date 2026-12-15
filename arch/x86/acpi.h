@@ -92,5 +92,10 @@ int acpi_init(const uint8_t *rsdp2, size_t rsdp2_len,
               const uint8_t *rsdp1, size_t rsdp1_len);
 
 const AcpiInfo *acpi_get_info(void);
+#ifdef DIMON_SELFTEST
+/* Test helper: attempts acpi_map_window(phys, len), immediately unmaps if temporary MMIO,
+ * and returns 0 if mapped or -1 if rejected. */
+int acpi_test_map_window(uint64_t phys, size_t len);
+#endif
 
 #endif /* DIMON_ARCH_X86_ACPI_H */

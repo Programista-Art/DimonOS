@@ -1,5 +1,6 @@
 #include "mm.h"
 #include "io.h"
+#include "spinlock.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -131,6 +132,7 @@ typedef struct {
 } PhysSpan;
 
 static PhysSpan g_pmm_usable[MM_MAX_REGIONS];
+static uint32_t g_pmm_usable_count = 0;
 
 static uint64_t pmm_find_bitmap_slot(uint64_t needed_bytes, uint32_t n_merged,
                                      uint64_t kstart, uint64_t kend,
@@ -246,6 +248,7 @@ void pmm_init(const PhysMemRegion *regions, uint32_t count,
             g_pmm_usable[n_merged++] = g_pmm_usable[i];
         }
     }
+    g_pmm_usable_count = n_merged;
 
     /* Validate kernel coverage and find top of physical usable RAM (up to 64 GiB). */
     int kernel_covered = 0;
@@ -417,13 +420,16 @@ uint64_t pmm_total_frames(void) { return g_pmm_total_ram; }
 uint64_t pmm_max_phys(void)     { return g_pmm_max_phys; }
 
 /* ---------------- 4-Level Paging (VMM) with NX, W^X & PAT/MMIO ---------------- */
+#define MMIO_TOTAL_PAGES (MMIO_VIRT_SIZE / PAGE_SIZE)
+
 static uint64_t        g_pml4_phys = 0;
 static VmmAddressSpace g_kernel_as = { 0, 1, 0 };
 static uint64_t        g_hhdm_mapped_size  = 0; /* highest mapped HHDM physical end */
 static uint64_t        g_hhdm_mapped_bytes = 0; /* total RAM bytes mapped in HHDM */
 static PhysSpan        g_hhdm_spans[MM_MAX_REGIONS * 2];
 static uint32_t        g_hhdm_span_count   = 0;
-static uint64_t        g_mmio_next_off     = 0;
+static uint8_t         g_mmio_bmp[MMIO_TOTAL_PAGES / 8u];
+static SpinLock        g_mmio_lock         = SPINLOCK_INIT;
 static int             g_pat_supported     = 0;
 static uint64_t        g_pat_msr_val       = 0;
 static uintptr_t       g_guard_saved[8];
@@ -491,6 +497,41 @@ int vmm_hhdm_range_mapped(uint64_t phys_addr, size_t len) {
     }
     return 0;
 }
+
+int vmm_phys_intersects_ram(uint64_t phys_addr, uint64_t len) {
+    if (len == 0) return 0;
+    if (len > UINT64_MAX - phys_addr) return 1;
+    uint64_t ps = phys_addr & PAGE_MASK;
+    uint64_t end = phys_addr + len;
+    if (end > UINT64_MAX - (PAGE_SIZE - 1ULL)) return 1;
+    uint64_t pe = (end + PAGE_SIZE - 1ULL) & PAGE_MASK;
+    if (pe <= ps) return 1;
+
+    for (uint32_t i = 0; i < g_hhdm_span_count; i++) {
+        if (ps < g_hhdm_spans[i].end && pe > g_hhdm_spans[i].start) {
+            return 1;
+        }
+    }
+    for (uint32_t i = 0; i < g_pmm_usable_count; i++) {
+        if (ps < g_pmm_usable[i].end && pe > g_pmm_usable[i].start) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+#ifdef DIMON_SELFTEST
+uint32_t vmm_hhdm_span_count(void) {
+    return g_hhdm_span_count;
+}
+
+int vmm_hhdm_get_span(uint32_t idx, uint64_t *out_start, uint64_t *out_end) {
+    if (idx >= g_hhdm_span_count || !out_start || !out_end) return -1;
+    *out_start = g_hhdm_spans[idx].start;
+    *out_end   = g_hhdm_spans[idx].end;
+    return 0;
+}
+#endif
 
 void *vmm_phys_to_hhdm(uint64_t phys_addr) {
     if (!vmm_hhdm_range_mapped(phys_addr, 1u)) return NULL;
@@ -633,6 +674,49 @@ static uint64_t vmm_query_pte_in(uint64_t pml4_phys, uintptr_t virt) {
     return vmm_query_pte_in_full(pml4_phys, virt, NULL);
 }
 
+static inline int mmio_bmp_test(uint64_t pg) {
+    return (g_mmio_bmp[pg >> 3] >> (pg & 7u)) & 1;
+}
+
+static inline void mmio_bmp_set_range(uint64_t start, uint64_t count) {
+    for (uint64_t i = 0; i < count; i++) {
+        uint64_t p = start + i;
+        g_mmio_bmp[p >> 3] |= (uint8_t)(1u << (p & 7u));
+    }
+}
+
+static inline void mmio_bmp_clear_range(uint64_t start, uint64_t count) {
+    for (uint64_t i = 0; i < count; i++) {
+        uint64_t p = start + i;
+        g_mmio_bmp[p >> 3] &= (uint8_t)~(1u << (p & 7u));
+    }
+}
+
+static int mmio_bmp_find_free(uint64_t count, uint64_t *out_base) {
+    if (count == 0 || count > MMIO_TOTAL_PAGES || !out_base) return -1;
+    uint64_t run = 0;
+    uint64_t start = 0;
+    uint64_t p = 0;
+    while (p < MMIO_TOTAL_PAGES) {
+        if (run == 0 && (p & 7u) == 0 && g_mmio_bmp[p >> 3] == 0xFFu) {
+            p += 8ULL;
+            continue;
+        }
+        if (!mmio_bmp_test(p)) {
+            if (run == 0) start = p;
+            run++;
+            if (run == count) {
+                *out_base = start;
+                return 0;
+            }
+        } else {
+            run = 0;
+        }
+        p++;
+    }
+    return -1;
+}
+
 void *vmm_map_mmio(uint64_t phys, size_t size, VmmCacheType cache_type) {
     if (size == 0 || size > MMIO_MAX_SINGLE) return NULL;
     if (cache_type != VMM_CACHE_UC && cache_type != VMM_CACHE_WC) return NULL;
@@ -644,16 +728,15 @@ void *vmm_map_mmio(uint64_t phys, size_t size, VmmCacheType cache_type) {
     uint64_t map_bytes = (off + (uint64_t)size + PAGE_SIZE - 1ULL) & PAGE_MASK;
     if (map_bytes == 0 || phys_base + map_bytes - PAGE_SIZE > PTE_ADDR_MASK) return NULL;
 
-    /* Reserve virtual range plus 1 trailing unmapped guard page inside MMIO_VIRT_BASE. */
-    uint64_t alloc_bytes = map_bytes + PAGE_SIZE;
-    uintptr_t irq = irq_save();
-    if (alloc_bytes > MMIO_VIRT_SIZE || g_mmio_next_off > MMIO_VIRT_SIZE - alloc_bytes) {
-        irq_restore(irq);
+    /* S0.2: MMIO mappings must never alias HHDM WB RAM or PMM-managed frames. */
+    if (vmm_phys_intersects_ram(phys_base, map_bytes)) {
+        serial_printf("[VMM] REJECT vmm_map_mmio: phys [0x%llX..0x%llX) intersects RAM/HHDM\n",
+                      (unsigned long long)phys_base, (unsigned long long)(phys_base + map_bytes));
         return NULL;
     }
-    uintptr_t va_base = (uintptr_t)(MMIO_VIRT_BASE + g_mmio_next_off);
-    g_mmio_next_off += alloc_bytes;
-    irq_restore(irq);
+
+    uint64_t pages       = map_bytes / PAGE_SIZE;
+    uint64_t alloc_pages = pages + 1ULL; /* includes 1 trailing unmapped guard page */
 
     /* Never set PTE_USER; always RW+NX with explicit UC or PAT WC cache attribute. */
     uint64_t cache_flags = (cache_type == VMM_CACHE_WC && g_pat_supported)
@@ -661,17 +744,78 @@ void *vmm_map_mmio(uint64_t phys, size_t size, VmmCacheType cache_type) {
                            : (PTE_PCD | PTE_PWT);
     uint64_t flags = PTE_WRITABLE | PTE_NX | cache_flags;
 
-    for (uint64_t pos = 0; pos < map_bytes; pos += PAGE_SIZE) {
-        if (vmm_map_page(va_base + (uintptr_t)pos, phys_base + pos, flags) != 0) {
-            for (uint64_t u = 0; u < pos; u += PAGE_SIZE) {
-                vmm_unmap_page(va_base + (uintptr_t)u);
+    uintptr_t irq = spin_lock_irqsave(&g_mmio_lock);
+    uint64_t base_page = 0;
+    if (mmio_bmp_find_free(alloc_pages, &base_page) != 0) {
+        spin_unlock_irqrestore(&g_mmio_lock, irq);
+        return NULL;
+    }
+    mmio_bmp_set_range(base_page, alloc_pages);
+
+    uintptr_t va_base = (uintptr_t)(MMIO_VIRT_BASE + base_page * PAGE_SIZE);
+    for (uint64_t i = 0; i < pages; i++) {
+        uint64_t *pte = vmm_get_pte(va_base + (uintptr_t)(i * PAGE_SIZE), 1);
+        if (!pte) {
+            for (uint64_t u = 0; u < i; u++) {
+                uintptr_t uva = va_base + (uintptr_t)(u * PAGE_SIZE);
+                uint64_t *upte = vmm_get_pte(uva, 0);
+                if (upte && (*upte & PTE_PRESENT)) {
+                    *upte = 0;
+                    if (g_phys_map_offset != 0) invlpg(uva);
+                }
             }
+            mmio_bmp_clear_range(base_page, alloc_pages);
+            spin_unlock_irqrestore(&g_mmio_lock, irq);
             return NULL;
         }
+        *pte = ((phys_base + i * PAGE_SIZE) & PTE_ADDR_MASK) | (flags & ~PTE_ADDR_MASK) | PTE_PRESENT;
+        if (g_phys_map_offset != 0) invlpg(va_base + (uintptr_t)(i * PAGE_SIZE));
     }
     /* Ensure trailing guard page is unmapped. */
-    vmm_unmap_page(va_base + (uintptr_t)map_bytes);
+    uintptr_t guard_va = va_base + (uintptr_t)(pages * PAGE_SIZE);
+    uint64_t *gpte = vmm_get_pte(guard_va, 0);
+    if (gpte && (*gpte & PTE_PRESENT)) {
+        *gpte = 0;
+        if (g_phys_map_offset != 0) invlpg(guard_va);
+    }
+    spin_unlock_irqrestore(&g_mmio_lock, irq);
     return (void *)(va_base + (uintptr_t)off);
+}
+
+int vmm_unmap_mmio(void *va, size_t size) {
+    if (!va || size == 0 || size > MMIO_MAX_SINGLE) return -1;
+    uint64_t v = (uint64_t)(uintptr_t)va;
+    if (v < MMIO_VIRT_BASE || v >= MMIO_VIRT_BASE + MMIO_VIRT_SIZE) return -1;
+
+    uint64_t off       = v & (PAGE_SIZE - 1ULL);
+    uint64_t va_base   = v & PAGE_MASK;
+    if ((uint64_t)size > UINT64_MAX - off - PAGE_SIZE) return -1;
+    uint64_t map_bytes = (off + (uint64_t)size + PAGE_SIZE - 1ULL) & PAGE_MASK;
+    uint64_t pages     = map_bytes / PAGE_SIZE;
+    uint64_t alloc_pages = pages + 1ULL;
+    uint64_t base_page = (va_base - MMIO_VIRT_BASE) / PAGE_SIZE;
+    if (pages == 0 || base_page > MMIO_TOTAL_PAGES || alloc_pages > MMIO_TOTAL_PAGES - base_page) {
+        return -1;
+    }
+
+    uintptr_t irq = spin_lock_irqsave(&g_mmio_lock);
+    for (uint64_t i = 0; i < alloc_pages; i++) {
+        if (!mmio_bmp_test(base_page + i)) {
+            spin_unlock_irqrestore(&g_mmio_lock, irq);
+            return -1;
+        }
+    }
+    for (uint64_t i = 0; i < pages; i++) {
+        uintptr_t pva = (uintptr_t)(va_base + i * PAGE_SIZE);
+        uint64_t *pte = vmm_get_pte(pva, 0);
+        if (pte && (*pte & PTE_PRESENT)) {
+            *pte = 0;
+            if (g_phys_map_offset != 0) invlpg(pva);
+        }
+    }
+    mmio_bmp_clear_range(base_page, alloc_pages);
+    spin_unlock_irqrestore(&g_mmio_lock, irq);
+    return 0;
 }
 
 uint64_t vmm_query_pte(uintptr_t virt) {
@@ -1327,7 +1471,8 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
               const uintptr_t *guard_pages, size_t guard_count,
               uintptr_t *out_lfb_virt) {
     g_phys_map_offset = 0; /* identity map from boot.S is active */
-    g_mmio_next_off   = 0;
+    memset(g_mmio_bmp, 0, sizeof(g_mmio_bmp));
+    g_mmio_lock.locked = 0u;
 
     /* Program IA32_PAT explicitly before building MMIO WC/UC mappings and switching CR3. */
     vmm_program_pat();

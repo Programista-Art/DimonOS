@@ -121,20 +121,31 @@ int acpi_parse_root_sdt(const uint8_t *buf, size_t buf_len, int is_xsdt,
         return ACPI_ERR_LENGTH;
     }
 
+    uint32_t unique_count = 0;
     for (uint32_t i = 0; i < count; i++) {
         uint64_t addr = is_xsdt ? acpi_rd64(buf + 36u + i * 8u)
                                 : (uint64_t)acpi_rd32(buf + 36u + i * 4u);
         if (addr == 0ULL || addr > PTE_ADDR_MASK) {
             return ACPI_ERR_INVALID;
         }
-        /* Reject duplicate identical child table pointers. */
-        for (uint32_t j = 0; j < i; j++) {
-            if (out_addrs[j] == addr) return ACPI_ERR_OVERLAP;
+        /* S0.7: Real firmware occasionally emits duplicate entries in XSDT/RSDT.
+         * Skip duplicate pointers with a warning instead of failing ACPI init. */
+        int dup = 0;
+        for (uint32_t j = 0; j < unique_count; j++) {
+            if (out_addrs[j] == addr) {
+                dup = 1;
+                break;
+            }
         }
-        out_addrs[i] = addr;
+        if (dup) {
+            serial_printf("[ACPI] Warning: skipping duplicate root %s entry[%u] -> 0x%llX.\n",
+                          want_sig, i, (unsigned long long)addr);
+            continue;
+        }
+        out_addrs[unique_count++] = addr;
     }
 
-    *out_count = count;
+    *out_count = unique_count;
     return ACPI_OK;
 }
 
@@ -188,7 +199,10 @@ int acpi_parse_madt(const uint8_t *buf, size_t buf_len, AcpiInfo *out) {
             uint8_t  id   = rec[2];
             uint32_t addr = acpi_rd32(rec + 4);
             uint32_t gsi  = acpi_rd32(rec + 8);
-            if (addr == 0u || (addr & 0xFFFu) != 0u) return ACPI_ERR_INVALID;
+            if (addr == 0u || (addr & 0xFFFu) != 0u ||
+                vmm_phys_intersects_ram((uint64_t)addr, PAGE_SIZE)) {
+                return ACPI_ERR_INVALID;
+            }
             for (uint32_t i = 0; i < out->ioapic_count; i++) {
                 if (out->ioapics[i].mmio_addr == addr || out->ioapics[i].gsi_base == gsi) {
                     return ACPI_ERR_OVERLAP;
@@ -251,7 +265,8 @@ int acpi_parse_madt(const uint8_t *buf, size_t buf_len, AcpiInfo *out) {
         case 5u: { /* Local APIC Address Override */
             if (rec_len != 12u) return ACPI_ERR_LENGTH;
             uint64_t ov = acpi_rd64(rec + 4);
-            if (ov == 0ULL || (ov & (PAGE_SIZE - 1ULL)) != 0ULL || ov > PTE_ADDR_MASK) {
+            if (ov == 0ULL || (ov & (PAGE_SIZE - 1ULL)) != 0ULL || ov > PTE_ADDR_MASK ||
+                vmm_phys_intersects_ram(ov, PAGE_SIZE)) {
                 return ACPI_ERR_INVALID;
             }
             out->lapic_phys = ov;
@@ -291,7 +306,8 @@ int acpi_parse_madt(const uint8_t *buf, size_t buf_len, AcpiInfo *out) {
         off += (uint32_t)rec_len;
     }
 
-    if (out->lapic_phys == 0ULL || (out->lapic_phys & (PAGE_SIZE - 1ULL)) != 0ULL) {
+    if (out->lapic_phys == 0ULL || (out->lapic_phys & (PAGE_SIZE - 1ULL)) != 0ULL ||
+        vmm_phys_intersects_ram(out->lapic_phys, PAGE_SIZE)) {
         return ACPI_ERR_INVALID;
     }
     if (out->ioapic_count == 0u) {
@@ -318,7 +334,8 @@ int acpi_parse_hpet(const uint8_t *buf, size_t buf_len, AcpiInfo *out) {
     uint8_t  space_id  = buf[40];
     uint64_t base_addr = acpi_rd64(buf + 44);
     if (space_id != 0u || base_addr == 0ULL || base_addr > PTE_ADDR_MASK ||
-        (base_addr & (PAGE_SIZE - 1ULL)) != 0ULL) {
+        (base_addr & (PAGE_SIZE - 1ULL)) != 0ULL ||
+        vmm_phys_intersects_ram(base_addr, PAGE_SIZE)) {
         return ACPI_ERR_INVALID;
     }
 
@@ -329,10 +346,12 @@ int acpi_parse_hpet(const uint8_t *buf, size_t buf_len, AcpiInfo *out) {
     return ACPI_OK;
 }
 
-/* Map a bounded physical ACPI window: prefer already-mapped HHDM (RAM / ACPI
- * reclaimable / ACPI NVS), falling back to UC MMIO mapping if firmware placed
- * a table in a Reserved region outside HHDM. */
-static const uint8_t *acpi_map_window(uint64_t phys, size_t len) {
+/* S0.2 / S0.3: Map a bounded physical ACPI window:
+ * - Use HHDM ONLY when the entire [phys, phys + len) lies inside one HHDM RAM span.
+ * - Use temporary UC MMIO ONLY when the entire page-aligned range is outside all HHDM/RAM spans.
+ * - Reject any range that straddles a RAM/Reserved boundary (no mixed WB/UC aliasing). */
+static const uint8_t *acpi_map_window(uint64_t phys, size_t len, int *out_was_mmio) {
+    if (out_was_mmio) *out_was_mmio = 0;
     if (phys == 0ULL || len == 0u || len > ACPI_MAX_TABLE_SIZE) return NULL;
     if (phys > PTE_ADDR_MASK || (uint64_t)len > UINT64_MAX - phys) return NULL;
     if (phys + (uint64_t)len - 1ULL > PTE_ADDR_MASK) return NULL;
@@ -340,20 +359,49 @@ static const uint8_t *acpi_map_window(uint64_t phys, size_t len) {
     if (vmm_hhdm_range_mapped(phys, len)) {
         return (const uint8_t *)vmm_phys_to_hhdm(phys);
     }
-    return (const uint8_t *)vmm_map_mmio(phys, len, VMM_CACHE_UC);
+    if (vmm_phys_intersects_ram(phys, (uint64_t)len)) {
+        serial_printf("[ACPI] Rejecting straddling/RAM-aliasing table window [0x%llX..0x%llX).\n",
+                      (unsigned long long)phys, (unsigned long long)(phys + (uint64_t)len));
+        return NULL;
+    }
+    const uint8_t *p = (const uint8_t *)vmm_map_mmio(phys, len, VMM_CACHE_UC);
+    if (p && out_was_mmio) *out_was_mmio = 1;
+    return p;
 }
 
-/* Safely map and checksum an ACPI SDT at physical address `phys` without trusting
- * its header length before bounding it to [36 .. ACPI_MAX_TABLE_SIZE]. */
-static int acpi_map_sdt(uint64_t phys, const uint8_t **out_ptr, uint32_t *out_len) {
-    if (!out_ptr || !out_len) return ACPI_ERR_INVALID;
-    *out_ptr = NULL;
-    *out_len = 0;
+static void acpi_unmap_window(const uint8_t *ptr, size_t len, int was_mmio) {
+    if (was_mmio && ptr && len > 0u) {
+        (void)vmm_unmap_mmio((void *)(uintptr_t)ptr, len);
+    }
+}
 
-    const uint8_t *hdr = acpi_map_window(phys, 36u);
+#ifdef DIMON_SELFTEST
+int acpi_test_map_window(uint64_t phys, size_t len) {
+    int was_mmio = 0;
+    const uint8_t *p = acpi_map_window(phys, len, &was_mmio);
+    if (!p) return -1;
+    acpi_unmap_window(p, len, was_mmio);
+    return 0;
+}
+#endif
+
+/* Safely map and checksum an ACPI SDT at physical address `phys` without trusting
+ * its header length before bounding it to [36 .. ACPI_MAX_TABLE_SIZE].
+ * Caller must release via acpi_unmap_window(*out_ptr, *out_len, *out_was_mmio). */
+static int acpi_map_sdt(uint64_t phys, const uint8_t **out_ptr,
+                        uint32_t *out_len, int *out_was_mmio) {
+    if (!out_ptr || !out_len || !out_was_mmio) return ACPI_ERR_INVALID;
+    *out_ptr      = NULL;
+    *out_len      = 0;
+    *out_was_mmio = 0;
+
+    int hdr_mmio = 0;
+    const uint8_t *hdr = acpi_map_window(phys, 36u, &hdr_mmio);
     if (!hdr) return ACPI_ERR_UNMAPPED;
 
     uint32_t tbl_len = acpi_rd32(hdr + 4);
+    acpi_unmap_window(hdr, 36u, hdr_mmio);
+
     if (tbl_len < 36u || tbl_len > ACPI_MAX_TABLE_SIZE) {
         return ACPI_ERR_LENGTH;
     }
@@ -361,15 +409,18 @@ static int acpi_map_sdt(uint64_t phys, const uint8_t **out_ptr, uint32_t *out_le
         return ACPI_ERR_LENGTH;
     }
 
-    const uint8_t *full = acpi_map_window(phys, (size_t)tbl_len);
+    int full_mmio = 0;
+    const uint8_t *full = acpi_map_window(phys, (size_t)tbl_len, &full_mmio);
     if (!full) return ACPI_ERR_UNMAPPED;
 
     if (!acpi_checksum_ok(full, (size_t)tbl_len)) {
+        acpi_unmap_window(full, (size_t)tbl_len, full_mmio);
         return ACPI_ERR_CHECKSUM;
     }
 
-    *out_ptr = full;
-    *out_len = tbl_len;
+    *out_ptr      = full;
+    *out_len      = tbl_len;
+    *out_was_mmio = full_mmio;
     return ACPI_OK;
 }
 
@@ -409,15 +460,16 @@ int acpi_init(const uint8_t *rsdp2, size_t rsdp2_len,
     uint64_t root_phys = rsdp.use_xsdt ? rsdp.xsdt_phys : rsdp.rsdt_phys;
     int      use_xsdt  = rsdp.use_xsdt;
 
-    const uint8_t *root_ptr = NULL;
-    uint32_t       root_len = 0;
-    rc = acpi_map_sdt(root_phys, &root_ptr, &root_len);
+    const uint8_t *root_ptr  = NULL;
+    uint32_t       root_len  = 0;
+    int            root_mmio = 0;
+    rc = acpi_map_sdt(root_phys, &root_ptr, &root_len, &root_mmio);
     if (rc != ACPI_OK && use_xsdt && rsdp.rsdt_phys != 0ULL) {
         serial_printf("[ACPI] XSDT at 0x%llX invalid (rc=%d); falling back to RSDT at 0x%llX.\n",
                       (unsigned long long)root_phys, rc, (unsigned long long)rsdp.rsdt_phys);
         use_xsdt  = 0;
         root_phys = rsdp.rsdt_phys;
-        rc = acpi_map_sdt(root_phys, &root_ptr, &root_len);
+        rc = acpi_map_sdt(root_phys, &root_ptr, &root_len, &root_mmio);
     }
     if (rc != ACPI_OK) {
         serial_printf("[ACPI] Failed to map/validate %s at 0x%llX (rc=%d).\n",
@@ -431,6 +483,7 @@ int acpi_init(const uint8_t *rsdp2, size_t rsdp2_len,
 
     rc = acpi_parse_root_sdt(root_ptr, (size_t)root_len, use_xsdt,
                              child_addrs, ACPI_MAX_ROOT_ENTRIES, &child_count);
+    acpi_unmap_window(root_ptr, (size_t)root_len, root_mmio);
     if (rc != ACPI_OK) {
         serial_printf("[ACPI] Root %s parse failed (rc=%d).\n",
                       use_xsdt ? "XSDT" : "RSDT", rc);
@@ -439,15 +492,14 @@ int acpi_init(const uint8_t *rsdp2, size_t rsdp2_len,
     g_acpi_info.used_xsdt = use_xsdt;
 
     uint32_t range_count = 0;
-    const uint8_t *madt_ptr = NULL;
-    uint32_t       madt_len = 0;
-    const uint8_t *hpet_ptr = NULL;
-    uint32_t       hpet_len = 0;
+    int madt_found = 0;
+    int madt_last_err = ACPI_ERR_NOT_FOUND;
 
     for (uint32_t i = 0; i < child_count; i++) {
-        const uint8_t *tbl = NULL;
-        uint32_t       tlen = 0;
-        int trc = acpi_map_sdt(child_addrs[i], &tbl, &tlen);
+        const uint8_t *tbl      = NULL;
+        uint32_t       tlen     = 0;
+        int            tbl_mmio = 0;
+        int trc = acpi_map_sdt(child_addrs[i], &tbl, &tlen, &tbl_mmio);
         if (trc != ACPI_OK) {
             serial_printf("[ACPI] Warning: skipping invalid SDT[%u] at 0x%llX (rc=%d).\n",
                           i, (unsigned long long)child_addrs[i], trc);
@@ -455,7 +507,7 @@ int acpi_init(const uint8_t *rsdp2, size_t rsdp2_len,
         }
         uint64_t ts = child_addrs[i];
         uint64_t te = ts + (uint64_t)tlen;
-        /* Reject overlapping SDT tables in physical memory. */
+        /* S0.7: Skip overlapping child tables with a warning instead of aborting ACPI init. */
         int overlaps = 0;
         for (uint32_t j = 0; j < range_count; j++) {
             if (ts < child_ranges[j].end && te > child_ranges[j].start) {
@@ -464,41 +516,49 @@ int acpi_init(const uint8_t *rsdp2, size_t rsdp2_len,
             }
         }
         if (overlaps) {
-            serial_printf("[ACPI] Rejecting overlapping SDT[%u] at [0x%llX..0x%llX).\n",
+            serial_printf("[ACPI] Warning: skipping overlapping SDT[%u] at [0x%llX..0x%llX).\n",
                           i, (unsigned long long)ts, (unsigned long long)te);
-            return ACPI_ERR_OVERLAP;
+            acpi_unmap_window(tbl, (size_t)tlen, tbl_mmio);
+            continue;
         }
         child_ranges[range_count].start = ts;
         child_ranges[range_count].end   = te;
         range_count++;
 
-        if (acpi_memeq(tbl, "APIC", 4u) && !madt_ptr) {
-            madt_ptr = tbl;
-            madt_len = tlen;
-        } else if (acpi_memeq(tbl, "HPET", 4u) && !hpet_ptr) {
-            hpet_ptr = tbl;
-            hpet_len = tlen;
+        if (acpi_memeq(tbl, "APIC", 4u)) {
+            if (!madt_found) {
+                int mrc = acpi_parse_madt(tbl, (size_t)tlen, &g_acpi_info);
+                if (mrc == ACPI_OK) {
+                    madt_found = 1;
+                } else {
+                    madt_last_err = mrc;
+                    serial_printf("[ACPI] Warning: MADT at 0x%llX invalid (rc=%d).\n",
+                                  (unsigned long long)ts, mrc);
+                    g_acpi_info.has_madt     = 0;
+                    g_acpi_info.cpu_count    = 0;
+                    g_acpi_info.ioapic_count = 0;
+                    g_acpi_info.iso_count    = 0;
+                    g_acpi_info.nmi_count    = 0;
+                }
+            } else {
+                serial_printf("[ACPI] Warning: ignoring duplicate MADT at 0x%llX; keeping first valid MADT.\n",
+                              (unsigned long long)ts);
+            }
+        } else if (acpi_memeq(tbl, "HPET", 4u) && !g_acpi_info.has_hpet) {
+            int hrc = acpi_parse_hpet(tbl, (size_t)tlen, &g_acpi_info);
+            if (hrc != ACPI_OK) {
+                serial_printf("[ACPI] Optional HPET table rejected (rc=%d); will calibrate LAPIC timer via PIT.\n", hrc);
+            }
         }
+        /* S0.3: Release temporary UC MMIO mapping immediately after parsing. */
+        acpi_unmap_window(tbl, (size_t)tlen, tbl_mmio);
     }
 
-    if (!madt_ptr) {
-        serial_printf("[ACPI] %s parsed (%u tables) but MADT (APIC) not found; using PIC fallback.\n",
-                      use_xsdt ? "XSDT" : "RSDT", child_count);
-        return ACPI_ERR_NOT_FOUND;
-    }
-
-    rc = acpi_parse_madt(madt_ptr, (size_t)madt_len, &g_acpi_info);
-    if (rc != ACPI_OK) {
-        serial_printf("[ACPI] MADT parse failed (rc=%d); using PIC fallback.\n", rc);
+    if (!madt_found) {
+        serial_printf("[ACPI] %s parsed (%u tables) but no valid MADT (APIC) found (rc=%d); using PIC fallback.\n",
+                      use_xsdt ? "XSDT" : "RSDT", child_count, madt_last_err);
         memset(&g_acpi_info, 0, sizeof(g_acpi_info));
-        return rc;
-    }
-
-    if (hpet_ptr) {
-        int hrc = acpi_parse_hpet(hpet_ptr, (size_t)hpet_len, &g_acpi_info);
-        if (hrc != ACPI_OK) {
-            serial_printf("[ACPI] Optional HPET table rejected (rc=%d); will calibrate LAPIC timer via PIT.\n", hrc);
-        }
+        return madt_last_err;
     }
 
     g_acpi_info.valid = 1;

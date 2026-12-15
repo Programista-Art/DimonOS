@@ -45,6 +45,11 @@ static IoapicDev          g_ioapics[ACPI_MAX_IOAPICS];
 static uint32_t           g_ioapic_count      = 0;
 static uint32_t           g_lapic_ticks_ms    = 0;
 static const char        *g_calib_source      = "NONE";
+static volatile uint8_t  *g_hpet_mmio         = NULL;
+static uint64_t           g_hpet_mapped_phys  = 0;
+static uint32_t           g_hpet_period_fs    = 0;
+static int                g_hpet_is_64bit     = 0;
+static int                g_hpet_ready        = 0;
 
 static inline uint64_t apic_rdmsr(uint32_t msr) {
     uint32_t lo = 0, hi = 0;
@@ -152,53 +157,83 @@ static int ioapic_route_isa_irq(const AcpiInfo *acpi, uint8_t isa_irq,
     return 0;
 }
 
-static uint32_t calibrate_lapic_via_hpet(const AcpiInfo *acpi) {
-    if (!acpi || !acpi->has_hpet || acpi->hpet_phys == 0ULL) return 0u;
+/* S0.3: Map HPET once and keep the mapping for timer calibration and calibrated delays. */
+static int hpet_ensure_ready(const AcpiInfo *acpi) {
+    if (g_hpet_ready && g_hpet_mmio) return 1;
+    if (!acpi || !acpi->has_hpet || acpi->hpet_phys == 0ULL) return 0;
 
-    volatile uint8_t *hpet = (volatile uint8_t *)vmm_map_mmio(acpi->hpet_phys, PAGE_SIZE, VMM_CACHE_UC);
-    if (!hpet) return 0u;
+    if (!g_hpet_mmio || g_hpet_mapped_phys != acpi->hpet_phys) {
+        if (g_hpet_mmio) {
+            (void)vmm_unmap_mmio((void *)(uintptr_t)g_hpet_mmio, PAGE_SIZE);
+            g_hpet_mmio = NULL;
+            g_hpet_mapped_phys = 0;
+        }
+        void *mm = vmm_map_mmio(acpi->hpet_phys, PAGE_SIZE, VMM_CACHE_UC);
+        if (!mm) return 0;
+        g_hpet_mmio        = (volatile uint8_t *)mm;
+        g_hpet_mapped_phys = acpi->hpet_phys;
+    }
 
-    uint64_t gcap = *(const volatile uint64_t *)(hpet + HPET_REG_GCAP_ID);
+    uint64_t gcap = *(const volatile uint64_t *)(g_hpet_mmio + HPET_REG_GCAP_ID);
     uint32_t period_fs = (uint32_t)(gcap >> 32);
     /* IA-PC HPET spec §2.3.4: counter period must be non-zero and <= 10^8 fs (100 ns). */
-    if (period_fs == 0u || period_fs > 100000000u) return 0u;
-    int is_64bit = ((gcap & (1ULL << 13)) != 0ULL) ? 1 : 0;
+    if (period_fs == 0u || period_fs > 100000000u) {
+        (void)vmm_unmap_mmio((void *)(uintptr_t)g_hpet_mmio, PAGE_SIZE);
+        g_hpet_mmio = NULL;
+        g_hpet_mapped_phys = 0;
+        return 0;
+    }
+    g_hpet_period_fs = period_fs;
+    g_hpet_is_64bit  = ((gcap & (1ULL << 13)) != 0ULL) ? 1 : 0;
 
     /* Enable HPET main counter and keep legacy replacement routing disabled. */
-    uint64_t gcfg = *(const volatile uint64_t *)(hpet + HPET_REG_GCFG);
+    uint64_t gcfg = *(const volatile uint64_t *)(g_hpet_mmio + HPET_REG_GCFG);
     gcfg |= 1ULL;        /* ENABLE_CNF */
     gcfg &= ~(1ULL << 1);/* LEG_RT_CNF = 0 */
-    *(volatile uint64_t *)(hpet + HPET_REG_GCFG) = gcfg;
+    *(volatile uint64_t *)(g_hpet_mmio + HPET_REG_GCFG) = gcfg;
 
     /* Verify main counter actually increments. */
-    uint64_t c0 = *(const volatile uint64_t *)(hpet + HPET_REG_MAIN_CNT);
+    uint64_t c0 = *(const volatile uint64_t *)(g_hpet_mmio + HPET_REG_MAIN_CNT);
     int moving = 0;
     for (uint32_t spin = 0; spin < 2000000u; spin++) {
-        uint64_t c1 = *(const volatile uint64_t *)(hpet + HPET_REG_MAIN_CNT);
+        uint64_t c1 = *(const volatile uint64_t *)(g_hpet_mmio + HPET_REG_MAIN_CNT);
         if (c1 != c0) {
             moving = 1;
             break;
         }
         __asm__ volatile("pause");
     }
-    if (!moving) return 0u;
+    if (!moving) {
+        (void)vmm_unmap_mmio((void *)(uintptr_t)g_hpet_mmio, PAGE_SIZE);
+        g_hpet_mmio = NULL;
+        g_hpet_mapped_phys = 0;
+        return 0;
+    }
+
+    g_hpet_ready = 1;
+    return 1;
+}
+
+static uint32_t calibrate_lapic_via_hpet(const AcpiInfo *acpi) {
+    if (!hpet_ensure_ready(acpi)) return 0u;
 
     /* 10 ms = 10^13 femtoseconds. */
     const uint64_t fs_10ms = 10000000000000ULL;
-    uint64_t target_ticks = fs_10ms / (uint64_t)period_fs;
+    uint64_t target_ticks = fs_10ms / (uint64_t)g_hpet_period_fs;
     if (target_ticks == 0ULL) return 0u;
 
     lapic_write(LAPIC_REG_TMR_DCR, 0x3u); /* Divide by 16 */
     lapic_write(LAPIC_REG_LVT_TIMER, LAPIC_LVT_MASKED | APIC_VEC_LAPIC_TIMER);
 
-    uint64_t t_start = *(const volatile uint64_t *)(hpet + HPET_REG_MAIN_CNT);
+    uint64_t t_start = *(const volatile uint64_t *)(g_hpet_mmio + HPET_REG_MAIN_CNT);
     lapic_write(LAPIC_REG_TMR_ICR, 0xFFFFFFFFu);
 
     uint64_t elapsed_hpet = 0;
     for (uint64_t guard = 0; guard < 200000000ULL; guard++) {
-        uint64_t t_now = *(const volatile uint64_t *)(hpet + HPET_REG_MAIN_CNT);
-        elapsed_hpet = is_64bit ? (t_now - t_start)
-                                : (uint64_t)(uint32_t)((uint32_t)t_now - (uint32_t)t_start);
+        uint64_t t_now = *(const volatile uint64_t *)(g_hpet_mmio + HPET_REG_MAIN_CNT);
+        elapsed_hpet = g_hpet_is_64bit
+                       ? (t_now - t_start)
+                       : (uint64_t)(uint32_t)((uint32_t)t_now - (uint32_t)t_start);
         if (elapsed_hpet >= target_ticks) break;
         __asm__ volatile("pause");
     }

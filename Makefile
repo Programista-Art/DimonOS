@@ -38,7 +38,7 @@ dimonfs_baremetal.o: dimonfs.c dimonfs.h dimon64.h
 arch/x86/ata.o: arch/x86/ata.c arch/x86/ata.h arch/x86/io.h dimon64.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/ata.c
 
-arch/x86/mm.o: arch/x86/mm.c arch/x86/mm.h arch/x86/io.h
+arch/x86/mm.o: arch/x86/mm.c arch/x86/mm.h arch/x86/io.h arch/x86/spinlock.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/mm.c
 
 arch/x86/elf.o: arch/x86/elf.c arch/x86/elf.h arch/x86/mm.h arch/x86/syscall.h dimon64.h
@@ -318,7 +318,7 @@ $(REG_BUILD)/kernel.o: arch/x86/kernel.c arch/x86/mm.h arch/x86/syscall.h arch/x
 $(REG_BUILD)/ata.o: arch/x86/ata.c arch/x86/ata.h | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ arch/x86/ata.c
 
-$(REG_BUILD)/mm.o: arch/x86/mm.c arch/x86/mm.h | $(REG_BUILD)
+$(REG_BUILD)/mm.o: arch/x86/mm.c arch/x86/mm.h arch/x86/spinlock.h | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ arch/x86/mm.c
 
 $(REG_BUILD)/elf.o: arch/x86/elf.c arch/x86/elf.h arch/x86/mm.h arch/x86/syscall.h | $(REG_BUILD)
