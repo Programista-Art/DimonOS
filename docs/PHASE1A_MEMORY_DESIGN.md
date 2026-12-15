@@ -71,8 +71,8 @@ The existing higher-half layout already reserves an 8 TiB virtual window for HHD
 | Region | Base Virtual Address | Notes |
 |---|---|---|
 | User space | `0x0000000000001000` .. `0x00007FFFFFFFFFFF` | Private per process (`PML4[0..255]`, page 0 unmapped guard) |
-| HHDM | `0xFFFF880000000000` .. `0xFFFF8FFFFFFFFFFF` | Direct map of `[0, hhdm_end)` (8 TiB capacity, all NX, kernel `.text`/`.rodata` split to 4 KiB `R--`) |
-| LFB MMIO | `0xFFFF900000000000` | Uncached/write-through framebuffer (`PML4[288]`) |
+| HHDM | `0xFFFF880000000000` .. `0xFFFF8FFFFFFFFFFF` | RAM-only direct map (types 1/3/4 only; 8 TiB capacity, WB, all NX, kernel `.text`/`.rodata` `R--`, non-RAM MMIO holes unmapped) |
+| MMIO / LFB | `0xFFFF900000000000` .. `0xFFFF90001FFFFFFF` | Dedicated 512 MiB MMIO window via `vmm_map_mmio` (`PML4[288]`, UC or PAT WC, NX, never user, guard page per allocation; LFB mapped WC) |
 | Thread stacks | `0xFFFFA00000000000` | Guarded 16 KiB stacks (`PML4[320]`) |
 | Kernel heap | `0xFFFFB00000000000` | Up to 64 MiB paged RW+NX (`PML4[352]`) |
 | NAPP64 | `0xFFFFC00000000000` | Dedicated W^X app region (`PML4[384]`) |
@@ -92,11 +92,14 @@ The existing higher-half layout already reserves an 8 TiB virtual window for HHD
   - `vmm_init()` uses `min_phys = 0x100000, max_phys = 0x100000000` for page tables allocated before `CR3` switches (ensuring every early table is accessible through the 4 GiB boot identity map).
   - `pmm_alloc_frame()` searches the full range `[0x100000, pmm_max_phys)` including RAM above 4 GiB, and tests can explicitly request frames `>= 4 GiB`.
 
-### Dynamic HHDM Sizing & Planned MMIO Hole Exclusion
+### RAM-Only HHDM, PAT MSR, and Dedicated MMIO Policy (Finalized in Milestone 1E-1)
 
-- `vmm_init()` computes `hhdm_end = max(4 GiB, align_up_2M(pmm_max_phys()))` (clamped to `PMM_MAX_SUPPORTED_PHYS`).
-- Maps `[0, hhdm_end)` at `HHDM_VIRT_BASE` using 2 MiB `RW+NX` pages, splitting only the 2 MiB chunk(s) overlapping runtime kernel `.text` and `.rodata` physical frames (`[txt_phys_start..txt_phys_end)`, `[ro_phys_start..ro_phys_end)`) into 4 KiB pages with kernel code/rodata mapped `R--` (no writable alias).
-- **Planned cleanup before Milestone 1E (ACPI/APIC/SMP):** HHDM currently maps `[0, hhdm_end)` continuously as WB (`RW+NX`), which also aliases the 32-bit PCI/MMIO hole (and LAPIC/IOAPIC/HPET physical ranges). Before Milestone 1E enables APIC/HPET/ACPI MMIO registers, HHDM will be narrowed to map only usable RAM ranges (leaving MMIO holes unmapped in HHDM), and all MMIO regions (LFB, LAPIC, IOAPIC, HPET, PCI BARs) will be mapped exclusively through dedicated MMIO mappings with UC (`PTE_PCD | PTE_PWT`) or WC (PAT) caching attributes to prevent memory-type aliasing.
+- **No non-RAM holes in HHDM:** `vmm_init()` maps only physical spans marked by the Multiboot2 memory map as **Usable RAM (`type == 1`)**, **ACPI Reclaimable (`type == 3`)**, or **ACPI NVS (`type == 4`)** (minus whole pages marked `type == 2` Reserved or `type == 5` Bad RAM). Aligned 2 MiB interior chunks use 2 MiB `RW+NX` WB pages; unaligned edges and kernel `.text`/`.rodata` frames use 4 KiB pages (with kernel `.text`/`.rodata` mapped `R--`, never writable). All non-RAM MMIO holes (VGA, PCI MMIO, LFB, LAPIC `0xFEE00000`, IOAPIC `0xFEC00000`, HPET `0xFED00000`) are left **unmapped** in HHDM, and `vmm_phys_to_hhdm()` returns `NULL` for unmapped physical addresses. This prevents WB/UC cache-attribute aliasing before APIC/HPET MMIO accesses.
+- **Explicit `IA32_PAT` MSR (`0x277`) programming:** Before loading the final `CR3`, `vmm_init()` checks `CPUID.01H:EDX[16]` (`PAT`) and writes `MSR_IA32_PAT = 0x0000010100070406ULL`:
+  - `PAT[0]` (`PAT=0, PCD=0, PWT=0`) = `0x06` (**WB** — all normal RAM)
+  - `PAT[3]` (`PAT=0, PCD=1, PWT=1`) = `0x00` (**UC** — strongly uncacheable MMIO: LAPIC, IOAPIC, HPET)
+  - `PAT[4]` (`PAT=1, PCD=0, PWT=0`) = `0x01` (**WC** — write-combining MMIO: Linear Framebuffer)
+- **Dedicated MMIO window (`vmm_map_mmio`):** All MMIO mappings go through `vmm_map_mmio(uint64_t phys, size_t size, VmmCacheType cache_type)` inside `MMIO_VIRT_BASE = 0xFFFF900000000000` (`PML4[288]`, 512 MiB window, pre-allocated in `vmm_init()`). Every mapping is strictly `RW+NX` (never `PTE_USER`, never executable), applies `UC` (`PTE_PCD | PTE_PWT`) or `WC` (`PTE_PAT`, falling back to `UC` if `PAT` is unsupported), validates alignment/bounds/overflow (`size <= 64 MiB`), and places an unmapped 4 KiB guard page after each mapping. The Linear Framebuffer is mapped `WC` through `vmm_map_mmio()`.
 
 ---
 
