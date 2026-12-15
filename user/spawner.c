@@ -49,10 +49,10 @@ int main(int argc, char **argv, const uint64_t *auxv) {
     if (g_bss_check[0] != 0x5A5A0000ULL || g_bss_check[1023] != 0x5A5A03FFULL) fail(12);
 
     /* 4. Hostile DIMON_SYS_SPAWN path validation from Ring 3. */
-    if (dimon_syscall1(DIMON_SYS_SPAWN, 0ULL) != -DIMON_EFAULT) fail(20);
-    if (dimon_syscall1(DIMON_SYS_SPAWN, 0xFFFFFFFF80200000ULL) != -DIMON_EFAULT) fail(21);
-    if (dimon_syscall1(DIMON_SYS_SPAWN, 0x0000000090000000ULL) != -DIMON_EFAULT) fail(22);
-    if (dimon_syscall1(DIMON_SYS_SPAWN, 0x0000800000000000ULL) != -DIMON_EFAULT) fail(23);
+    if (dimon_syscall2(DIMON_SYS_SPAWN, 0ULL, 0ULL) != -DIMON_EFAULT) fail(20);
+    if (dimon_syscall2(DIMON_SYS_SPAWN, 0xFFFFFFFF80200000ULL, 0ULL) != -DIMON_EFAULT) fail(21);
+    if (dimon_syscall2(DIMON_SYS_SPAWN, 0x0000000090000000ULL, 0ULL) != -DIMON_EFAULT) fail(22);
+    if (dimon_syscall2(DIMON_SYS_SPAWN, 0x0000800000000000ULL, 0ULL) != -DIMON_EFAULT) fail(23);
     if (dimon_spawn("") != -DIMON_EINVAL) fail(24);
     if (dimon_spawn("BIN/WORKERA.ELF") != -DIMON_EINVAL) fail(25);
     if (dimon_spawn("/BIN/../WORKERA.ELF") != -DIMON_EINVAL) fail(26);
@@ -76,9 +76,16 @@ int main(int argc, char **argv, const uint64_t *auxv) {
     if (dimon_spawn(edge) != -DIMON_ENOENT) fail(31);
     if (dimon_mem_unmap((uint64_t)pg, 4096) != 0) fail(32);
 
-    /* Malformed ELFs spawned from Ring 3 must return exact negative errors. */
+    /* Directory allowlist enforcement: Ring 3 spawn is restricted to /BIN/ only. */
     if (dimon_spawn("/BAD/WXSEG.ELF") != -DIMON_EACCES) fail(33);
-    if (dimon_spawn("/BAD/MAGIC.ELF") != -DIMON_ENOEXEC) fail(34);
+    if (dimon_spawn("/BAD/MAGIC.ELF") != -DIMON_EACCES) fail(34);
+    if (dimon_spawn("/SNAKE.APP") != -DIMON_EACCES) fail(36);
+    if (dimon_spawn("/DOCS/NOTES.TXT") != -DIMON_EACCES) fail(37);
+    if (dimon_spawn("/BIN/SUB/X.ELF") != -DIMON_EACCES) fail(38);
+
+    /* Parameterized per-process page limit checks. */
+    if (dimon_spawn_limit("/BIN/WORKERA.ELF", DIMON_PROC_HARD_MAX_PAGES + 1ULL) != -DIMON_EINVAL) fail(39);
+    if (dimon_spawn_limit("/BIN/WORKERA.ELF", 1ULL) != -DIMON_ENOMEM) fail(40);
 
     /* 5. Spawn two ELF64 programs from disk concurrently via DIMON_SYS_SPAWN. */
     int64_t pid_a = dimon_spawn(g_child_paths[idx0]);

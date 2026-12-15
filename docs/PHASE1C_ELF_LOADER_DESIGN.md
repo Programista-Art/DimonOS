@@ -25,8 +25,8 @@ Dimon OS loads **standalone static PIE (`ET_DYN`)** and **non-PIE static (`ET_EX
 | Program header size (`e_phentsize`) | `56` (`sizeof(Elf64_Phdr)`) |
 | Program header count (`e_phnum`) | `1 .. 32` (`ELF_MAX_PHDRS = 32`) |
 | Loadable segments (`PT_LOAD`) | `1 .. 16` (`ELF_MAX_LOAD_SEGS = 16`) |
-| File size | `64 .. 262144` bytes (`ELF_MAX_FILE_SIZE = 256 KiB`) |
-| Image memory footprint | `<= ELF_MAX_IMAGE_PAGES` (`256` pages = `1 MiB`) and `(image_pages + stack_pages) <= g_proc_max_pages` |
+| File size | `64 .. 4194304` bytes (`ELF_MAX_FILE_SIZE = 4 MiB`) |
+| Image memory footprint | `<= ELF_MAX_IMAGE_PAGES` (`16384` pages = `64 MiB`), bounded by per-process `max_pages` (default `64 MiB`, hard ceiling `256 MiB`) and the global user page budget |
 
 ### Allowed & Rejected Program Header Types
 
@@ -179,9 +179,11 @@ gcc -m64 -nostdlib -static-pie -s -Wl,-z,noexecstack,-z,max-page-size=0x1000,--b
 
 ---
 
-## 7. Concurrency & Known Phase 1C Scope Limits
+## 7. Spawn Policy, Concurrency & Known Phase 1C Scope Limits
 
-- **Filesystem & heap serialization (pre-SMP):** While running on a single core with preemptive PIT ticks, `process_spawn_elf_fs()` protects `kmalloc`/`kfree` and `dimonfs_stat`/`dimonfs_read` calls with `irq_save()` so concurrent `DIMON_SYS_SPAWN` calls from multiple user processes cannot race on the kernel heap or disk cache. Milestone 1E will replace `irq_save()` with SMP spinlocks.
+- **Executable Directory Allowlist (First Step Toward Capabilities):** Ring 3 `DIMON_SYS_SPAWN` only allows direct binaries inside `/BIN/` so an untrusted process cannot execute files written to other directories. Future milestones will replace path allowlists with explicit capability handles.
+- **Process & Memory Limits:** Each parent process may have at most `DIMON_PROC_MAX_CHILDREN = 4` concurrent live children, and the system enforces a global user process cap of `DIMON_MAX_USER_PROCS = 12` (returning `-DIMON_EAGAIN` when full). Per-process memory limits are passed to `spawn(path, max_pages)` (default `64 MiB`, hard max `256 MiB`, non-escalatable by children), and a global user page budget reserves at least `32 MiB` or `25%` of free physical RAM strictly for the kernel.
+- **Interrupt-Enabled Spawn:** File reading (`fs_lock()` yield-mutex), ELF validation, PMM frame allocation, segment copying, relocation, and stack setup all run with hardware interrupts enabled (`IF=1`). Interrupts are masked (`irq_save()`) only around short critical sections (slot reservation/publication, `kmalloc`/`kfree`, PMM/VMM leaf updates, and global budget counters); Milestone 1E will replace these with SMP spinlocks.
 - **No `PT_GNU_RELRO` post-relocation downgrade yet:** Writable data segments holding relocated pointers remain `RW-` (strictly NX) after relocation. Remapping the RELRO sub-range read-only is straightforward once full RELRO alignment is enabled.
 - **No `waitpid()` / argv passing beyond `argv[0]` yet:** `DIMON_SYS_SPAWN(path)` launches an independent process with `argc = 1, argv[0] = path` and returns its positive PID. IPC and richer process control are deferred to later milestones.
 - **NAPP64 retention:** In-kernel NAPP64 v2 desktop apps remain intact until Milestone 1F migrates the window manager to user space.

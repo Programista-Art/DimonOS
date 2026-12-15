@@ -413,6 +413,49 @@ static uint64_t        g_hhdm_mapped_size = 0;
 static uintptr_t       g_guard_saved[8];
 static size_t          g_guard_saved_count = 0;
 static uintptr_t       g_lfb_virt_saved    = 0;
+static uint64_t        g_user_global_pages     = 0;
+static uint64_t        g_user_global_max_pages = 0;
+
+int mm_user_budget_reserve(uint64_t pages) {
+    if (pages == 0) return 0;
+    uintptr_t irq = irq_save();
+    if (pages > g_user_global_max_pages ||
+        g_user_global_pages > g_user_global_max_pages - pages) {
+        irq_restore(irq);
+        return -1;
+    }
+    g_user_global_pages += pages;
+    irq_restore(irq);
+    return 0;
+}
+
+void mm_user_budget_release(uint64_t pages) {
+    if (pages == 0) return;
+    uintptr_t irq = irq_save();
+    if (pages >= g_user_global_pages) g_user_global_pages = 0;
+    else g_user_global_pages -= pages;
+    irq_restore(irq);
+}
+
+uint64_t mm_user_global_pages(void) {
+    uintptr_t irq = irq_save();
+    uint64_t v = g_user_global_pages;
+    irq_restore(irq);
+    return v;
+}
+
+uint64_t mm_user_global_max_pages(void) {
+    uintptr_t irq = irq_save();
+    uint64_t v = g_user_global_max_pages;
+    irq_restore(irq);
+    return v;
+}
+
+void mm_set_user_global_max_pages(uint64_t max_pages) {
+    uintptr_t irq = irq_save();
+    g_user_global_max_pages = max_pages;
+    irq_restore(irq);
+}
 
 #define VMM_USER_ALLOWED_FLAGS (PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_PWT | PTE_PCD | PTE_OWNED | PTE_NX)
 
@@ -1135,6 +1178,13 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
 
     g_kernel_as.pml4_phys = g_pml4_phys;
     g_kernel_as.is_kernel = 1;
+
+    /* Reserve at least 32 MiB (8192 frames) or 25% of free RAM strictly for kernel use. */
+    uint64_t avail_frames = pmm_free_frames();
+    uint64_t kernel_reserve = avail_frames / 4ULL;
+    if (kernel_reserve < 8192ULL) kernel_reserve = 8192ULL;
+    g_user_global_pages = 0;
+    g_user_global_max_pages = (avail_frames > kernel_reserve) ? (avail_frames - kernel_reserve) : 0ULL;
 
     /* 6. Activate our 4-level page table (PML4[0] is now UNMAPPED!). */
     __asm__ volatile("movq %0, %%cr3" : : "r"(g_pml4_phys) : "memory");

@@ -29,7 +29,11 @@ int64_t dimon_mem_unmap(uint64_t addr, size_t len) {
 }
 
 int64_t dimon_spawn(const char *path) {
-    return dimon_syscall1(DIMON_SYS_SPAWN, (uint64_t)(uintptr_t)path);
+    return dimon_syscall2(DIMON_SYS_SPAWN, (uint64_t)(uintptr_t)path, 0ULL);
+}
+
+int64_t dimon_spawn_limit(const char *path, uint64_t max_pages) {
+    return dimon_syscall2(DIMON_SYS_SPAWN, (uint64_t)(uintptr_t)path, max_pages);
 }
 
 size_t dimon_strlen(const char *s) {

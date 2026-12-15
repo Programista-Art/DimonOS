@@ -1,9 +1,9 @@
 # Dimon OS System Call ABI (x86_64)
 
-- **ABI Version:** `2` (`DIMON_SYSCALL_ABI_VERSION = 2`)
+- **ABI Version:** `3` (`DIMON_SYSCALL_ABI_VERSION = 3`)
 - **Architecture:** `x86_64` (Ring 3 -> Ring 0 via `syscall` / `sysretq`)
 - **Shared Header:** `arch/x86/syscall.h`
-- **Compatibility:** ABI v2 is strictly additive over ABI v1; syscall numbers `0..5` and all v1 semantics are unchanged.
+- **Compatibility:** ABI v3 is strictly additive over ABI v1 and v2; syscall numbers `0..6` are unchanged (`DIMON_SYS_SPAWN` adds optional `rsi = max_pages`, where `0` uses the default limit).
 
 ---
 
@@ -37,7 +37,8 @@ Errors are returned in `rax` as negative 64-bit integers (`-ERRNO`):
 | `DIMON_EPERM` | `1` (`-1`) | Operation not permitted (e.g., `require_smep_smap=1` without hardware SMEP/SMAP) |
 | `DIMON_ENOENT` | `2` (`-2`) | File or executable path does not exist |
 | `DIMON_ENOEXEC` | `8` (`-8`) | Invalid, malformed, or unsupported ELF64 executable format |
-| `DIMON_ENOMEM` | `12` (`-12`) | Out of physical memory, per-process page budget exceeded, or user VA exhausted |
+| `DIMON_EAGAIN` | `11` (`-11`) | Process table full, global user process limit (`12`), or per-process live child limit (`4`) reached |
+| `DIMON_ENOMEM` | `12` (`-12`) | Out of physical memory, per-process page limit, global user page budget, or user VA exhausted |
 | `DIMON_EACCES` | `13` (`-13`) | Permission denied (W^X `PROT_WRITE | PROT_EXEC`, executable stack, non-writable relocation target, or path is a directory) |
 | `DIMON_EFAULT` | `14` (`-14`) | Bad user pointer, out-of-range pointer, or page fault during user copy |
 | `DIMON_EEXIST` | `17` (`-17`) | Requested fixed address range overlaps an existing mapping |
@@ -47,7 +48,7 @@ Errors are returned in `rax` as negative 64-bit integers (`-ERRNO`):
 
 ---
 
-## 3. Fixed Syscall Table (ABI v2)
+## 3. Fixed Syscall Table (ABI v3)
 
 | # | ABI | Constant | Signature | Summary |
 |---:|---:|---|---|---|
@@ -57,7 +58,7 @@ Errors are returned in `rax` as negative 64-bit integers (`-ERRNO`):
 | `3` | v1 | `DIMON_SYS_GET_PID` | `int64_t get_pid(void)` | Return the calling process's PID |
 | `4` | v1 | `DIMON_SYS_MEM_MAP_ANON` | `int64_t mem_map_anon(uint64_t addr_hint, size_t len, uint64_t prot)` | Map zero-filled anonymous pages |
 | `5` | v1 | `DIMON_SYS_MEM_UNMAP` | `int64_t mem_unmap(uint64_t addr, size_t len)` | Unmap and free anonymous pages |
-| `6` | v2 | `DIMON_SYS_SPAWN` | `int64_t spawn(const char *path)` | Load and start a static PIE / static ELF64 program from the filesystem |
+| `6` | v2/v3 | `DIMON_SYS_SPAWN` | `int64_t spawn(const char *path, uint64_t max_pages)` | Load and start a static PIE / static ELF64 program from `/BIN/` with bounded page quota |
 
 Any syscall number `>= 7` returns `-DIMON_ENOSYS` (`-38`).
 
@@ -110,15 +111,21 @@ Any syscall number `>= 7` returns `-DIMON_ENOSYS` (`-38`).
   - Every page in `[addr, addr + len)` must currently be mapped and `PTE_OWNED`; if any page in the range is unmapped or non-owned, no page is modified and `-DIMON_EINVAL` is returned.
 - **Return:** `0` on success, or negative errno.
 
-### `6` — `DIMON_SYS_SPAWN(const char *path)` *(ABI v2)*
-- Loads a static PIE (`ET_DYN`) or static (`ET_EXEC`) x86_64 ELF64 program from the mounted FAT16 filesystem into a new isolated user address space with W^X segment permissions, a guarded 16 KiB SysV stack (`argc=1`, `argv[0]=path`, `auxv`), and schedules it as a new Ring 3 process.
+### `6` — `DIMON_SYS_SPAWN(const char *path, uint64_t max_pages)` *(ABI v2/v3)*
+- Loads a static PIE (`ET_DYN`) or static (`ET_EXEC`) x86_64 ELF64 program from an allowlisted directory on the mounted FAT16 filesystem into a new isolated user address space with W^X segment permissions, a guarded 16 KiB SysV stack (`argc=1`, `argv[0]=path`, `auxv`), and schedules it as a new Ring 3 process.
+- **Directory Allowlist (First Step Toward Capabilities):**
+  - Ring 3 `DIMON_SYS_SPAWN` restricts execution strictly to direct files inside `/BIN/` (e.g., `/BIN/WORKERA.ELF`). Any path outside `/BIN/` (including writable directories, `/DOCS/`, `/BAD/`, root files, or nested subdirectories under `/BIN/`) is rejected with `-DIMON_EACCES`. Future capability milestones will replace path allowlists with explicit executable handles.
+- **Process & Memory Quota Control:**
+  - `max_pages` (`rsi`): per-process page cap covering ELF image, stack, anonymous mappings, and FPU save area. `0` selects the default (`DIMON_PROC_DEFAULT_PAGES = 16384` pages = `64 MiB`, clamped to the caller's own `max_pages`). Values `> DIMON_PROC_HARD_MAX_PAGES` (`65536` = `256 MiB`) return `-DIMON_EINVAL`; requesting a higher limit than the calling process's own `max_pages` returns `-DIMON_EPERM`.
+  - Global physical memory budget: all user allocations are bounded by `g_user_global_max_pages`, which reserves at least `32 MiB` (`8192` frames) or `25%` of free physical RAM strictly for kernel use (`-DIMON_ENOMEM` on exhaustion).
+  - Live child limit (`DIMON_PROC_MAX_CHILDREN = 4` per parent) and global concurrent user process limit (`DIMON_MAX_USER_PROCS = 12`): exceeding either returns `-DIMON_EAGAIN`.
 - **Hostile Path Validation:**
   - `path` is copied safely into a kernel buffer up to `DIMON_SPAWN_PATH_MAX = 128` bytes using page-bounded `copy_from_user()` chunks so a short string near an unmapped page boundary never spuriously faults, while an invalid/unmapped/kernel pointer returns `-DIMON_EFAULT`.
   - Missing NUL terminator within `128` bytes: returns `-DIMON_ENAMETOOLONG`.
   - Empty string, relative path (not starting with `'/'`), non-printable ASCII characters (`< 0x20` or `>= 0x7F`), or `".."` path components: returns `-DIMON_EINVAL`.
 - **Filesystem & ELF64 Validation:**
   - Missing path or unmounted filesystem: returns `-DIMON_ENOENT`.
-  - Path refers to a directory: returns `-DIMON_EACCES`.
-  - Full hostile ELF64 header, program header, W^X, `PT_GNU_STACK`, `PT_INTERP`, `PT_DYNAMIC` / `R_X86_64_RELATIVE`, entry point, and per-process page-budget validation (see `docs/PHASE1C_ELF_LOADER_DESIGN.md`); failures return `-DIMON_ENOEXEC`, `-DIMON_EACCES`, `-DIMON_EINVAL`, or `-DIMON_ENOMEM` with zero leaked physical frames.
+  - Path refers to a directory or disallowed prefix: returns `-DIMON_EACCES`.
+  - Full hostile ELF64 validation runs with hardware interrupts enabled (`IF=1`), holding interrupts disabled only around short metadata critical sections; failures return `-DIMON_ENOEXEC`, `-DIMON_EACCES`, `-DIMON_EINVAL`, `-DIMON_EAGAIN`, or `-DIMON_ENOMEM` with zero leaked physical frames.
   - When `require_smep_smap=1` (or `-DDIMON_REQUIRE_SMEP_SMAP`) is active on a CPU lacking SMEP or SMAP: returns `-DIMON_EPERM`.
 - **Return:** Positive child process identifier (`pid >= 1`) on success, or negative errno.

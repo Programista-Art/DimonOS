@@ -146,7 +146,8 @@ REG_USER_ELFS = \
 	$(REG_BUILD)/user/NMISPIN.ELF \
 	$(REG_BUILD)/user/MEMHOG.ELF \
 	$(REG_BUILD)/user/KILLVIC.ELF \
-	$(REG_BUILD)/user/SPAWNER.ELF
+	$(REG_BUILD)/user/SPAWNER.ELF \
+	$(REG_BUILD)/user/SPWNCAP.ELF
 
 REG_BAD_ELFS = \
 	TRUNC.ELF MAGIC.ELF CLASS32.ELF MACH.ELF OVERLAP.ELF WXSEG.ELF \
@@ -231,6 +232,10 @@ $(REG_BUILD)/user/KILLVIC.ELF: user/kill_victim.c user/libdimon.h arch/x86/sysca
 $(REG_BUILD)/user/SPAWNER.ELF: user/spawner.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
 	$(APP_CC) $(USER_CFLAGS) -c user/spawner.c -o $(REG_BUILD)/user/spawner.o
 	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/spawner.o
+
+$(REG_BUILD)/user/SPWNCAP.ELF: user/spawncap.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -c user/spawncap.c -o $(REG_BUILD)/user/spawncap.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/spawncap.o
 
 $(REG_BUILD)/badelf/.stamp: $(REG_BUILD)/user/SPAWNER.ELF tools/mkbadelf.py | $(REG_BUILD)
 	python3 tools/mkbadelf.py --ref-pie $(REG_BUILD)/user/SPAWNER.ELF --out-dir $(REG_BUILD)/badelf

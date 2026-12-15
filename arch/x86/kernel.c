@@ -1324,38 +1324,80 @@ struct thread_ctx {
 
 _Static_assert(sizeof(struct thread_ctx) == 64, "thread_ctx must be 64 bytes");
 
-#define MAX_THREADS   8
+#define MAX_THREADS    16
 #define TH_STACK_BYTES (16384u)  /* 16 KB per thread */
 #define TH_STACK_WORDS (TH_STACK_BYTES / sizeof(uintptr_t))
-#define TH_TICK_SLICE 10         /* 10 ms per quantum at 1 kHz PIT */
+#define TH_TICK_SLICE  10        /* 10 ms per quantum at 1 kHz PIT */
 
-enum { TH_FREE = 0, TH_RUNNING = 1, TH_READY = 2, TH_SLEEPING = 3, TH_ZOMBIE = 4 };
+enum { TH_FREE = 0, TH_RUNNING = 1, TH_READY = 2, TH_SLEEPING = 3, TH_ZOMBIE = 4, TH_SPAWNING = 5 };
 
 typedef struct {
     int       pid;
     int       state;
     int       is_user;
+    uint64_t  gen;           /* monotonic per-process generation (prevents slot-reuse ABA) */
+    int       parent_pid;    /* parent slot (-1 if kernel-spawned) */
+    uint64_t  parent_gen;    /* parent generation at spawn time */
+    uint32_t  live_children; /* count of live children spawned by this process */
     volatile int kill_pending;
     int64_t   kill_code;
     volatile int in_syscall;
     int64_t   exit_code;
     char      name[16];
-    uintptr_t *stack;     /* base of the kernel stack array (NULL = main/kernel stack) */
-    uint64_t  kstack_top; /* top of kernel stack loaded into TSS.rsp0 & CpuLocal.kernel_rsp */
-    uintptr_t *rsp;       /* saved kernel stack pointer */
-    uint64_t  ticks;      /* cumulative CPU ticks consumed */
+    uintptr_t *stack;        /* base of the kernel stack array (NULL = main/kernel stack) */
+    uint64_t  kstack_top;    /* top of kernel stack loaded into TSS.rsp0 & CpuLocal.kernel_rsp */
+    uintptr_t *rsp;          /* saved kernel stack pointer */
+    uint64_t  ticks;         /* cumulative CPU ticks consumed */
     void    (*entry)(void);
-    VmmAddressSpace *as;  /* active address space (kernel AS for kernel threads, private for user) */
+    VmmAddressSpace *as;     /* active address space (kernel AS for kernel threads, private for user) */
     VmmAddressSpace as_storage;
     uint64_t  user_entry;
     uint64_t  user_rsp;
     uint64_t  mmap_next;
+    uint64_t  max_pages;     /* per-process total page limit (image + stack + anon + FPU) */
+    uint64_t  budget_pages;  /* pages currently reserved in the global user budget */
 } Thread;
 
 static Thread g_threads[MAX_THREADS];
 static Thread *g_current = NULL;
 static int    g_slice = 0;
 static uint32_t g_uptime_secs = 0;   /* advanced by the test worker */
+static uint64_t g_next_proc_gen = 0;
+static uint32_t g_user_proc_count = 0;
+static volatile int g_fs_lock = 0;
+
+static void fs_lock(void) {
+    for (;;) {
+        uintptr_t fl = irq_save();
+        if (!g_fs_lock) {
+            g_fs_lock = 1;
+            irq_restore(fl);
+            return;
+        }
+        irq_restore(fl);
+        thread_yield();
+    }
+}
+
+static void fs_unlock(void) {
+    uintptr_t fl = irq_save();
+    g_fs_lock = 0;
+    irq_restore(fl);
+}
+
+static void *kmalloc_irqsafe(size_t sz) {
+    uintptr_t fl = irq_save();
+    void *p = kmalloc(sz);
+    irq_restore(fl);
+    return p;
+}
+
+static void kfree_irqsafe(void *p) {
+    if (!p) return;
+    uintptr_t fl = irq_save();
+    kfree(p);
+    irq_restore(fl);
+}
 
 static const char *thread_current_name(void) {
     return g_current ? g_current->name : "(none)";
@@ -1411,9 +1453,26 @@ static void reap_zombies_locked(void) {
                 vmm_free_thread_stack(i);
                 t->stack = NULL;
             }
+            if (t->budget_pages > 0) {
+                mm_user_budget_release(t->budget_pages);
+                t->budget_pages = 0;
+            }
+            if (t->is_user) {
+                if (t->parent_pid > 0 && t->parent_pid < MAX_THREADS) {
+                    Thread *par = &g_threads[t->parent_pid];
+                    if (par->state != TH_FREE && par->gen == t->parent_gen && par->live_children > 0) {
+                        par->live_children--;
+                    }
+                }
+                if (g_user_proc_count > 0) g_user_proc_count--;
+            }
             t->state = TH_FREE;
             t->pid = -1;
             t->is_user = 0;
+            t->gen = 0;
+            t->parent_pid = -1;
+            t->parent_gen = 0;
+            t->live_children = 0;
             t->kill_pending = 0;
             t->kill_code = 0;
             t->in_syscall = 0;
@@ -1428,6 +1487,7 @@ static void reap_zombies_locked(void) {
             t->user_entry = 0;
             t->user_rsp = 0;
             t->mmap_next = 0;
+            t->max_pages = 0;
             t->name[0] = 0;
         }
     }
@@ -1786,25 +1846,35 @@ static int64_t sys_mem_map_anon(uint64_t hint, uint64_t len, uint64_t prot) {
 
     VmmAddressSpace *as = g_current->as;
     uint64_t pages = len / PAGE_SIZE;
-    /* Enforce configurable per-process total mapped page limit (image + stack + anon). */
-    if (pages > g_proc_max_pages || as->mapped_pages > g_proc_max_pages - pages) {
+    uint64_t limit = g_current->max_pages ? g_current->max_pages : g_proc_max_pages;
+    /* Enforce per-process page limit and global user physical page budget. */
+    if (pages > limit || g_current->budget_pages > limit - pages) {
+        return -DIMON_ENOMEM;
+    }
+    if (mm_user_budget_reserve(pages) != 0) {
         return -DIMON_ENOMEM;
     }
     uint64_t base = 0;
 
     if (hint != 0) {
-        if ((hint & (PAGE_SIZE - 1ULL)) != 0) return -DIMON_EINVAL;
+        if ((hint & (PAGE_SIZE - 1ULL)) != 0) {
+            mm_user_budget_release(pages);
+            return -DIMON_EINVAL;
+        }
         if (hint < USER_MMAP_BASE || hint >= USER_MMAP_END || len > USER_MMAP_END - hint) {
+            mm_user_budget_release(pages);
             return -DIMON_EINVAL;
         }
         for (uint64_t i = 0; i < pages; i++) {
             if (vmm_as_query_pte(as, (uintptr_t)(hint + i * PAGE_SIZE)) != 0) {
+                mm_user_budget_release(pages);
                 return -DIMON_EEXIST;
             }
         }
         base = hint;
     } else {
         if (find_free_user_va_range(as, g_current->mmap_next, len, &base) != 0) {
+            mm_user_budget_release(pages);
             return -DIMON_ENOMEM;
         }
     }
@@ -1830,6 +1900,7 @@ static int64_t sys_mem_map_anon(uint64_t hint, uint64_t len, uint64_t prot) {
         mapped++;
     }
 
+    g_current->budget_pages += pages;
     if (hint == 0) {
         uint64_t next = base + len;
         g_current->mmap_next = (next >= USER_MMAP_END || next < USER_MMAP_BASE) ? USER_MMAP_BASE : next;
@@ -1843,6 +1914,7 @@ oom:
             pmm_free_frame(pa);
         }
     }
+    mm_user_budget_release(pages);
     return -DIMON_ENOMEM;
 }
 
@@ -1872,6 +1944,9 @@ static int64_t sys_mem_unmap(uint64_t addr, uint64_t len) {
             pmm_free_frame(pa);
         }
     }
+    if (g_current->budget_pages >= pages) g_current->budget_pages -= pages;
+    else g_current->budget_pages = 0;
+    mm_user_budget_release(pages);
     return 0;
 }
 
@@ -1920,11 +1995,53 @@ static const char *path_basename(const char *path) {
     return base;
 }
 
-static int64_t sys_spawn(uint64_t user_path) {
+/* First step toward capability-based execution: user-mode DIMON_SYS_SPAWN is
+ * restricted to an allowlist of executable directories (default: direct files in /BIN/). */
+static int is_spawn_dir_allowed(const char *path) {
+    if (!path) return -DIMON_EACCES;
+    if (path[0] != '/') return -DIMON_EACCES;
+    if ((path[1] != 'B' && path[1] != 'b') ||
+        (path[2] != 'I' && path[2] != 'i') ||
+        (path[3] != 'N' && path[3] != 'n') ||
+        path[4] != '/') {
+        return -DIMON_EACCES;
+    }
+    if (path[5] == '\0') return -DIMON_EACCES;
+    /* Disallow nested subdirectories or double slashes inside /BIN/. */
+    for (size_t i = 5; path[i] != '\0'; i++) {
+        if (path[i] == '/') return -DIMON_EACCES;
+    }
+    return 0;
+}
+
+static int resolve_spawn_max_pages(uint64_t req_max_pages, int from_user, uint64_t *out_max) {
+    if (req_max_pages > DIMON_PROC_HARD_MAX_PAGES) {
+        return -DIMON_EINVAL;
+    }
+    uint64_t parent_limit = g_proc_max_pages;
+    if (from_user && g_current && g_current->is_user && g_current->max_pages > 0) {
+        parent_limit = g_current->max_pages;
+        if (req_max_pages > parent_limit) {
+            /* A child process cannot raise a descendant's memory limit above its own. */
+            return -DIMON_EPERM;
+        }
+    }
+    if (req_max_pages == 0) {
+        uint64_t def = g_proc_max_pages;
+        *out_max = (from_user && def > parent_limit) ? parent_limit : def;
+    } else {
+        *out_max = req_max_pages;
+    }
+    return 0;
+}
+
+static int process_spawn_elf_fs_internal(const char *path, uint64_t max_pages, int enforce_allowlist);
+
+static int64_t sys_spawn(uint64_t user_path, uint64_t req_max_pages) {
     char kpath[DIMON_SPAWN_PATH_MAX];
     int crc = copy_string_from_user(kpath, sizeof(kpath), user_path);
     if (crc != 0) return (int64_t)crc;
-    return (int64_t)process_spawn_elf_fs(kpath);
+    return (int64_t)process_spawn_elf_fs_internal(kpath, req_max_pages, 1);
 }
 
 void syscall_c_dispatch(struct syscall_frame *f) {
@@ -1962,7 +2079,7 @@ void syscall_c_dispatch(struct syscall_frame *f) {
         ret = sys_mem_unmap(f->rdi, f->rsi);
         break;
     case DIMON_SYS_SPAWN:
-        ret = sys_spawn(f->rdi);
+        ret = sys_spawn(f->rdi, f->rsi);
         break;
     default:
         ret = -DIMON_ENOSYS;
@@ -1987,7 +2104,8 @@ static void user_thread_trampoline(void) {
     enter_usermode_trampoline(entry, ursp);
 }
 
-int process_spawn_elf_buf(const char *name, const char *argv0, const uint8_t *buf, size_t len) {
+int process_spawn_elf_buf(const char *name, const char *argv0,
+                          const uint8_t *buf, size_t len, uint64_t req_max_pages) {
     if (g_require_smep_smap && (!g_cpu_smep || !g_cpu_smap)) {
         serial_printf("[SEC] Refusing to start user process '%s': require_smep_smap=1 set but SMEP=%s SMAP=%s\n",
                       name ? name : "user",
@@ -1999,8 +2117,25 @@ int process_spawn_elf_buf(const char *name, const char *argv0, const uint8_t *bu
         return -DIMON_ENOEXEC;
     }
 
+    int from_user = (g_current && g_current->is_user) ? 1 : 0;
+    uint64_t eff_max_pages = 0;
+    int mrc = resolve_spawn_max_pages(req_max_pages, from_user, &eff_max_pages);
+    if (mrc != 0) return mrc;
+
+    /* Short critical section #1: enforce per-parent child limit and global user
+     * process limit, and reserve a TH_SPAWNING slot before enabling interrupts. */
     uintptr_t flags = irq_save();
     reap_zombies_locked();
+
+    Thread *parent = from_user ? g_current : NULL;
+    if (parent && parent->live_children >= DIMON_PROC_MAX_CHILDREN) {
+        irq_restore(flags);
+        return -DIMON_EAGAIN;
+    }
+    if (g_user_proc_count >= DIMON_MAX_USER_PROCS) {
+        irq_restore(flags);
+        return -DIMON_EAGAIN;
+    }
 
     int slot = -1;
     for (int i = 1; i < MAX_THREADS; i++) {
@@ -2011,64 +2146,92 @@ int process_spawn_elf_buf(const char *name, const char *argv0, const uint8_t *bu
     }
     if (slot < 0) {
         irq_restore(flags);
-        return -DIMON_ENOMEM;
-    }
-
-    VmmAddressSpace as_tmp;
-    memset(&as_tmp, 0, sizeof(as_tmp));
-    if (vmm_as_create(&as_tmp) != 0) {
-        irq_restore(flags);
-        return -DIMON_ENOMEM;
-    }
-
-    uint64_t entry_va = 0;
-    uint64_t user_rsp = 0;
-    const char *a0 = (argv0 && argv0[0]) ? argv0 : (name ? name : "user");
-    int rc = elf64_load_image(&as_tmp, buf, len, a0, g_proc_max_pages, &entry_va, &user_rsp);
-    if (rc != 0) {
-        vmm_as_destroy(&as_tmp);
-        irq_restore(flags);
-        return rc;
-    }
-
-    uintptr_t *stk = (uintptr_t *)vmm_alloc_thread_stack(slot, TH_STACK_BYTES);
-    if (!stk) {
-        vmm_as_destroy(&as_tmp);
-        irq_restore(flags);
-        return -DIMON_ENOMEM;
+        return -DIMON_EAGAIN;
     }
 
     Thread *t = &g_threads[slot];
-    t->as_storage = as_tmp;
+    memset(t, 0, sizeof(*t));
     t->pid = slot;
-    t->state = TH_READY;
+    t->state = TH_SPAWNING;
     t->is_user = 1;
-    t->kill_pending = 0;
-    t->kill_code = 0;
-    t->in_syscall = 0;
-    t->exit_code = 0;
-    t->ticks = 0;
-    t->entry = NULL;
+    t->gen = ++g_next_proc_gen;
+    t->parent_pid = parent ? parent->pid : -1;
+    t->parent_gen = parent ? parent->gen : 0;
+    t->max_pages = eff_max_pages;
+    if (parent) parent->live_children++;
+    g_user_proc_count++;
+    irq_restore(flags);
+
+    /* Heavy work runs with interrupts ENABLED: address space creation, ELF parsing,
+     * validation, frame allocation, copying, relocations, stack setup, kernel stack. */
+    VmmAddressSpace as_tmp;
+    memset(&as_tmp, 0, sizeof(as_tmp));
+    uint64_t entry_va = 0;
+    uint64_t user_rsp = 0;
+    uint64_t mapped_pages = 0;
+    uintptr_t *stk = NULL;
+    int rc = 0;
+
+    if (vmm_as_create(&as_tmp) != 0) {
+        rc = -DIMON_ENOMEM;
+        goto fail;
+    }
+
+    const char *a0 = (argv0 && argv0[0]) ? argv0 : (name ? name : "user");
+    rc = elf64_load_image(&as_tmp, buf, len, a0, eff_max_pages, &entry_va, &user_rsp, &mapped_pages);
+    if (rc != 0) {
+        goto fail;
+    }
+
+    stk = (uintptr_t *)vmm_alloc_thread_stack(slot, TH_STACK_BYTES);
+    if (!stk) {
+        rc = -DIMON_ENOMEM;
+        goto fail;
+    }
+
+    /* Short critical section #2: publish fully initialized process as TH_READY. */
+    uintptr_t stack_top = (uintptr_t)(stk + TH_STACK_WORDS) & ~(uintptr_t)15u;
+    struct thread_ctx *ctx = (struct thread_ctx *)(stack_top - sizeof(struct thread_ctx));
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->rip = (uint64_t)(uintptr_t)user_thread_trampoline;
+
+    flags = irq_save();
+    t->as_storage = as_tmp;
     t->as = &t->as_storage;
     t->stack = stk;
-    uintptr_t stack_top = (uintptr_t)(t->stack + TH_STACK_WORDS) & ~(uintptr_t)15u;
     t->kstack_top = (uint64_t)stack_top;
     t->user_entry = entry_va;
     t->user_rsp = user_rsp;
     t->mmap_next = USER_MMAP_BASE;
-    snprintf(t->name, sizeof(t->name), "%s", name ? name : "user");
-
-    struct thread_ctx *ctx = (struct thread_ctx *)(stack_top - sizeof(struct thread_ctx));
-    memset(ctx, 0, sizeof(*ctx));
-    ctx->rip = (uint64_t)(uintptr_t)user_thread_trampoline;
+    t->budget_pages = mapped_pages;
     t->rsp = (uintptr_t *)ctx;
-
+    snprintf(t->name, sizeof(t->name), "%s", name ? name : "user");
+    t->state = TH_READY;
     int pid = t->pid;
     irq_restore(flags);
     return pid;
+
+fail:
+    if (mapped_pages > 0) mm_user_budget_release(mapped_pages);
+    if (as_tmp.pml4_phys != 0) vmm_as_destroy(&as_tmp);
+    if (stk) vmm_free_thread_stack(slot);
+
+    flags = irq_save();
+    if (t->parent_pid > 0 && t->parent_pid < MAX_THREADS) {
+        Thread *par = &g_threads[t->parent_pid];
+        if (par->state != TH_FREE && par->gen == t->parent_gen && par->live_children > 0) {
+            par->live_children--;
+        }
+    }
+    if (g_user_proc_count > 0) g_user_proc_count--;
+    memset(t, 0, sizeof(*t));
+    t->pid = -1;
+    t->state = TH_FREE;
+    irq_restore(flags);
+    return rc;
 }
 
-int process_spawn_elf_fs(const char *path) {
+static int process_spawn_elf_fs_internal(const char *path, uint64_t req_max_pages, int enforce_allowlist) {
     if (g_require_smep_smap && (!g_cpu_smep || !g_cpu_smap)) {
         serial_printf("[SEC] Refusing to start user process '%s': require_smep_smap=1 set but SMEP=%s SMAP=%s\n",
                       path ? path : "user",
@@ -2078,10 +2241,20 @@ int process_spawn_elf_fs(const char *path) {
     }
     int vrc = validate_spawn_path(path);
     if (vrc != 0) return vrc;
+    if (enforce_allowlist) {
+        int arc = is_spawn_dir_allowed(path);
+        if (arc != 0) return arc;
+    }
 
-    uintptr_t flags = irq_save();
+    int from_user = (g_current && g_current->is_user) ? 1 : 0;
+    uint64_t eff_max_pages = 0;
+    int mrc = resolve_spawn_max_pages(req_max_pages, from_user, &eff_max_pages);
+    if (mrc != 0) return mrc;
+
+    /* Read the executable from FAT16 with interrupts ENABLED (serialized via fs_lock). */
+    fs_lock();
     if (!g_root_disk || !g_root_disk->disk_data || g_root_disk->disk_sectors == 0) {
-        irq_restore(flags);
+        fs_unlock();
         return -DIMON_ENOENT;
     }
 
@@ -2089,43 +2262,42 @@ int process_spawn_elf_fs(const char *path) {
     memset(&ent, 0, sizeof(ent));
     int drc = dimonfs_stat(g_root_disk, path, &ent);
     if (drc != DFS_OK) {
-        irq_restore(flags);
+        fs_unlock();
         if (drc == DFS_ERR_NOT_FOUND) return -DIMON_ENOENT;
         if (drc == DFS_ERR_IS_DIR) return -DIMON_EACCES;
         return -DIMON_EINVAL;
     }
     if (ent.attributes & 0x10u) {
-        irq_restore(flags);
+        fs_unlock();
         return -DIMON_EACCES;
     }
     if (ent.size < 64u || ent.size > ELF_MAX_FILE_SIZE) {
-        irq_restore(flags);
+        fs_unlock();
         return -DIMON_ENOEXEC;
     }
 
-    uint8_t *buf = (uint8_t *)kmalloc(ent.size);
+    uint8_t *buf = (uint8_t *)kmalloc_irqsafe(ent.size);
     if (!buf) {
-        irq_restore(flags);
+        fs_unlock();
         return -DIMON_ENOMEM;
     }
 
     uint32_t actual_size = 0;
     int rrc = dimonfs_read(g_root_disk, path, 0, buf, ent.size, &actual_size);
-    irq_restore(flags);
+    fs_unlock();
 
     if (rrc < 0 || (uint32_t)rrc != ent.size || actual_size != ent.size) {
-        uintptr_t fl2 = irq_save();
-        kfree(buf);
-        irq_restore(fl2);
+        kfree_irqsafe(buf);
         return -DIMON_ENOEXEC;
     }
 
-    int pid_or_err = process_spawn_elf_buf(path_basename(path), path, buf, (size_t)actual_size);
-
-    uintptr_t fl2 = irq_save();
-    kfree(buf);
-    irq_restore(fl2);
+    int pid_or_err = process_spawn_elf_buf(path_basename(path), path, buf, (size_t)actual_size, eff_max_pages);
+    kfree_irqsafe(buf);
     return pid_or_err;
+}
+
+int process_spawn_elf_fs(const char *path, uint64_t max_pages) {
+    return process_spawn_elf_fs_internal(path, max_pages, 1);
 }
 
 /* Test background worker: advances a 1 Hz uptime counter to prove preemption. */
@@ -3166,6 +3338,13 @@ static int selftest_spawn_noncanon_sysret(void) {
     t->user_entry = 0x00007FFFFFFFFFF9ULL;
     t->user_rsp = USER_STACK_BASE + PAGE_SIZE - 16ULL;
     t->mmap_next = USER_MMAP_BASE;
+    t->gen = ++g_next_proc_gen;
+    t->parent_pid = -1;
+    t->parent_gen = 0;
+    t->live_children = 0;
+    t->max_pages = g_proc_max_pages;
+    t->budget_pages = 0;
+    g_user_proc_count++;
     snprintf(t->name, sizeof(t->name), "crash_noncanon");
 
     struct thread_ctx *ctx = (struct thread_ctx *)(stack_top - sizeof(struct thread_ctx));
@@ -3191,31 +3370,31 @@ static void selftest_usermode(void) {
     uint64_t free_before = pmm_free_frames();
 
     /* Batch 1: two concurrent static PIE ELF64 user processes from FAT16 disk. */
-    int pa = process_spawn_elf_fs("/BIN/WORKERA.ELF");
-    int pb = process_spawn_elf_fs("/BIN/WORKERB.ELF");
+    int pa = process_spawn_elf_fs("/BIN/WORKERA.ELF", 0);
+    int pb = process_spawn_elf_fs("/BIN/WORKERB.ELF", 0);
     if (pa <= 0 || pb <= 0) selftest_fail("usermode", "failed to spawn /BIN/WORKERA.ELF or /BIN/WORKERB.ELF");
     selftest_wait_users("timeout waiting for WORKERA.ELF/WORKERB.ELF");
 
     /* Batch 2: hostile syscall argument negative test suite. */
-    int pn = process_spawn_elf_fs("/BIN/SYSNEG.ELF");
+    int pn = process_spawn_elf_fs("/BIN/SYSNEG.ELF", 0);
     if (pn <= 0) selftest_fail("usermode", "failed to spawn /BIN/SYSNEG.ELF");
     selftest_wait_users("timeout waiting for SYSNEG.ELF");
 
     /* Batch 3: crash containment (null, code write, kernel read, privileged insn) with healthy survivor. */
-    if (process_spawn_elf_fs("/BIN/WORKERA.ELF") <= 0 ||
-        process_spawn_elf_fs("/BIN/CNULL.ELF") <= 0 ||
-        process_spawn_elf_fs("/BIN/CCODEWR.ELF") <= 0 ||
-        process_spawn_elf_fs("/BIN/CKREAD.ELF") <= 0 ||
-        process_spawn_elf_fs("/BIN/CPRIV.ELF") <= 0) {
+    if (process_spawn_elf_fs("/BIN/WORKERA.ELF", 0) <= 0 ||
+        process_spawn_elf_fs("/BIN/CNULL.ELF", 0) <= 0 ||
+        process_spawn_elf_fs("/BIN/CCODEWR.ELF", 0) <= 0 ||
+        process_spawn_elf_fs("/BIN/CKREAD.ELF", 0) <= 0 ||
+        process_spawn_elf_fs("/BIN/CPRIV.ELF", 0) <= 0) {
         selftest_fail("usermode", "failed to spawn batch 3 ELF crashers");
     }
     selftest_wait_users("timeout waiting for batch 3 crashers + WORKERA.ELF");
 
     /* Batch 4: crash containment (#UD, #DE, CVE-2012-0217 non-canonical sysret) with healthy survivor. */
     uint64_t fb_before = g_syscall_iretq_fallbacks;
-    if (process_spawn_elf_fs("/BIN/WORKERB.ELF") <= 0 ||
-        process_spawn_elf_fs("/BIN/CUD2.ELF") <= 0 ||
-        process_spawn_elf_fs("/BIN/CDIV0.ELF") <= 0 ||
+    if (process_spawn_elf_fs("/BIN/WORKERB.ELF", 0) <= 0 ||
+        process_spawn_elf_fs("/BIN/CUD2.ELF", 0) <= 0 ||
+        process_spawn_elf_fs("/BIN/CDIV0.ELF", 0) <= 0 ||
         selftest_spawn_noncanon_sysret() <= 0) {
         selftest_fail("usermode", "failed to spawn batch 4 ELF crashers");
     }
@@ -3225,15 +3404,15 @@ static void selftest_usermode(void) {
         selftest_fail("usermode", "non-canonical return RIP did not trigger syscall iretq fallback");
     }
 
-    /* Batch 5: Per-process memory limit (MEMHOG.ELF + healthy sibling WORKERA.ELF). */
-    if (process_spawn_elf_fs("/BIN/MEMHOG.ELF") <= 0 ||
-        process_spawn_elf_fs("/BIN/WORKERA.ELF") <= 0) {
+    /* Batch 5: Parameterized per-process memory limit (512 pages = 2 MiB on MEMHOG.ELF + sibling). */
+    if (process_spawn_elf_fs("/BIN/MEMHOG.ELF", 512ULL) <= 0 ||
+        process_spawn_elf_fs("/BIN/WORKERA.ELF", 0) <= 0) {
         selftest_fail("usermode", "failed to spawn batch 5 MEMHOG.ELF + sibling");
     }
     selftest_wait_users("timeout waiting for MEMHOG.ELF + sibling");
 
     /* Batch 6: Deferred kill while victim is suspended inside SYS_YIELD (in_syscall == 1). */
-    int vpid = process_spawn_elf_fs("/BIN/KILLVIC.ELF");
+    int vpid = process_spawn_elf_fs("/BIN/KILLVIC.ELF", 0);
     if (vpid <= 0) selftest_fail("usermode", "failed to spawn /BIN/KILLVIC.ELF");
     uint32_t tk0 = g_ticks_ms;
     while (!g_threads[vpid].in_syscall) {
@@ -3249,17 +3428,68 @@ static void selftest_usermode(void) {
 
     /* Batch 7: Additional Ring 3 exception vectors (#DB TF single-step on IST3,
      * #DB icebp on IST3, #BP int3, #OF overflow trap) with healthy sibling WORKERA.ELF. */
-    if (process_spawn_elf_fs("/BIN/WORKERA.ELF") <= 0 ||
-        process_spawn_elf_fs("/BIN/CTF.ELF") <= 0 ||
-        process_spawn_elf_fs("/BIN/CICEBP.ELF") <= 0 ||
-        process_spawn_elf_fs("/BIN/CINT3.ELF") <= 0 ||
-        process_spawn_elf_fs("/BIN/COF.ELF") <= 0) {
+    if (process_spawn_elf_fs("/BIN/WORKERA.ELF", 0) <= 0 ||
+        process_spawn_elf_fs("/BIN/CTF.ELF", 0) <= 0 ||
+        process_spawn_elf_fs("/BIN/CICEBP.ELF", 0) <= 0 ||
+        process_spawn_elf_fs("/BIN/CINT3.ELF", 0) <= 0 ||
+        process_spawn_elf_fs("/BIN/COF.ELF", 0) <= 0) {
         selftest_fail("usermode", "failed to spawn batch 7 debug/trap crashers");
     }
     selftest_wait_users("timeout waiting for batch 7 crashers + WORKERA.ELF");
 
-    /* Ensure final reap and verify exact 0 physical frame leaks across all user processes. */
-    if (selftest_user_count() != 0) selftest_fail("usermode", "user processes still active");
+    /* Batch 8: Global user physical page budget enforcement (even when per-process limit is 64 MiB). */
+    uint64_t saved_global_cap = mm_user_global_max_pages();
+    mm_set_user_global_max_pages(64ULL);
+    if (process_spawn_elf_fs("/BIN/MEMHOG.ELF", DIMON_PROC_DEFAULT_PAGES) <= 0) {
+        mm_set_user_global_max_pages(saved_global_cap);
+        selftest_fail("usermode", "failed to spawn batch 8 MEMHOG.ELF under global budget");
+    }
+    selftest_wait_users("timeout waiting for batch 8 global budget MEMHOG.ELF");
+    mm_set_user_global_max_pages(saved_global_cap);
+    if (mm_user_global_pages() != 0) {
+        selftest_fail("usermode", "global user page budget leaked after batch 8");
+    }
+    serial_puts("[TEST] global_mem_budget PASS (global cap enforced, leak=0)\n");
+
+    /* Batch 9: Per-process live child limit (DIMON_PROC_MAX_CHILDREN=4) + global user process cap (12). */
+    int scpid = process_spawn_elf_fs("/BIN/SPWNCAP.ELF", 512ULL);
+    if (scpid <= 0) selftest_fail("usermode", "failed to spawn /BIN/SPWNCAP.ELF");
+    uint32_t ts0 = g_ticks_ms;
+    while (g_threads[scpid].state != TH_FREE && g_threads[scpid].state != TH_ZOMBIE) {
+        if (g_ticks_ms - ts0 > 5000u) selftest_fail("usermode", "timeout waiting for SPWNCAP.ELF");
+        thread_yield();
+    }
+    /* Clean up the 4 live KILLVIC.ELF children spawned by SPWNCAP.ELF. */
+    for (int i = 1; i < MAX_THREADS; i++) {
+        if (g_threads[i].is_user && g_threads[i].state != TH_FREE && g_threads[i].state != TH_ZOMBIE) {
+            thread_kill(i);
+        }
+    }
+    selftest_wait_users("timeout cleaning up SPWNCAP.ELF children");
+
+    /* Global user process limit: fill all DIMON_MAX_USER_PROCS slots, 13th must return -DIMON_EAGAIN. */
+    int gpids[DIMON_MAX_USER_PROCS];
+    for (uint32_t i = 0; i < DIMON_MAX_USER_PROCS; i++) {
+        gpids[i] = process_spawn_elf_fs("/BIN/KILLVIC.ELF", 0);
+        if (gpids[i] <= 0) selftest_fail("usermode", "failed filling global user process table");
+    }
+    int over_rc = process_spawn_elf_fs("/BIN/KILLVIC.ELF", 0);
+    if (over_rc != -DIMON_EAGAIN) {
+        serial_printf("[TEST] usermode FAIL: 13th process returned %d, expected -DIMON_EAGAIN (%d)\n",
+                      over_rc, -DIMON_EAGAIN);
+        selftest_fail("usermode", "global user process limit did not return -DIMON_EAGAIN");
+    }
+    for (uint32_t i = 0; i < DIMON_MAX_USER_PROCS; i++) {
+        thread_kill(gpids[i]);
+    }
+    selftest_wait_users("timeout cleaning up global limit KILLVIC.ELF processes");
+    serial_printf("[TEST] proc_limits PASS (child_cap=%u global_cap=%u eagain=OK)\n",
+                  (unsigned)DIMON_PROC_MAX_CHILDREN, (unsigned)DIMON_MAX_USER_PROCS);
+
+    /* Ensure final reap and verify exact 0 physical frame and budget leaks across all user processes. */
+    if (selftest_user_count() != 0 || g_user_proc_count != 0 || mm_user_global_pages() != 0) {
+        selftest_fail("usermode", "user processes or global budget still active");
+    }
     if (pmm_free_frames() != free_before) {
         serial_printf("[TEST] usermode FAIL: frame leak before=%llu after=%llu\n",
                       (unsigned long long)free_before, (unsigned long long)pmm_free_frames());
@@ -3272,7 +3502,7 @@ static void selftest_usermode(void) {
 
 static void selftest_strict_smep(void) {
     uint64_t free_before = pmm_free_frames();
-    int rc = process_spawn_elf_fs("/BIN/WORKERA.ELF");
+    int rc = process_spawn_elf_fs("/BIN/WORKERA.ELF", 0);
     if (rc != -DIMON_EPERM) {
         selftest_fail("strict_smep", "expected -DIMON_EPERM when SMEP/SMAP missing with require_smep_smap=1");
     }
@@ -3308,15 +3538,20 @@ static void selftest_drain_fuzz_users(uint32_t max_ms) {
 
 static void selftest_elf(void) {
     uint64_t free_before = pmm_free_frames();
+    uint64_t if_loads_before = g_elf_loads_with_if_enabled;
 
     /* Phase 1: Spawn static PIE /BIN/SPAWNER.ELF from FAT16 disk.
      * Exercises R_X86_64_RELATIVE relocation, SysV stack argc/argv/auxv, BSS zeroing,
-     * hostile Ring 3 DIMON_SYS_SPAWN checks, and concurrent spawning of WORKERA + WORKERB. */
-    int spid = process_spawn_elf_fs("/BIN/SPAWNER.ELF");
+     * hostile Ring 3 DIMON_SYS_SPAWN checks (/BIN allowlist + max_pages), and concurrent
+     * spawning of WORKERA + WORKERB with interrupts ENABLED during spawn. */
+    int spid = process_spawn_elf_fs("/BIN/SPAWNER.ELF", 0);
     if (spid <= 0) selftest_fail("elf", "failed to spawn /BIN/SPAWNER.ELF");
     selftest_wait_users("timeout waiting for SPAWNER.ELF and its children");
-    if (pmm_free_frames() != free_before) {
-        selftest_fail("elf", "frame leak after SPAWNER.ELF + concurrent children");
+    if (g_elf_loads_with_if_enabled - if_loads_before < 3ULL) {
+        selftest_fail("elf", "ELF spawn did not execute with interrupts enabled (IF=1)");
+    }
+    if (pmm_free_frames() != free_before || mm_user_global_pages() != 0) {
+        selftest_fail("elf", "frame or budget leak after SPAWNER.ELF + concurrent children");
     }
 
     /* Phase 2: Malformed ELF64 corpus (14 hostile files under /BAD). */
@@ -3341,7 +3576,8 @@ static void selftest_elf(void) {
     };
     const size_t corpus_n = sizeof(corpus) / sizeof(corpus[0]);
     for (size_t i = 0; i < corpus_n; i++) {
-        int rc = process_spawn_elf_fs(corpus[i].path);
+        /* Kernel corpus test bypasses the Ring 3 /BIN/ allowlist to feed /BAD/ files directly to the loader. */
+        int rc = process_spawn_elf_fs_internal(corpus[i].path, 0, 0);
         if (rc != corpus[i].expect_rc) {
             serial_printf("[TEST] elf FAIL: %s returned %d, expected %d\n",
                           corpus[i].path, rc, corpus[i].expect_rc);
@@ -3450,7 +3686,7 @@ static void selftest_elf(void) {
             }
         }
 
-        int rc = process_spawn_elf_buf("fuzz_elf", "/BIN/FUZZ.ELF", mut, mlen);
+        int rc = process_spawn_elf_buf("fuzz_elf", "/BIN/FUZZ.ELF", mut, mlen, 0);
         if (rc > 0) {
             accepted++;
             selftest_drain_fuzz_users(300u);
@@ -3547,7 +3783,7 @@ static void selftest_nmi(void) {
     memset((void *)(uintptr_t)flag_hh, 0, PAGE_SIZE);
 
     uintptr_t fl = irq_save();
-    int pid = process_spawn_elf_fs("/BIN/NMISPIN.ELF");
+    int pid = process_spawn_elf_fs("/BIN/NMISPIN.ELF", 0);
     if (pid <= 0 || vmm_as_map_user_page(g_threads[pid].as, (uintptr_t)0x0000000080000000ULL,
                                          flag_pa, PTE_NX | PTE_OWNED) != 0) {
         irq_restore(fl);

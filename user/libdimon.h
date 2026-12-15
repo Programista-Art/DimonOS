@@ -57,6 +57,7 @@ int64_t dimon_get_pid(void);
 int64_t dimon_mem_map_anon(uint64_t addr_hint, size_t len, uint64_t prot);
 int64_t dimon_mem_unmap(uint64_t addr, size_t len);
 int64_t dimon_spawn(const char *path);
+int64_t dimon_spawn_limit(const char *path, uint64_t max_pages);
 
 /* Minimal freestanding user helpers (no libc). */
 size_t  dimon_strlen(const char *s);

@@ -96,6 +96,13 @@ int      vmm_as_map_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t phys
 int      vmm_as_unmap_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t *out_phys);
 uint64_t vmm_as_query_pte(const VmmAddressSpace *as, uintptr_t virt);
 
+/* Global user physical page budget (reserves kernel RAM headroom across all user processes). */
+int      mm_user_budget_reserve(uint64_t pages);
+void     mm_user_budget_release(uint64_t pages);
+uint64_t mm_user_global_pages(void);
+uint64_t mm_user_global_max_pages(void);
+void     mm_set_user_global_max_pages(uint64_t max_pages);
+
 /* SMAP-safe user/kernel memory copies with range checks and .ex_table fault recovery. */
 int      copy_from_user(void *dst, const void *user_src, size_t len);
 int      copy_to_user(void *user_dst, const void *src, size_t len);

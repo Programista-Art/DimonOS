@@ -123,6 +123,7 @@ typedef struct {
     uint64_t   load_bias;
     uint64_t   entry_va;
     uint64_t   at_phdr;
+    uint64_t   total_pages; /* image pages + stack pages */
     uint16_t   phnum;
     uint16_t   seg_count;
     uint32_t   rela_file_off;
@@ -130,6 +131,8 @@ typedef struct {
     uint32_t   _pad;
     ElfLoadSeg segs[ELF_MAX_LOAD_SEGS];
 } ElfLoadPlan;
+
+volatile uint64_t g_elf_loads_with_if_enabled = 0;
 
 static uint64_t g_pie_bias_seq = 0;
 
@@ -475,6 +478,7 @@ static int elf64_parse_validate(const uint8_t *buf, size_t buf_len,
     if (plan->seg_count == 0) {
         return -DIMON_ENOEXEC;
     }
+    plan->total_pages = total_pages + stack_pages;
 
     /* Validate entry point lies inside file-backed bytes of an executable PT_LOAD. */
     if (eh.e_entry > UINT64_MAX - plan->load_bias) {
@@ -635,24 +639,45 @@ int elf64_load_image(VmmAddressSpace *as,
                      const char *argv0,
                      uint64_t max_pages,
                      uint64_t *out_entry,
-                     uint64_t *out_rsp) {
-    if (!as || !out_entry || !out_rsp) return -DIMON_EINVAL;
+                     uint64_t *out_rsp,
+                     uint64_t *out_pages_mapped) {
+    if (!as || !out_entry || !out_rsp || !out_pages_mapped) return -DIMON_EINVAL;
+
+    uint64_t rflags = 0;
+    __asm__ volatile("pushfq\n\tpopq %0" : "=r"(rflags));
+    if (rflags & (1ULL << 9)) {
+        __atomic_add_fetch(&g_elf_loads_with_if_enabled, 1ULL, __ATOMIC_RELAXED);
+    }
 
     ElfLoadPlan plan;
     int rc = elf64_parse_validate(buf, buf_len, max_pages, &plan);
     if (rc != 0) return rc;
 
+    if (mm_user_budget_reserve(plan.total_pages) != 0) {
+        return -DIMON_ENOMEM;
+    }
+
     rc = elf64_map_segments(as, buf, &plan);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        mm_user_budget_release(plan.total_pages);
+        return rc;
+    }
 
     rc = elf64_apply_relocs(as, buf, &plan);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        mm_user_budget_release(plan.total_pages);
+        return rc;
+    }
 
     uint64_t user_rsp = 0;
     rc = elf64_setup_stack(as, &plan, argv0, &user_rsp);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        mm_user_budget_release(plan.total_pages);
+        return rc;
+    }
 
-    *out_entry = plan.entry_va;
-    *out_rsp   = user_rsp;
+    *out_entry        = plan.entry_va;
+    *out_rsp          = user_rsp;
+    *out_pages_mapped = plan.total_pages;
     return 0;
 }

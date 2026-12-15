@@ -239,7 +239,7 @@ def main():
     assert corpus_marker in text, text
     phase1_text = text.split(corpus_marker, 1)[0]
     assert "[USER] spawner FAIL" not in phase1_text, phase1_text
-    assert "[DimonOS] Syscall ABI v2 active" in text, text
+    assert "[DimonOS] Syscall ABI v3 active" in text, text
     assert "[USER] spawner reloc OK" in phase1_text, phase1_text
     assert "[USER] spawner PASS (pie_reloc=OK auxv=OK hostile_spawn=OK children=2)" in phase1_text, phase1_text
     assert re.search(r"\[USER\] Process pid=\d+ \(SPAWNER\.ELF\) exited \(code=0\)", phase1_text), phase1_text
