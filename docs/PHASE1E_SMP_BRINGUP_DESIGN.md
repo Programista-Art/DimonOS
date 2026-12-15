@@ -153,7 +153,7 @@ For each enabled non-BSP candidate (serialized one AP at a time by the BSP):
 8. **Overall timeout (500 ms after last SIPI):** Poll `__atomic_load_n(&cpu->state, __ATOMIC_ACQUIRE)` in 100 us calibrated steps until `CPU_ONLINE`, `CPU_FAILED`, or 500 ms elapses (generous headroom for multi-vCPU TCG runners while still bounding dead APs to 0.5 s).
 9. **Cleanup & Late-AP Fence:**
     - Store `0` into `tramp_data->attempt_token` (`__ATOMIC_RELEASE`) and `cpu->expected_token` (`__ATOMIC_RELEASE`).
-    - If `cpu->state != CPU_ONLINE`, transition `cpu->state` to `CPU_FAILED`, log `[SMP] AP cpu=%u apic_id=%u timed out (marked FAILED)`, and continue bringing up remaining APs (never panic).
+    - If `cpu->state != CPU_ONLINE`, transition `cpu->state` to `CPU_FAILED`, issue an **INIT IPI (assert)** (`apic_send_init_ipi(cpu->apic_id)`) followed by a calibrated `200 us` settle delay so any late-waking or feature-rejected AP is parked cleanly back in hardware **wait-for-SIPI** state (preventing a future NMI from triple-faulting a CPU that lacks a valid IDT), log `[SMP] AP cpu=%u apic_id=%u timed out or failed bringup (parked via INIT; marked FAILED)`, and continue bringing up remaining APs (never panic).
 
 ---
 
@@ -329,8 +329,8 @@ On entry to `ap_main_c(CpuLocal *cpu, uint64_t token)`:
 | AP entry has `apic_id > 255` in xAPIC mode | Log `[WARN]`, mark `CPU_FAILED`, do not truncate. |
 | ICR delivery status timeout (xAPIC) | Abort attempt after 50 ms, mark `CPU_FAILED`, continue. |
 | AP never reports online within 100 ms | Clear `attempt_token` & `expected_token`, mark `CPU_FAILED`, continue with next AP. |
-| Late AP starts after timeout or duplicate SIPI | `ap_entry64` sees mismatched `target_apic_id` or `0`/already-claimed `attempt_token` and halts forever (`cli; hlt`). |
-| AP lacks a BSP-enabled CPU feature (SMEP/SMAP/XSAVE/PAT/NX) | AP logs reason, stores `CPU_FAILED`, and halts forever; BSP moves on. |
+| Late AP starts after timeout or duplicate SIPI | `ap_entry64` sees mismatched `target_apic_id` or `0`/already-claimed `attempt_token` and halts; BSP follows up with an INIT IPI so the rejected CPU returns cleanly to wait-for-SIPI state (immune to future NMIs). |
+| AP lacks a BSP-enabled CPU feature (SMEP/SMAP/XSAVE/PAT/NX) | AP logs reason, stores `CPU_FAILED`, and halts; BSP observes `CPU_FAILED` and sends an INIT IPI to park the AP safely in wait-for-SIPI state before moving on. |
 | AP MTRR differs from BSP | AP logs `[WARN]` mismatch count, does **not** reprogram MTRRs, continues bringup. |
 
 ---
