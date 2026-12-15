@@ -283,6 +283,105 @@ def run_kernel_protection_panic(root, kernel_elf, grub_cfg, base_out, name, cmdl
     print(f"PASS protection {name} (-cpu qemu64,+smep,+smap: hardware #PF violation caught)")
 
 
+def run_nmi_test(root, kernel_elf, grub_cfg, base_out):
+    out = base_out / "nmi_injection"
+    out.mkdir(parents=True, exist_ok=True)
+    iso = make_test_iso(kernel_elf, grub_cfg, out, "test=nmi")
+    serial = out / "serial.log"
+    monitor = out / "mon.sock"
+    qemu_log = out / "qemu.log"
+    for p in (serial, monitor):
+        if p.exists():
+            p.unlink()
+
+    cmd = [
+        "qemu-system-x86_64", "-accel", "tcg", "-cpu", "qemu64,+smep,+smap",
+        "-cdrom", str(iso), "-boot", "d", "-m", "256M",
+        "-vga", "std", "-display", "none",
+        "-serial", f"file:{serial}",
+        "-monitor", f"unix:{monitor},server=on,wait=off",
+        "-no-reboot",
+    ] + qemu_debug_args(out)
+
+    log = qemu_log.open("w")
+    proc = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    hmp = None
+    try:
+        def wait_boot(pred, timeout, desc):
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                if pred():
+                    return
+                if proc.poll() is not None:
+                    ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+                    raise AssertionError(
+                        f"[nmi_injection] QEMU exited prematurely (rc={proc.returncode}) waiting for {desc}:\n{ser}"
+                    )
+                time.sleep(0.05)
+            ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+            raise AssertionError(f"[nmi_injection] timeout waiting for {desc}:\n{ser}")
+
+        wait_boot(monitor.exists, 10, "nmi monitor socket")
+        hmp = HMP(monitor)
+
+        # Phase 1: inject NMI during active copy_to_user / copy_from_user loop.
+        wait_boot(
+            lambda: serial.exists() and "[TEST] nmi_copy_ready" in serial.read_text(errors="replace"),
+            45,
+            "nmi_copy_ready marker",
+        )
+        time.sleep(0.05)
+        hmp.command("nmi", 0.1)
+
+        # Phase 2: inject NMI during actively running Ring 3 user process.
+        wait_boot(
+            lambda: serial.exists() and "[TEST] nmi_user_ready" in serial.read_text(errors="replace"),
+            30,
+            "nmi_user_ready marker",
+        )
+        time.sleep(0.05)
+        hmp.command("nmi", 0.15)
+        hmp.command("nmi", 0.1)
+
+        wait_boot(
+            lambda: serial.exists() and "Starting native C desktop" in serial.read_text(errors="replace"),
+            60,
+            "desktop start after NMI tests",
+        )
+        time.sleep(0.5)
+        hmp.key("f1")
+        hmp.key("x")
+        hmp.close()
+        hmp = None
+        proc.wait(timeout=15)
+    finally:
+        if hmp is not None:
+            hmp.close()
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        log.close()
+
+    assert proc.returncode == 0, f"[nmi_injection] QEMU exit status {proc.returncode}; see {qemu_log}"
+    text = serial.read_text(errors="replace")
+    assert "KERNEL PANIC" not in text, text
+    assert "[TEST] nmi FAIL" not in text, text
+    assert "IST3=#DB" in text and "IST4=#MC" in text, text
+    assert "guard(IST3)" in text and "(UNMAPPED)" in text, text
+    assert "guard(IST4)" in text and "(UNMAPPED)" in text, text
+    assert "[NMI] Received NMI #" in text and "; resuming." in text, text
+    assert "[TEST] nmi_copy PASS" in text, text
+    assert "[TEST] nmi_user_done" in text, text
+    assert re.search(r"\[USER\] Process pid=\d+ \(nmi_spin\) exited \(code=0\)", text), text
+    assert "[TEST] nmi PASS:" in text and "leak=0" in text, text
+    assert "Shutdown requested; final frame flushed." in text, text
+    print("PASS nmi_injection (HMP NMI during user copies & running user process logged/resumed, IST3/IST4 verified, 0 leaks)")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--build-dir", default="build/regression")
@@ -298,6 +397,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
 
     run_usermode_suite(root, kernel_elf, grub_cfg, out, "smep_smap_on", "qemu64,+smep,+smap", True)
+    run_nmi_test(root, kernel_elf, grub_cfg, out)
     run_kernel_protection_panic(
         root, kernel_elf, grub_cfg, out, "smep_violation", "test=smep",
         [

@@ -49,7 +49,7 @@ Therefore **User Data must immediately precede 64-bit User Code** in `gdt64_high
 | `0x10` | 2 | Kernel Data | `0x00CF92000000FFFF` | Ring 0 data/stack (`DPL=0`) |
 | `0x18` (`0x1B`) | 3 | User Data | `0x00CFF2000000FFFF` | Ring 3 data/stack (`DPL=3`) |
 | `0x20` (`0x23`) | 4 | User Code 64 | `0x00AFFA000000FFFF` | Ring 3 code (`L=1, DPL=3`) |
-| `0x28` | 5–6 | 64-bit TSS | Filled by `tss_init()` | `RSP0` + `IST1=#DF`, `IST2=NMI` |
+| `0x28` | 5–6 | 64-bit TSS | Filled by `tss_init()` | `RSP0` + `IST1=#DF`, `IST2=NMI`, `IST3=#DB`, `IST4=#MC` |
 
 - `IA32_STAR` = `(0x0010ULL << 48) | (0x0008ULL << 32)`:
   - `syscall`: `CS = 0x08`, `SS = 0x10`.
@@ -71,6 +71,8 @@ Every Ring 3 <-> Ring 0 boundary preserves this invariant:
 - `enter_usermode_trampoline`: executes `swapgs` immediately before initial `iretq` to Ring 3.
 - `syscall_entry`: executes `swapgs` on entry (with `IF=0` via `FMASK`), saves `%rsp` to `%gs:CPU_USER_RSP`, switches `%rsp` to `%gs:CPU_KERNEL_RSP`, and executes `swapgs` immediately before returning to Ring 3.
 - `isr_common_stub` and all `irq*_stub` / `default_*_stub`: inspect `CS & 3` on the hardware interrupt frame; if `== 3` (arrived from Ring 3), execute `swapgs` on entry and `swapgs` again right before `iretq` when returning to Ring 3.
+
+> **Pre-SMP Invariant — No `%gs` in Exception or Interrupt C Code:** C handlers called on exception and interrupt paths (`exception_c_handler`, `irq*_c_handler`, `default_*_c_handler`) **must never access `%gs`**. IST-based exceptions (`IST1=#DF`, `IST2=NMI`, `IST3=#DB`, `IST4=#MC`) can preempt Ring 0 during the narrow `syscall`/`sysret` `swapgs` window where `CS & 3 == 0` while `GS_BASE` still holds user `GS`. Keeping exception/interrupt C code completely independent of `%gs` guarantees safe NMI resumption on single-core today and documents the exact point where SMP (Milestone 1E) must validate `MSR_IA32_GS_BASE` before reading per-CPU `%gs`.
 
 ### MSR Configuration (`syscall_init()`)
 
@@ -134,15 +136,17 @@ All newly allocated user physical frames are zero-filled through HHDM before map
 
 ---
 
-## 6. User Fault Containment
+## 6. User Fault Containment & Exception Vector Filtering
 
 In `exception_c_handler(struct isr_frame *f)`:
 
-1. **Ring 0 fixup check (`(f->cs & 3) == 0`):** If `f->rip` is in `[_ex_table_start, _ex_table_end)`, apply the fixup and return.
-2. **Ring 3 fault (`(f->cs & 3) == 3`):** Never panic the kernel. Log:
+1. **NMI (`vector == 2`, `IST2`):** Asynchronous kernel event — never triggers `.ex_table`, never kills a user process, and never panics. Increments `g_nmi_count`, logs `[NMI] Received NMI ...; resuming.` on COM1, and returns via `iretq`.
+2. **Fatal kernel-only vectors (`#DF = 8` on `IST1`, `#MC = 18` on `IST4`):** Always bypass `.ex_table` and user-kill, proceeding directly to kernel panic. `#DB = 1` also runs on its own guarded `IST3` stack.
+3. **Ring 0 fixup check (`(f->cs & 3) == 0` and vector in `{#PF=14, #GP=13, #SS=12}`):** If `f->rip` is in `[_ex_table_start, _ex_table_end)`, clear `AC` in `f->rflags`, redirect `f->rip` to the fixup handler, and return.
+4. **Ring 3 user-fault whitelist (`(f->cs & 3) == 3` and vector in `{#DE=0, #UD=6, #SS=12, #GP=13, #PF=14, #AC=17, #XM=19}`):** Never panic the kernel. Log:
    `[USER] Process pid=<id> (<name>) killed by exception <vec> (<name>) Err=0x<err> RIP=0x<rip> CR2=0x<cr2>`
    Mark the process `TH_ZOMBIE`, switch `CR3` back to `vmm_kernel_as()`, and call `schedule_locked()` so the desktop and all other processes keep running uninterrupted. Reaping destroys the process's `VmmAddressSpace` and frees its kernel stack with zero frame leaks.
-3. **Unrecoverable Ring 0 fault:** Print full COM1 + framebuffer panic dump and halt (unchanged from Phase 0; SMEP/SMAP violations triggered by kernel code still panic here as expected).
+5. **Unrecoverable Ring 0 fault:** Print full COM1 + framebuffer panic dump and halt (unchanged from Phase 0; SMEP/SMAP violations triggered by kernel code still panic here as expected).
 
 ---
 

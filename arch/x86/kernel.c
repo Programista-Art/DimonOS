@@ -860,7 +860,7 @@ int copy_to_user(void *user_dst, const void *src, size_t len) {
     return (rc == 0) ? 0 : -DIMON_EFAULT;
 }
 
-/* --- 64-bit TSS + IST Stacks (IST1 = #DF, IST2 = NMI) --- */
+/* --- 64-bit TSS + IST Stacks (IST1=#DF, IST2=NMI, IST3=#DB, IST4=#MC) --- */
 struct tss64 {
     uint32_t reserved0;
     uint64_t rsp0;
@@ -883,6 +883,8 @@ struct guarded_ist_stack {
 
 static struct guarded_ist_stack g_ist1_df  __attribute__((aligned(4096)));
 static struct guarded_ist_stack g_ist2_nmi __attribute__((aligned(4096)));
+static struct guarded_ist_stack g_ist3_db  __attribute__((aligned(4096)));
+static struct guarded_ist_stack g_ist4_mc  __attribute__((aligned(4096)));
 static struct tss64 g_tss __attribute__((aligned(16)));
 
 struct gdt_ptr {
@@ -898,8 +900,10 @@ extern uint8_t kernel_stack_top[];
 static void tss_init(void) {
     memset(&g_tss, 0, sizeof(g_tss));
     g_tss.rsp0       = (uint64_t)(uintptr_t)kernel_stack_top;
-    g_tss.ist[0]     = (uint64_t)(uintptr_t)(g_ist1_df.stack + sizeof(g_ist1_df.stack));   /* IST1: #DF */
+    g_tss.ist[0]     = (uint64_t)(uintptr_t)(g_ist1_df.stack  + sizeof(g_ist1_df.stack));  /* IST1: #DF */
     g_tss.ist[1]     = (uint64_t)(uintptr_t)(g_ist2_nmi.stack + sizeof(g_ist2_nmi.stack)); /* IST2: NMI */
+    g_tss.ist[2]     = (uint64_t)(uintptr_t)(g_ist3_db.stack  + sizeof(g_ist3_db.stack));  /* IST3: #DB */
+    g_tss.ist[3]     = (uint64_t)(uintptr_t)(g_ist4_mc.stack  + sizeof(g_ist4_mc.stack));  /* IST4: #MC */
     g_tss.iomap_base = (uint16_t)sizeof(struct tss64);
 
     g_cpu0.kernel_rsp = g_tss.rsp0;
@@ -923,8 +927,9 @@ static void tss_init(void) {
     __asm__ volatile("lgdt %0" : : "m"(gdt64_high_ptr) : "memory");
     uint16_t tr_sel = 0x28;
     __asm__ volatile("ltr %0" : : "r"(tr_sel) : "memory");
-    serial_printf("[DimonOS] 64-bit GDT & TSS loaded (TR=0x28, UDATA=0x1B, UCODE=0x23, IST1=#DF@%p, IST2=NMI@%p)\n",
-                  (void *)(uintptr_t)g_tss.ist[0], (void *)(uintptr_t)g_tss.ist[1]);
+    serial_printf("[DimonOS] 64-bit GDT & TSS loaded (TR=0x28, UDATA=0x1B, UCODE=0x23, IST1=#DF@%p, IST2=NMI@%p, IST3=#DB@%p, IST4=#MC@%p)\n",
+                  (void *)(uintptr_t)g_tss.ist[0], (void *)(uintptr_t)g_tss.ist[1],
+                  (void *)(uintptr_t)g_tss.ist[2], (void *)(uintptr_t)g_tss.ist[3]);
 }
 
 /* --- IDT (64-bit Interrupt Descriptor Table) --- */
@@ -1060,6 +1065,8 @@ static void idt_init(void) {
         uint8_t ist = 0;
         if (i == 8) ist = 1;       /* #DF -> IST1 */
         else if (i == 2) ist = 2;  /* NMI -> IST2 */
+        else if (i == 1) ist = 3;  /* #DB -> IST3 */
+        else if (i == 18) ist = 4; /* #MC -> IST4 */
         idt_set_gate(i, isr_stub_table[i], 0x08, ist, 0x8E);
     }
     for (int i = 32; i < 40; i++) {
@@ -1080,7 +1087,7 @@ static void idt_init(void) {
     ptr.limit = (uint16_t)(sizeof(g_idt) - 1);
     ptr.base  = (uint64_t)(uintptr_t)&g_idt;
     __asm__ volatile("lidt %0" : : "m"(ptr));
-    serial_puts("[DimonOS] 64-bit IDT loaded (256 gates, IST1=#DF, IST2=NMI).\n");
+    serial_puts("[DimonOS] 64-bit IDT loaded (256 gates, IST1=#DF, IST2=NMI, IST3=#DB, IST4=#MC).\n");
 }
 
 void default_pic_master_c_handler(void) {
@@ -1102,6 +1109,19 @@ static int thread_current_pid(void);
 static void user_kill_current_locked(int64_t exit_code) __attribute__((noreturn));
 static int thread_current_is_user(void);
 
+static volatile uint64_t g_nmi_count = 0;
+
+static int is_fixup_vector(uint64_t vec) {
+    return (vec == 14ULL /* #PF */ || vec == 13ULL /* #GP */ || vec == 12ULL /* #SS */);
+}
+
+static int is_user_kill_vector(uint64_t vec) {
+    return (vec == 0ULL  /* #DE */ || vec == 6ULL  /* #UD */ ||
+            vec == 12ULL /* #SS */ || vec == 13ULL /* #GP */ ||
+            vec == 14ULL /* #PF */ || vec == 17ULL /* #AC */ ||
+            vec == 19ULL /* #XM */);
+}
+
 static uint64_t ex_table_lookup(uint64_t fault_rip) {
     for (const struct ex_table_entry *e = _ex_table_start; e < _ex_table_end; e++) {
         if (e->fault_rip == fault_rip) return e->fixup_rip;
@@ -1109,30 +1129,46 @@ static uint64_t ex_table_lookup(uint64_t fault_rip) {
     return 0;
 }
 
+/* NOTE (pre-SMP invariant): C code on exception and interrupt paths MUST NEVER
+ * access %gs directly (IST handlers like NMI/#DB/#MC/#DF may preempt Ring 0
+ * around syscall/sysret swapgs). */
 void exception_c_handler(struct isr_frame *f) {
-    /* Recoverable Ring 0 fault (copy_from_user / copy_to_user / syscall iretq fixup). */
-    if ((f->cs & 3ULL) == 0ULL) {
-        uint64_t fixup = ex_table_lookup(f->rip);
-        if (fixup != 0) {
-            f->rip = fixup;
-            f->rflags &= ~(1ULL << 18); /* Always clear EFLAGS.AC on fixup return */
-            return;
-        }
+    /* NMI (vector 2) is an asynchronous kernel event: never trigger a fixup,
+     * never kill a user process, and never panic — log and resume cleanly. */
+    if (f->vector == 2ULL) {
+        uint64_t n = ++g_nmi_count;
+        serial_printf("[NMI] Received NMI #%llu (CPL=%u RIP=0x%llX CS=0x%llX); resuming.\n",
+                      (unsigned long long)n, (unsigned)(f->cs & 3ULL),
+                      (unsigned long long)f->rip, (unsigned long long)f->cs);
+        return;
     }
 
-    /* Ring 3 fault containment: kill only the faulting user process, keep kernel & desktop alive. */
-    if ((f->cs & 3ULL) == 3ULL && thread_current_is_user()) {
-        cli();
-        uint64_t cr2 = 0;
-        __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
-        const char *name = (f->vector < 32) ? g_exc_names[f->vector] : "Unknown Exception";
-        serial_printf("[USER] Process pid=%d (%s) killed by exception %llu (%s) Err=0x%llX RIP=0x%llX CR2=0x%llX\n",
-                      thread_current_pid(), thread_current_name(),
-                      (unsigned long long)f->vector, name,
-                      (unsigned long long)f->err_code,
-                      (unsigned long long)f->rip,
-                      (unsigned long long)cr2);
-        user_kill_current_locked(-(int64_t)f->vector);
+    /* #DF (8) and #MC (18) are strictly fatal kernel events: never fixup or user-kill. */
+    if (f->vector != 8ULL && f->vector != 18ULL) {
+        /* Recoverable Ring 0 fault only for #PF, #GP, and #SS. */
+        if ((f->cs & 3ULL) == 0ULL && is_fixup_vector(f->vector)) {
+            uint64_t fixup = ex_table_lookup(f->rip);
+            if (fixup != 0) {
+                f->rip = fixup;
+                f->rflags &= ~(1ULL << 18); /* Always clear EFLAGS.AC on fixup return */
+                return;
+            }
+        }
+
+        /* Ring 3 fault containment: kill only for user-caused faults. */
+        if ((f->cs & 3ULL) == 3ULL && thread_current_is_user() && is_user_kill_vector(f->vector)) {
+            cli();
+            uint64_t cr2 = 0;
+            __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+            const char *name = (f->vector < 32) ? g_exc_names[f->vector] : "Unknown Exception";
+            serial_printf("[USER] Process pid=%d (%s) killed by exception %llu (%s) Err=0x%llX RIP=0x%llX CR2=0x%llX\n",
+                          thread_current_pid(), thread_current_name(),
+                          (unsigned long long)f->vector, name,
+                          (unsigned long long)f->err_code,
+                          (unsigned long long)f->rip,
+                          (unsigned long long)cr2);
+            user_kill_current_locked(-(int64_t)f->vector);
+        }
     }
 
     cli();
@@ -2842,6 +2878,7 @@ extern const uint8_t _user_bin_crash_kern_read_start[],  _user_bin_crash_kern_re
 extern const uint8_t _user_bin_crash_priv_start[],       _user_bin_crash_priv_end[];
 extern const uint8_t _user_bin_crash_ud2_start[],        _user_bin_crash_ud2_end[];
 extern const uint8_t _user_bin_crash_div0_start[],       _user_bin_crash_div0_end[];
+extern const uint8_t _user_bin_nmi_spin_start[],         _user_bin_nmi_spin_end[];
 
 static int selftest_user_count(void) {
     uintptr_t flags = irq_save();
@@ -3009,6 +3046,96 @@ static void selftest_usermode(void) {
     serial_printf("[TEST] usermode PASS: leak=0 iretq_fallback=%llu free_restored=%llu\n",
                   (unsigned long long)fb_delta, (unsigned long long)free_before);
 }
+
+static void selftest_nmi(void) {
+    uint64_t free_before = pmm_free_frames();
+
+    /* Phase 1: NMI during active copy_to_user / copy_from_user loop (Ring 0). */
+    VmmAddressSpace as;
+    if (vmm_as_create(&as) != 0) selftest_fail("nmi", "vmm_as_create failed");
+    uint64_t pa = pmm_alloc_frame();
+    if (!pa) selftest_fail("nmi", "pmm_alloc_frame failed");
+    const uintptr_t uva = (uintptr_t)0x0000000040000000ULL;
+    if (vmm_as_map_user_page(&as, uva, pa, PTE_WRITABLE | PTE_NX | PTE_OWNED) != 0) {
+        selftest_fail("nmi", "map user page failed");
+    }
+    /* Attach `as` to g_current so PIT preemption preserves its CR3 across context switches. */
+    {
+        uintptr_t fl = irq_save();
+        g_current->as = &as;
+        if (vmm_as_switch(&as) != 0) {
+            g_current->as = vmm_kernel_as();
+            irq_restore(fl);
+            selftest_fail("nmi", "switch to user AS failed");
+        }
+        irq_restore(fl);
+    }
+
+    uint8_t tx[64], rx[64];
+    for (size_t i = 0; i < sizeof(tx); i++) tx[i] = (uint8_t)(0xA0u + i);
+    uint64_t nmi0 = g_nmi_count;
+    uint32_t t0 = g_ticks_ms;
+    uint64_t iters = 0;
+    serial_puts("[TEST] nmi_copy_ready\n");
+    while (g_nmi_count == nmi0) {
+        if (g_ticks_ms - t0 > 15000u) selftest_fail("nmi", "timeout waiting for HMP nmi during copy");
+        if (copy_to_user((void *)uva, tx, sizeof(tx)) != 0) {
+            selftest_fail("nmi", "copy_to_user spuriously faulted during NMI");
+        }
+        memset(rx, 0, sizeof(rx));
+        if (copy_from_user(rx, (const void *)uva, sizeof(rx)) != 0) {
+            selftest_fail("nmi", "copy_from_user spuriously faulted during NMI");
+        }
+        if (memcmp(tx, rx, sizeof(tx)) != 0) {
+            selftest_fail("nmi", "user copy data corrupted across NMI");
+        }
+        iters++;
+    }
+    {
+        uintptr_t fl = irq_save();
+        g_current->as = vmm_kernel_as();
+        if (vmm_as_switch(vmm_kernel_as()) != 0 || vmm_as_destroy(&as) != 0) {
+            irq_restore(fl);
+            selftest_fail("nmi", "cleanup after nmi_copy failed");
+        }
+        irq_restore(fl);
+    }
+    serial_printf("[TEST] nmi_copy PASS (nmi=%llu iters=%llu)\n",
+                  (unsigned long long)(g_nmi_count - nmi0), (unsigned long long)iters);
+
+    /* Phase 2: NMI during an actively running Ring 3 user process.
+     * Map a read-only flag page at 0x50000000 so nmi_spin stays in Ring 3 until
+     * the HMP NMI arrives (zero timing flake on fast or slow TCG hosts). */
+    uint64_t nmi1 = g_nmi_count;
+    uint64_t flag_pa = pmm_alloc_frame();
+    volatile uint64_t *flag_hh = flag_pa ? (volatile uint64_t *)vmm_phys_to_hhdm(flag_pa) : NULL;
+    if (!flag_pa || !flag_hh) selftest_fail("nmi", "alloc flag_pa failed");
+    memset((void *)(uintptr_t)flag_hh, 0, PAGE_SIZE);
+
+    uintptr_t fl = irq_save();
+    int pid = process_spawn_flat("nmi_spin", _user_bin_nmi_spin_start, PAGE_SIZE,
+                                 (size_t)(_user_bin_nmi_spin_end - _user_bin_nmi_spin_start));
+    if (pid <= 0 || vmm_as_map_user_page(g_threads[pid].as, (uintptr_t)0x0000000050000000ULL,
+                                         flag_pa, PTE_NX | PTE_OWNED) != 0) {
+        irq_restore(fl);
+        selftest_fail("nmi", "failed to spawn/map nmi_spin");
+    }
+    irq_restore(fl);
+
+    uint32_t t1 = g_ticks_ms;
+    while (g_nmi_count == nmi1) {
+        if (g_ticks_ms - t1 > 15000u) selftest_fail("nmi", "timeout waiting for HMP nmi during nmi_spin");
+        if (selftest_user_count() == 0) selftest_fail("nmi", "nmi_spin exited/died before NMI arrived");
+        thread_yield();
+    }
+    *flag_hh = 1ULL;
+    selftest_wait_users("timeout waiting for nmi_spin to exit after NMI");
+    if (pmm_free_frames() != free_before) {
+        selftest_fail("nmi", "frame leak after NMI tests");
+    }
+    serial_printf("[TEST] nmi PASS: total_nmi=%llu leak=0 free_restored=%llu\n",
+                  (unsigned long long)(g_nmi_count - nmi0), (unsigned long long)free_before);
+}
 #endif
 
 /* --- Kernel Main --- */
@@ -3042,12 +3169,14 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
                        * (uint64_t)(g_lfb_height ? g_lfb_height : DIMON64_LFB_HEIGHT);
     if (lfb_bytes < DIMON64_VRAM_SIZE) lfb_bytes = DIMON64_VRAM_SIZE;
     g_lfb_mapped_size = lfb_bytes;
-    uintptr_t guard_pages[3] = {
+    uintptr_t guard_pages[5] = {
         (uintptr_t)kernel_stack_guard,
         (uintptr_t)g_ist1_df.guard,
-        (uintptr_t)g_ist2_nmi.guard
+        (uintptr_t)g_ist2_nmi.guard,
+        (uintptr_t)g_ist3_db.guard,
+        (uintptr_t)g_ist4_mc.guard
     };
-    vmm_init(g_lfb_base, lfb_bytes, guard_pages, 3, &g_lfb_virt);
+    vmm_init(g_lfb_base, lfb_bytes, guard_pages, 5, &g_lfb_virt);
     syscall_init();
 
     /* Initialize Hardware IRQs (IDT/TSS already loaded above) */
@@ -3111,6 +3240,9 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
 #ifdef DIMON_SELFTEST
     if (cmdline_has_token("test=usermode")) {
         selftest_usermode();
+    }
+    if (cmdline_has_token("test=nmi")) {
+        selftest_nmi();
     }
 #endif
 

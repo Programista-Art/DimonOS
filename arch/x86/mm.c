@@ -1016,6 +1016,8 @@ void vmm_print_region_summary(void) {
     if (g_guard_saved_count > 0) log_region_perm("guard(kstack)", g_guard_saved[0]);
     if (g_guard_saved_count > 1) log_region_perm("guard(IST1)  ", g_guard_saved[1]);
     if (g_guard_saved_count > 2) log_region_perm("guard(IST2)  ", g_guard_saved[2]);
+    if (g_guard_saved_count > 3) log_region_perm("guard(IST3)  ", g_guard_saved[3]);
+    if (g_guard_saved_count > 4) log_region_perm("guard(IST4)  ", g_guard_saved[4]);
     log_region_perm("HHDM(ktext)  ", (uintptr_t)(HHDM_VIRT_BASE + txt_pa));
     log_region_perm("HHDM(krodata)", (uintptr_t)(HHDM_VIRT_BASE + ro_pa));
     log_region_perm("HHDM(RAM)    ", (uintptr_t)HHDM_VIRT_BASE);

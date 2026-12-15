@@ -140,7 +140,8 @@ REG_USER_BINS = \
 	$(REG_BUILD)/user/crash_kern_read.bin \
 	$(REG_BUILD)/user/crash_priv.bin \
 	$(REG_BUILD)/user/crash_ud2.bin \
-	$(REG_BUILD)/user/crash_div0.bin
+	$(REG_BUILD)/user/crash_div0.bin \
+	$(REG_BUILD)/user/nmi_spin.bin
 
 $(REG_BUILD)/user: | $(REG_BUILD)
 	mkdir -p $(REG_BUILD)/user
@@ -189,6 +190,11 @@ $(REG_BUILD)/user/crash_div0.bin: user/crasher.c user/user_syscall.h user/uapp.l
 	$(APP_CC) $(APP_CFLAGS) -DCRASH_MODE=6 -c user/crasher.c -o $(REG_BUILD)/user/crash_div0.o
 	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/crash_div0.elf $(REG_BUILD)/user/crash_div0.o
 	objcopy -O binary $(REG_BUILD)/user/crash_div0.elf $@
+
+$(REG_BUILD)/user/nmi_spin.bin: user/nmi_spin.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
+	$(APP_CC) $(APP_CFLAGS) -c user/nmi_spin.c -o $(REG_BUILD)/user/nmi_spin.o
+	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/nmi_spin.elf $(REG_BUILD)/user/nmi_spin.o
+	objcopy -O binary $(REG_BUILD)/user/nmi_spin.elf $@
 
 $(REG_BUILD)/boot.o: arch/x86/boot.S $(REG_DISK) $(REG_USER_BINS) | $(REG_BUILD)
 	$(BM_CC) -DDIMON_SELFTEST -DDISK_IMAGE_PATH='"$(abspath $(REG_DISK))"' -Wa,-I,$(abspath $(REG_BUILD)/user) -c -o $@ arch/x86/boot.S

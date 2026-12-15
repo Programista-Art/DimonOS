@@ -923,6 +923,7 @@ EMBED_USER_BIN crash_kern_read,  crash_kern_read.bin
 EMBED_USER_BIN crash_priv,       crash_priv.bin
 EMBED_USER_BIN crash_ud2,        crash_ud2.bin
 EMBED_USER_BIN crash_div0,       crash_div0.bin
+EMBED_USER_BIN nmi_spin,         nmi_spin.bin
 #endif
 
 .section .note.GNU-stack,"",@progbits
