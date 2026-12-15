@@ -9,7 +9,7 @@ APP_CC  = gcc -m64
 APP_CFLAGS = -std=c11 -Wall -Wextra -Werror -march=x86-64 -ffreestanding -nostdlib -fno-builtin -fno-tree-loop-distribute-patterns -fpie -fvisibility=hidden -mno-red-zone -mgeneral-regs-only -mno-mmx -mno-sse -mno-sse2 -mno-avx -mno-80387 -fno-stack-protector -fno-stack-clash-protection -fcf-protection=none -O2
 APP_LD  = ld -m elf_x86_64 -z noexecstack --emit-relocs
 USER_CFLAGS = -std=c11 -Wall -Wextra -Werror -march=x86-64 -ffreestanding -nostdlib -fno-builtin -fno-tree-loop-distribute-patterns -fpie -mno-red-zone -mgeneral-regs-only -mno-mmx -mno-sse -mno-sse2 -mno-avx -mno-80387 -fno-stack-protector -fno-stack-clash-protection -fcf-protection=none -fno-asynchronous-unwind-tables -O2
-USER_LDFLAGS = -nostdlib -static-pie -s -Wl,-z,noexecstack,-z,max-page-size=0x1000,--build-id=none
+USER_LDFLAGS = -nostdlib -static-pie -s -Wl,-z,noexecstack,-z,max-page-size=0x1000,-z,relro,-z,now,--build-id=none
 
 REG_BUILD ?= build/regression
 REG_DISK  = $(REG_BUILD)/test-disk.img
@@ -143,6 +143,8 @@ REG_USER_ELFS = \
 	$(REG_BUILD)/user/CICEBP.ELF \
 	$(REG_BUILD)/user/CINT3.ELF \
 	$(REG_BUILD)/user/COF.ELF \
+	$(REG_BUILD)/user/CRELRO.ELF \
+	$(REG_BUILD)/user/ASLRCHK.ELF \
 	$(REG_BUILD)/user/NMISPIN.ELF \
 	$(REG_BUILD)/user/MEMHOG.ELF \
 	$(REG_BUILD)/user/KILLVIC.ELF \
@@ -216,6 +218,14 @@ $(REG_BUILD)/user/CINT3.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $
 $(REG_BUILD)/user/COF.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
 	$(APP_CC) $(USER_CFLAGS) -DCRASH_MODE=10 -c user/crasher.c -o $(REG_BUILD)/user/crash_of.o
 	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/crash_of.o
+
+$(REG_BUILD)/user/CRELRO.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -DCRASH_MODE=11 -c user/crasher.c -o $(REG_BUILD)/user/crash_relro.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/crash_relro.o
+
+$(REG_BUILD)/user/ASLRCHK.ELF: user/aslr_chk.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -c user/aslr_chk.c -o $(REG_BUILD)/user/aslr_chk.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/aslr_chk.o
 
 $(REG_BUILD)/user/NMISPIN.ELF: user/nmi_spin.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
 	$(APP_CC) $(USER_CFLAGS) -c user/nmi_spin.c -o $(REG_BUILD)/user/nmi_spin.o

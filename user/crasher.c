@@ -10,9 +10,15 @@
 #define CRASH_ICEBP      8
 #define CRASH_INT3       9
 #define CRASH_OF         10
+#define CRASH_RELRO      11
 
 #ifndef CRASH_MODE
 #define CRASH_MODE CRASH_NULL
+#endif
+
+#if CRASH_MODE == CRASH_RELRO
+static const char s_relro_text[] = "immutable_relro";
+static const char *const g_relro_ptr = s_relro_text;
 #endif
 
 int main(void) {
@@ -59,6 +65,11 @@ int main(void) {
         :
         : "cc"
     );
+#elif CRASH_MODE == CRASH_RELRO
+    /* g_relro_ptr lives in .data.rel.ro (PT_GNU_RELRO), remapped R-- after R_X86_64_RELATIVE. */
+    if (!g_relro_ptr || g_relro_ptr[0] != 'i') return 98;
+    volatile uintptr_t *slot = (volatile uintptr_t *)(uintptr_t)&g_relro_ptr;
+    *slot = 0x12345678ULL;
 #else
 #error "Unknown CRASH_MODE"
 #endif

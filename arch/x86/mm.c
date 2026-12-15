@@ -960,6 +960,39 @@ fail:
     return -1;
 }
 
+int vmm_as_protect_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t new_flags) {
+    if (!vmm_as_valid_user(as)) return -1;
+    uint64_t v = (uint64_t)virt;
+    if (v < USER_VA_MIN || v >= USER_VA_MAX) return -1;
+    if ((v & (PAGE_SIZE - 1ULL)) != 0) return -1;
+    if ((new_flags & ~VMM_USER_ALLOWED_FLAGS) != 0) return -1;
+    /* Strict W^X: reject writable + executable requests. */
+    if ((new_flags & PTE_WRITABLE) && !(new_flags & PTE_NX)) return -1;
+
+    uint64_t idx4 = (v >> 39) & 0x1FFu;
+    uint64_t idx3 = (v >> 30) & 0x1FFu;
+    uint64_t idx2 = (v >> 21) & 0x1FFu;
+    uint64_t idx1 = (v >> 12) & 0x1FFu;
+    if (idx4 >= 256u) return -1;
+
+    uintptr_t irq = irq_save();
+    uint64_t *pml4 = (uint64_t *)phys_to_virt(as->pml4_phys);
+    if (!(pml4[idx4] & PTE_PRESENT)) { irq_restore(irq); return -1; }
+    uint64_t *pdpt = (uint64_t *)phys_to_virt(pml4[idx4] & PTE_ADDR_MASK);
+    if (!(pdpt[idx3] & PTE_PRESENT) || (pdpt[idx3] & PTE_PS)) { irq_restore(irq); return -1; }
+    uint64_t *pd = (uint64_t *)phys_to_virt(pdpt[idx3] & PTE_ADDR_MASK);
+    if (!(pd[idx2] & PTE_PRESENT) || (pd[idx2] & PTE_PS)) { irq_restore(irq); return -1; }
+    uint64_t *pt = (uint64_t *)phys_to_virt(pd[idx2] & PTE_ADDR_MASK);
+    if (!(pt[idx1] & PTE_PRESENT) || !(pt[idx1] & PTE_USER)) { irq_restore(irq); return -1; }
+
+    uint64_t pa    = pt[idx1] & PTE_ADDR_MASK;
+    uint64_t owned = pt[idx1] & PTE_OWNED;
+    pt[idx1] = pa | (new_flags & VMM_USER_ALLOWED_FLAGS) | owned | PTE_PRESENT | PTE_USER;
+    if (vmm_current_cr3() == as->pml4_phys) invlpg(virt);
+    irq_restore(irq);
+    return 0;
+}
+
 int vmm_as_unmap_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t *out_phys) {
     if (!vmm_as_valid_user(as)) return -1;
     uint64_t v = (uint64_t)virt;

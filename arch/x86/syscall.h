@@ -35,15 +35,22 @@
 #define DIMON_PROC_MAX_PAGES      DIMON_PROC_DEFAULT_PAGES
 #endif
 
-#define USER_PIE_BIAS_MIN 0x0000000010000000ULL
-#define USER_PIE_BIAS_MAX 0x0000000050000000ULL
-#define USER_MMAP_BASE    0x0000001000000000ULL
-#define USER_IMAGE_MAX    USER_MMAP_BASE
-#define USER_MMAP_END     0x0000002000000000ULL
-#define USER_STACK_TOP    0x00007FFFFFFFF000ULL
-#define USER_STACK_SIZE   16384ULL
-#define USER_STACK_BASE   (USER_STACK_TOP - USER_STACK_SIZE)
-#define USER_STACK_GUARD  (USER_STACK_BASE - 4096ULL)
+/* User virtual layout & ASLR entropy parameters (28 bits per region). */
+#define USER_PIE_ASLR_BITS    28u
+#define USER_PIE_BIAS_MIN     0x0000000100000000ULL /* 4 GiB */
+#define USER_PIE_BIAS_MAX     0x0000010200000000ULL /* 4 GiB + 1 TiB + 4 GiB headroom */
+#define USER_IMAGE_MAX        0x0000020000000000ULL /* 2 TiB upper bound for ELF images */
+
+#define USER_MMAP_ASLR_BITS   28u
+#define USER_MMAP_BASE        0x0000100000000000ULL /* 16 TiB anonymous mmap arena base */
+#define USER_MMAP_END         0x0000200000000000ULL /* 32 TiB anonymous mmap arena end */
+
+#define USER_STACK_ASLR_BITS  28u
+#define USER_STACK_REGION_TOP 0x00007FFFFFFFF000ULL /* top canonical guard above */
+#define USER_STACK_TOP        USER_STACK_REGION_TOP
+#define USER_STACK_SIZE       16384ULL
+#define USER_STACK_BASE       (USER_STACK_TOP - USER_STACK_SIZE)
+#define USER_STACK_GUARD      (USER_STACK_BASE - 4096ULL)
 
 /* Negated errno values returned in rax on error. */
 #define DIMON_EPERM        1

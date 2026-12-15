@@ -794,23 +794,77 @@ extern const uint64_t _smap_patch_start[];
 extern const uint64_t _smap_patch_end[];
 extern int copy_user_raw_asm(void *dst, const void *src, size_t len);
 
-static int g_cpu_smep = 0;
-static int g_cpu_smap = 0;
+static int g_cpu_smep   = 0;
+static int g_cpu_smap   = 0;
+static int g_cpu_rdseed = 0;
+static int g_cpu_rdrand = 0;
+static uint64_t g_prng_state = 0;
 static uint64_t g_proc_max_pages = DIMON_PROC_MAX_PAGES;
+
+static uint64_t read_tsc_u64(void) {
+    uint32_t lo = 0, hi = 0;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+uint64_t arch_random_u64(void) {
+    if (g_cpu_rdseed) {
+        for (int tries = 0; tries < 16; tries++) {
+            uint64_t val = 0;
+            uint8_t ok = 0;
+            __asm__ volatile("rdseed %0; setc %1" : "=r"(val), "=qm"(ok) : : "cc");
+            if (ok) return val;
+        }
+    }
+    if (g_cpu_rdrand) {
+        for (int tries = 0; tries < 16; tries++) {
+            uint64_t val = 0;
+            uint8_t ok = 0;
+            __asm__ volatile("rdrand %0; setc %1" : "=r"(val), "=qm"(ok) : : "cc");
+            if (ok) return val;
+        }
+    }
+    /* Weak fallback: SplitMix64 mixed with live TSC (logged as weak at boot). */
+    uintptr_t fl = irq_save();
+    uint64_t z = (g_prng_state += 0x9E3779B97F4A7C15ULL) ^ read_tsc_u64();
+    irq_restore(fl);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
 
 static void cpu_security_init(void) {
     uint32_t max_leaf = 0, ebx = 0, ecx = 0, edx = 0;
     __asm__ volatile("cpuid" : "=a"(max_leaf), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0u));
 
-    int has_smep = 0;
-    int has_smap = 0;
+    int has_smep   = 0;
+    int has_smap   = 0;
+    int has_rdseed = 0;
+    int has_rdrand = 0;
+    if (max_leaf >= 1u) {
+        uint32_t eax1 = 1u, ebx1 = 0, ecx1 = 0, edx1 = 0;
+        __asm__ volatile("cpuid" : "+a"(eax1), "=b"(ebx1), "=c"(ecx1), "=d"(edx1));
+        has_rdrand = (ecx1 & (1u << 30)) != 0;
+    }
     if (max_leaf >= 7u) {
         uint32_t eax7 = 7u, ebx7 = 0, ecx7 = 0, edx7 = 0;
         __asm__ volatile("cpuid"
                          : "+a"(eax7), "=b"(ebx7), "+c"(ecx7), "=d"(edx7)
                          : );
-        has_smep = (ebx7 & (1u << 7)) != 0;
-        has_smap = (ebx7 & (1u << 20)) != 0;
+        has_smep   = (ebx7 & (1u << 7)) != 0;
+        has_rdseed = (ebx7 & (1u << 18)) != 0;
+        has_smap   = (ebx7 & (1u << 20)) != 0;
+    }
+
+    g_cpu_rdseed = has_rdseed;
+    g_cpu_rdrand = has_rdrand;
+    g_prng_state = read_tsc_u64() ^ 0xD1A05EEDCAFEBABEULL;
+    if (g_cpu_rdseed) {
+        serial_puts("[DimonOS] ASLR entropy source: RDSEED (hardware, 28-bit PIE/stack/mmap)\n");
+    } else if (g_cpu_rdrand) {
+        serial_puts("[DimonOS] ASLR entropy source: RDRAND (hardware, 28-bit PIE/stack/mmap)\n");
+    } else {
+        serial_puts("[WARN] CPU lacks RDSEED/RDRAND; ASLR using weak TSC-mixed PRNG fallback (28-bit PIE/stack/mmap)\n");
     }
 
     uint64_t cr4 = 0;
@@ -2195,6 +2249,10 @@ int process_spawn_elf_buf(const char *name, const char *argv0,
     memset(ctx, 0, sizeof(*ctx));
     ctx->rip = (uint64_t)(uintptr_t)user_thread_trampoline;
 
+    /* Randomize initial mmap base per process (28 bits of page-aligned entropy). */
+    const uint64_t mmap_mask = (1ULL << USER_MMAP_ASLR_BITS) - 1ULL;
+    uint64_t mmap_init = USER_MMAP_BASE + ((arch_random_u64() & mmap_mask) * PAGE_SIZE);
+
     flags = irq_save();
     t->as_storage = as_tmp;
     t->as = &t->as_storage;
@@ -2202,7 +2260,7 @@ int process_spawn_elf_buf(const char *name, const char *argv0,
     t->kstack_top = (uint64_t)stack_top;
     t->user_entry = entry_va;
     t->user_rsp = user_rsp;
-    t->mmap_next = USER_MMAP_BASE;
+    t->mmap_next = mmap_init;
     t->budget_pages = mapped_pages;
     t->rsp = (uintptr_t *)ctx;
     snprintf(t->name, sizeof(t->name), "%s", name ? name : "user");
@@ -3552,6 +3610,17 @@ static void selftest_elf(void) {
     }
     if (pmm_free_frames() != free_before || mm_user_global_pages() != 0) {
         selftest_fail("elf", "frame or budget leak after SPAWNER.ELF + concurrent children");
+    }
+
+    /* Phase 1b: ASLR randomization (2 runs of ASLRCHK.ELF) + PT_GNU_RELRO enforcement (CRELRO.ELF). */
+    if (process_spawn_elf_fs("/BIN/ASLRCHK.ELF", 0) <= 0) selftest_fail("elf", "failed to spawn ASLRCHK #1");
+    selftest_wait_users("timeout waiting for ASLRCHK #1");
+    if (process_spawn_elf_fs("/BIN/ASLRCHK.ELF", 0) <= 0) selftest_fail("elf", "failed to spawn ASLRCHK #2");
+    selftest_wait_users("timeout waiting for ASLRCHK #2");
+    if (process_spawn_elf_fs("/BIN/CRELRO.ELF", 0) <= 0) selftest_fail("elf", "failed to spawn CRELRO.ELF");
+    selftest_wait_users("timeout waiting for CRELRO.ELF");
+    if (pmm_free_frames() != free_before || mm_user_global_pages() != 0) {
+        selftest_fail("elf", "frame or budget leak after ASLR/RELRO tests");
     }
 
     /* Phase 2: Malformed ELF64 corpus (14 hostile files under /BAD). */

@@ -71,7 +71,7 @@ int main(void) {
     passed++;
     if (dimon_mem_unmap((uint64_t)(uintptr_t)&main & ~0xFFFULL, 4096) != -DIMON_EINVAL) fail_at(26);
     passed++;
-    if (dimon_mem_unmap(USER_STACK_BASE, 4096) != -DIMON_EINVAL) fail_at(27);
+    if (dimon_mem_unmap((uint64_t)(uintptr_t)&sample & ~0xFFFULL, 4096) != -DIMON_EINVAL) fail_at(27);
     passed++;
     if (dimon_mem_unmap(USER_MMAP_BASE + 0x10000ULL, 4096) != -DIMON_EINVAL) fail_at(28);
     passed++;
