@@ -103,13 +103,15 @@ Kernel K1 -> Kernel K2  No FPU instructions executed   (CR0.TS stays 1)
 
 ## 8. Verification Plan (`tests/qemu_fpu_test.py`)
 
-Run across three distinct QEMU CPU profiles in `make regression` and CI:
+Run across four distinct QEMU CPU profiles in `make regression` and CI:
 1. **`-cpu qemu64,+smep,+smap`** (standard x86_64 baseline with SMEP+SMAP)
-2. **`-cpu Broadwell`** (hardware `XSAVE` + `AVX` `XCR0=0x7` 832 B save area + `SMEP` + `SMAP` + `RDSEED`/`RDRAND` ASLR)
-3. **`-cpu qemu64,+smep,+smap,-xsave`** (explicit `FXSAVE`/`FXRSTOR` fallback, 512 B save area)
+2. **`-cpu Haswell,+smap,-avx,-avx2,-fma,-f16c`** (`XSAVE`/`XRSTOR` without AVX: `XCR0=0x3`, 576 B save area, SMEP+SMAP)
+3. **`-cpu Broadwell`** (hardware `XSAVE` + `AVX` `XCR0=0x7` 832 B save area + `SMEP` + `SMAP` + `RDSEED`/`RDRAND` ASLR)
+4. **`-cpu qemu64,+smep,+smap,-xsave`** (explicit `FXSAVE`/`FXRSTOR` fallback, 512 B save area)
 
 On every profile, `test=fpu` verifies:
+- `CR0` (`MP=1, EM=0, TS=1, NE=1`), `CR4` (`OSFXSR=1, OSXMMEXCPT=1`), and IDT gates 16 (`#MF`) and 19 (`#XM`) are armed.
 - `fpu_validate_mxcsr()` and `fpu_validate_xsave_area()` unit checks (valid accepted, all reserved-bit mutations rejected).
 - Two concurrent user processes (`FPUA.ELF` and `FPUB.ELF`) fill all 8 x87 registers (`ST0..ST7`), all 16 SSE registers (`XMM0..XMM15`), and (when AVX is enabled) all 16 256-bit AVX registers (`YMM0..YMM15`, including distinct upper 128-bit lanes) with distinct patterns, yield repeatedly, and verify zero cross-process corruption.
 - A freshly spawned process (`FPUCLEAN.ELF`) running immediately after dirty workers verifies zeroed x87/XMM/YMM registers, `FCW == 0x037F`, and `MXCSR == 0x1F80` (proving zero register inheritance/leak).
-- Floating-point exception crashers (`CXM.ELF` unmasked SSE divide-by-zero `#XM` Vector 19, `CMF.ELF` unmasked x87 divide-by-zero `#MF` Vector 16) are killed cleanly while a healthy sibling FPU worker and the desktop keep running with exact zero frame leaks.
+- Floating-point exception crashers (`CMF.ELF` unmasked x87 divide-by-zero `#MF` Vector 16; `CXM.ELF` unmasked SSE divide-by-zero `#XM` Vector 19, with an unaligned SSE `movaps` `#GP` fallback under QEMU TCG because QEMU TCG omits `#XM` delivery on SSE ops per QEMU issue #215) are killed cleanly while a healthy sibling FPU worker and the desktop keep running with exact zero frame leaks.

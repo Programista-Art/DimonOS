@@ -8,7 +8,7 @@ BM_LD   = ld -m elf_x86_64 -z noexecstack -z max-page-size=0x1000
 APP_CC  = gcc -m64
 APP_CFLAGS = -std=c11 -Wall -Wextra -Werror -march=x86-64 -ffreestanding -nostdlib -fno-builtin -fno-tree-loop-distribute-patterns -fpie -fvisibility=hidden -mno-red-zone -mgeneral-regs-only -mno-mmx -mno-sse -mno-sse2 -mno-avx -mno-80387 -fno-stack-protector -fno-stack-clash-protection -fcf-protection=none -O2
 APP_LD  = ld -m elf_x86_64 -z noexecstack --emit-relocs
-USER_CFLAGS = -std=c11 -Wall -Wextra -Werror -march=x86-64 -ffreestanding -nostdlib -fno-builtin -fno-tree-loop-distribute-patterns -fpie -mno-red-zone -mgeneral-regs-only -mno-mmx -mno-sse -mno-sse2 -mno-avx -mno-80387 -fno-stack-protector -fno-stack-clash-protection -fcf-protection=none -fno-asynchronous-unwind-tables -O2
+USER_CFLAGS = -std=c11 -Wall -Wextra -Werror -march=x86-64 -ffreestanding -nostdlib -fno-builtin -fno-tree-loop-distribute-patterns -fpie -mno-red-zone -fno-stack-protector -fno-stack-clash-protection -fcf-protection=none -fno-asynchronous-unwind-tables -O2
 USER_LDFLAGS = -nostdlib -static-pie -s -Wl,-z,noexecstack,-z,max-page-size=0x1000,-z,relro,-z,now,--build-id=none
 
 REG_BUILD ?= build/regression
@@ -117,7 +117,7 @@ test: dimon-mkiso apps dimon-disk.img
 	python3 tests/fs_unit_test.py
 	@echo "=== FS unit tests passed ==="
 
-regression: test test-mknapp regression-qemu regression-selftest regression-mm1a regression-usermode regression-elf regression-persistent regression-uefi
+regression: test test-mknapp regression-qemu regression-selftest regression-mm1a regression-usermode regression-elf regression-fpu regression-persistent regression-uefi
 
 test-mknapp: apps $(REG_BUILD)/apps/BIGCODE.APP
 	python3 tests/mknapp_test.py --build-dir $(REG_BUILD)
@@ -147,12 +147,17 @@ REG_USER_ELFS = \
 	$(REG_BUILD)/user/CINT3.ELF \
 	$(REG_BUILD)/user/COF.ELF \
 	$(REG_BUILD)/user/CRELRO.ELF \
+	$(REG_BUILD)/user/CXM.ELF \
+	$(REG_BUILD)/user/CMF.ELF \
 	$(REG_BUILD)/user/ASLRCHK.ELF \
 	$(REG_BUILD)/user/NMISPIN.ELF \
 	$(REG_BUILD)/user/MEMHOG.ELF \
 	$(REG_BUILD)/user/KILLVIC.ELF \
 	$(REG_BUILD)/user/SPAWNER.ELF \
-	$(REG_BUILD)/user/SPWNCAP.ELF
+	$(REG_BUILD)/user/SPWNCAP.ELF \
+	$(REG_BUILD)/user/FPUA.ELF \
+	$(REG_BUILD)/user/FPUB.ELF \
+	$(REG_BUILD)/user/FPUCLEAN.ELF
 
 REG_BAD_ELFS = \
 	TRUNC.ELF MAGIC.ELF CLASS32.ELF MACH.ELF OVERLAP.ELF WXSEG.ELF \
@@ -225,6 +230,29 @@ $(REG_BUILD)/user/COF.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(U
 $(REG_BUILD)/user/CRELRO.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
 	$(APP_CC) $(USER_CFLAGS) -DCRASH_MODE=11 -c user/crasher.c -o $(REG_BUILD)/user/crash_relro.o
 	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/crash_relro.o
+
+$(REG_BUILD)/user/CXM.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -DCRASH_MODE=12 -c user/crasher.c -o $(REG_BUILD)/user/crash_xm.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/crash_xm.o
+
+$(REG_BUILD)/user/CMF.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -DCRASH_MODE=13 -c user/crasher.c -o $(REG_BUILD)/user/crash_mf.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/crash_mf.o
+
+$(REG_BUILD)/user/fpu_asm.o: user/fpu_asm.S | $(REG_BUILD)/user
+	$(APP_CC) -c -o $@ user/fpu_asm.S
+
+$(REG_BUILD)/user/FPUA.ELF: user/fpu_worker.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/fpu_asm.o
+	$(APP_CC) $(USER_CFLAGS) -DFPU_TAG=\'A\' -c user/fpu_worker.c -o $(REG_BUILD)/user/fpu_a.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/fpu_asm.o $(REG_BUILD)/user/fpu_a.o
+
+$(REG_BUILD)/user/FPUB.ELF: user/fpu_worker.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/fpu_asm.o
+	$(APP_CC) $(USER_CFLAGS) -DFPU_TAG=\'B\' -c user/fpu_worker.c -o $(REG_BUILD)/user/fpu_b.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/fpu_asm.o $(REG_BUILD)/user/fpu_b.o
+
+$(REG_BUILD)/user/FPUCLEAN.ELF: user/fpu_clean.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/fpu_asm.o
+	$(APP_CC) $(USER_CFLAGS) -c user/fpu_clean.c -o $(REG_BUILD)/user/fpu_clean.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/fpu_asm.o $(REG_BUILD)/user/fpu_clean.o
 
 $(REG_BUILD)/user/ASLRCHK.ELF: user/aslr_chk.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
 	$(APP_CC) $(USER_CFLAGS) -c user/aslr_chk.c -o $(REG_BUILD)/user/aslr_chk.o
@@ -326,6 +354,9 @@ regression-usermode: regression-artifacts
 regression-elf: regression-artifacts
 	python3 tests/qemu_elf_test.py --build-dir $(REG_BUILD)
 
+regression-fpu: regression-artifacts
+	python3 tests/qemu_fpu_test.py --build-dir $(REG_BUILD)
+
 regression-persistent: regression-artifacts
 	python3 tests/qemu_persistent_regression.py --build-dir $(REG_BUILD)
 
@@ -353,5 +384,5 @@ help:
 	@echo "  make run-qemu-persistent  boot ISO + IDE data disk"
 
 .PHONY: all apps disk-new reset-disk baremetal baremetal-iso qemu kill-qemu run-qemu-persistent \
-        test test-mknapp regression regression-artifacts regression-qemu regression-selftest regression-mm1a regression-usermode regression-elf regression-persistent regression-uefi \
+        test test-mknapp regression regression-artifacts regression-qemu regression-selftest regression-mm1a regression-usermode regression-elf regression-fpu regression-persistent regression-uefi \
         data-disk-new data-disk-new-force data-disk-list clean help

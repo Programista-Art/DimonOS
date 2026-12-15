@@ -3939,6 +3939,172 @@ static void selftest_nmi(void) {
     serial_printf("[TEST] nmi PASS: total_nmi=%llu leak=0 free_restored=%llu\n",
                   (unsigned long long)(g_nmi_count - nmi0), (unsigned long long)free_before);
 }
+
+static void selftest_fpu(void) {
+    uint64_t free_before = pmm_free_frames();
+
+    /* Verify CR0 (MP=1, EM=0, TS=1, NE=1), CR4 (OSFXSR=1, OSXMMEXCPT=1), and
+     * IDT gates 16 (#MF) and 19 (#XM) are properly armed before running user workloads. */
+    uint64_t cr0 = 0, cr4 = 0;
+    __asm__ volatile("movq %%cr0, %0" : "=r"(cr0));
+    __asm__ volatile("movq %%cr4, %0" : "=r"(cr4));
+    if ((cr0 & ((1ULL << 1) | (1ULL << 2) | (1ULL << 3) | (1ULL << 5))) !=
+        ((1ULL << 1) | (1ULL << 3) | (1ULL << 5))) {
+        selftest_fail("fpu", "unexpected CR0 FPU bits (expected MP=1 EM=0 TS=1 NE=1)");
+    }
+    if ((cr4 & ((1ULL << 9) | (1ULL << 10))) != ((1ULL << 9) | (1ULL << 10))) {
+        selftest_fail("fpu", "CR4.OSFXSR or CR4.OSXMMEXCPT not enabled");
+    }
+    uint64_t idt16_base = (uint64_t)g_idt[16].offset_low
+                        | ((uint64_t)g_idt[16].offset_mid << 16)
+                        | ((uint64_t)g_idt[16].offset_high << 32);
+    uint64_t idt19_base = (uint64_t)g_idt[19].offset_low
+                        | ((uint64_t)g_idt[19].offset_mid << 16)
+                        | ((uint64_t)g_idt[19].offset_high << 32);
+    if (g_idt[16].type_attr != 0x8Eu || g_idt[19].type_attr != 0x8Eu ||
+        g_idt[16].selector != 0x08u || g_idt[19].selector != 0x08u ||
+        idt16_base != (uint64_t)isr_stub_table[16] ||
+        idt19_base != (uint64_t)isr_stub_table[19]) {
+        selftest_fail("fpu", "IDT gate 16 (#MF) or 19 (#XM) misconfigured");
+    }
+
+    /* Phase 1: Hostile MXCSR & XSAVE header validation unit tests. */
+    static uint8_t vbuf[FPU_MAX_SAVE_SIZE] __attribute__((aligned(64)));
+    if (fpu_validate_mxcsr(FPU_DEFAULT_MXCSR) != 0 ||
+        fpu_validate_mxcsr(0x00003F80u) != 0) {
+        selftest_fail("fpu", "fpu_validate_mxcsr rejected valid MXCSR");
+    }
+    if (fpu_validate_mxcsr(0x00010000u) != -DIMON_EINVAL ||
+        fpu_validate_mxcsr(0xFFFF0000u) != -DIMON_EINVAL) {
+        selftest_fail("fpu", "fpu_validate_mxcsr accepted reserved MXCSR bits");
+    }
+    if (fpu_validate_xsave_area(NULL, FPU_MAX_SAVE_SIZE) != -DIMON_EINVAL ||
+        fpu_validate_xsave_area(vbuf, (size_t)fpu_save_size() - 1u) != -DIMON_EINVAL) {
+        selftest_fail("fpu", "fpu_validate_xsave_area accepted NULL or truncated buffer");
+    }
+
+    fpu_init_buffer(vbuf);
+    if (fpu_validate_xsave_area(vbuf, (size_t)fpu_save_size()) != 0) {
+        selftest_fail("fpu", "fpu_validate_xsave_area rejected clean canonical buffer");
+    }
+
+    /* Corrupt embedded MXCSR (offset 24) with reserved bit 16. */
+    uint32_t bad_mxcsr = 0x00011F80u;
+    memcpy(vbuf + 24, &bad_mxcsr, sizeof(bad_mxcsr));
+    if (fpu_validate_xsave_area(vbuf, (size_t)fpu_save_size()) != -DIMON_EINVAL) {
+        selftest_fail("fpu", "fpu_validate_xsave_area accepted reserved MXCSR bit");
+    }
+
+    if (fpu_use_xsave()) {
+        /* Unsupported xstate_bv bits (e.g. AVX-512 bit 5 or bit 62) must be rejected. */
+        fpu_init_buffer(vbuf);
+        uint64_t bad_bv = fpu_xcr0() | (1ULL << 5);
+        memcpy(vbuf + FPU_XSAVE_HDR_OFFSET, &bad_bv, sizeof(bad_bv));
+        if (fpu_validate_xsave_area(vbuf, (size_t)fpu_save_size()) != -DIMON_EINVAL) {
+            selftest_fail("fpu", "fpu_validate_xsave_area accepted unsupported xstate_bv bit 5");
+        }
+
+        fpu_init_buffer(vbuf);
+        bad_bv = (1ULL << 62);
+        memcpy(vbuf + FPU_XSAVE_HDR_OFFSET, &bad_bv, sizeof(bad_bv));
+        if (fpu_validate_xsave_area(vbuf, (size_t)fpu_save_size()) != -DIMON_EINVAL) {
+            selftest_fail("fpu", "fpu_validate_xsave_area accepted unsupported xstate_bv bit 62");
+        }
+
+        /* Non-zero xcomp_bv (compacted mode bit 63 or reserved bit 0) must be rejected. */
+        fpu_init_buffer(vbuf);
+        uint64_t bad_comp = (1ULL << 63);
+        memcpy(vbuf + FPU_XSAVE_HDR_OFFSET + 8u, &bad_comp, sizeof(bad_comp));
+        if (fpu_validate_xsave_area(vbuf, (size_t)fpu_save_size()) != -DIMON_EINVAL) {
+            selftest_fail("fpu", "fpu_validate_xsave_area accepted compacted xcomp_bv bit 63");
+        }
+
+        fpu_init_buffer(vbuf);
+        bad_comp = 1ULL;
+        memcpy(vbuf + FPU_XSAVE_HDR_OFFSET + 8u, &bad_comp, sizeof(bad_comp));
+        if (fpu_validate_xsave_area(vbuf, (size_t)fpu_save_size()) != -DIMON_EINVAL) {
+            selftest_fail("fpu", "fpu_validate_xsave_area accepted non-zero xcomp_bv");
+        }
+
+        /* Reserved bytes [16..63] of XSAVE header must be zero. */
+        fpu_init_buffer(vbuf);
+        vbuf[FPU_XSAVE_HDR_OFFSET + 16u] = 0x01u;
+        if (fpu_validate_xsave_area(vbuf, (size_t)fpu_save_size()) != -DIMON_EINVAL) {
+            selftest_fail("fpu", "fpu_validate_xsave_area accepted non-zero reserved hdr byte 16");
+        }
+
+        fpu_init_buffer(vbuf);
+        vbuf[FPU_XSAVE_HDR_OFFSET + 63u] = 0x80u;
+        if (fpu_validate_xsave_area(vbuf, (size_t)fpu_save_size()) != -DIMON_EINVAL) {
+            selftest_fail("fpu", "fpu_validate_xsave_area accepted non-zero reserved hdr byte 63");
+        }
+    }
+    serial_puts("[TEST] fpu_validate PASS (mxcsr=OK xsave_hdr=OK)\n");
+
+    /* Verify FPU page accounting rejects max_pages=1 cleanly with zero leaks. */
+    if (process_spawn_elf_fs("/BIN/FPUCLEAN.ELF", 1ULL) != -DIMON_ENOMEM) {
+        selftest_fail("fpu", "spawn with max_pages=1 did not return -DIMON_ENOMEM");
+    }
+    if (pmm_free_frames() != free_before || mm_user_global_pages() != 0) {
+        selftest_fail("fpu", "frame or budget leak after max_pages=1 refusal");
+    }
+
+    /* Phase 2: Two concurrent Ring 3 processes fill all x87, SSE, and AVX registers
+     * with distinct patterns + distinct MXCSR rounding modes, yield 24x, verify exact
+     * preservation, and deliberately poison hardware FPU/SSE/AVX registers on exit. */
+    int pa = process_spawn_elf_fs("/BIN/FPUA.ELF", 0);
+    int pb = process_spawn_elf_fs("/BIN/FPUB.ELF", 0);
+    if (pa <= 0 || pb <= 0) {
+        selftest_fail("fpu", "failed to spawn /BIN/FPUA.ELF or /BIN/FPUB.ELF");
+    }
+    selftest_wait_users("timeout waiting for FPUA.ELF and FPUB.ELF");
+    __asm__ volatile("movq %%cr0, %0" : "=r"(cr0));
+    if (!(cr0 & (1ULL << 3))) {
+        selftest_fail("fpu", "CR0.TS not restored on kernel thread after FPUA/FPUB exit");
+    }
+    if (pmm_free_frames() != free_before || mm_user_global_pages() != 0) {
+        selftest_fail("fpu", "frame or budget leak after concurrent FPUA/FPUB");
+    }
+
+    /* Phase 3: Spawn FPUCLEAN.ELF immediately after poisoned workers exit to prove
+     * zero register leakage (FCW=0x37F, FTW=0xFFFF, MXCSR=0x1F80, ST/XMM/YMM == 0). */
+    int pc = process_spawn_elf_fs("/BIN/FPUCLEAN.ELF", 0);
+    if (pc <= 0) {
+        selftest_fail("fpu", "failed to spawn /BIN/FPUCLEAN.ELF");
+    }
+    selftest_wait_users("timeout waiting for FPUCLEAN.ELF");
+    if (pmm_free_frames() != free_before || mm_user_global_pages() != 0) {
+        selftest_fail("fpu", "frame or budget leak after FPUCLEAN.ELF");
+    }
+
+    /* Phase 4: Unmasked SIMD (#XM, Vector 19) and x87 (#MF, Vector 16) crashers run
+     * alongside a healthy FPUA.ELF worker; only the crashers die, zero leaks. */
+    int p_ok = process_spawn_elf_fs("/BIN/FPUA.ELF", 0);
+    int p_xm = process_spawn_elf_fs("/BIN/CXM.ELF", 0);
+    int p_mf = process_spawn_elf_fs("/BIN/CMF.ELF", 0);
+    if (p_ok <= 0 || p_xm <= 0 || p_mf <= 0) {
+        selftest_fail("fpu", "failed to spawn FPUA.ELF, CXM.ELF, or CMF.ELF");
+    }
+    selftest_wait_users("timeout waiting for FPUA.ELF + CXM.ELF + CMF.ELF");
+
+    __asm__ volatile("movq %%cr0, %0" : "=r"(cr0));
+    if (!(cr0 & (1ULL << 3))) {
+        selftest_fail("fpu", "CR0.TS not active on kernel thread after #XM/#MF crashers");
+    }
+    if (selftest_user_count() != 0 || g_user_proc_count != 0 || mm_user_global_pages() != 0) {
+        selftest_fail("fpu", "stray user process or non-zero global budget after fpu suite");
+    }
+    if (pmm_free_frames() != free_before) {
+        serial_printf("[TEST] fpu FAIL: frame leak before=%llu after=%llu\n",
+                      (unsigned long long)free_before, (unsigned long long)pmm_free_frames());
+        selftest_fail("fpu", "frame leak after FPU test suite");
+    }
+    serial_printf("[TEST] fpu PASS: mode=%s avx=%s save_size=%u validate=OK concurrent=OK clean=OK fp_crash=OK leak=0 free_restored=%llu\n",
+                  fpu_use_xsave() ? "XSAVE" : "FXSAVE",
+                  fpu_has_avx() ? "ON" : "OFF",
+                  (unsigned)fpu_save_size(),
+                  (unsigned long long)free_before);
+}
 #endif
 
 /* --- Kernel Main --- */
@@ -4122,6 +4288,9 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     }
     if (cmdline_has_token("test=elf")) {
         selftest_elf();
+    }
+    if (cmdline_has_token("test=fpu")) {
+        selftest_fpu();
     }
     if (cmdline_has_token("test=napp")) {
         int nrc = desktop_selftest_napp(&vm, "/SNAKE.APP");
