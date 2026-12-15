@@ -12,7 +12,10 @@
 
 #define KERNEL_VMA_BASE  0xFFFFFFFF80000000ULL
 #define HHDM_VIRT_BASE   0xFFFF880000000000ULL
-#define LFB_VIRT_BASE    0xFFFF900000000000ULL
+#define MMIO_VIRT_BASE   0xFFFF900000000000ULL
+#define MMIO_VIRT_SIZE   (512ULL * 1024ULL * 1024ULL)
+#define MMIO_MAX_SINGLE  (64ULL * 1024ULL * 1024ULL)
+#define LFB_VIRT_BASE    MMIO_VIRT_BASE
 #define KSTACK_VIRT_BASE 0xFFFFA00000000000ULL
 #define KHEAP_VIRT_BASE  0xFFFFB00000000000ULL
 #define KHEAP_MAX_SIZE   (64ULL * 1024ULL * 1024ULL)
@@ -25,10 +28,21 @@
 #define PTE_USER         (1ULL << 2)
 #define PTE_PWT          (1ULL << 3)
 #define PTE_PCD          (1ULL << 4)
-#define PTE_PS           (1ULL << 7)
+#define PTE_PS           (1ULL << 7) /* Bit 7 on 2 MiB PDE / 1 GiB PDPTE */
+#define PTE_PAT          (1ULL << 7) /* Bit 7 on 4 KiB leaf PTE (indexes PAT[4..7]) */
 #define PTE_OWNED        (1ULL << 9) /* OS bit 9: frame owned by address space, freed on destroy */
 #define PTE_NX           (1ULL << 63)
 #define PTE_ADDR_MASK    0x000FFFFFFFFFF000ULL
+
+#define MSR_IA32_PAT       0x00000277u
+/* PAT[0]=WB(06), PAT[1]=WT(04), PAT[2]=UC-(07), PAT[3]=UC(00),
+ * PAT[4]=WC(01), PAT[5]=WC(01), PAT[6]=UC(00),  PAT[7]=UC(00). */
+#define MSR_IA32_PAT_VALUE 0x0000010100070406ULL
+
+typedef enum {
+    VMM_CACHE_UC = 0, /* Strongly Uncacheable: PAT[3] (PTE_PCD | PTE_PWT) */
+    VMM_CACHE_WC = 1  /* Write-Combining:      PAT[4] (PTE_PAT)           */
+} VmmCacheType;
 
 #define MM_MAX_REGIONS   128
 
@@ -58,6 +72,10 @@ uint64_t vmm_virt_to_phys(uintptr_t virt);
 uint64_t vmm_query_pte(uintptr_t virt);
 uint64_t vmm_hhdm_size(void);
 void    *vmm_phys_to_hhdm(uint64_t phys_addr);
+int      vmm_hhdm_range_mapped(uint64_t phys_addr, size_t len);
+void    *vmm_map_mmio(uint64_t phys, size_t size, VmmCacheType cache_type);
+int      vmm_pat_supported(void);
+uint64_t vmm_pat_msr_value(void);
 void     vmm_print_region_summary(void);
 
 /* Guarded thread stack allocator (16 KiB RW+NX stack with unmapped 4 KiB guard page below). */

@@ -187,6 +187,11 @@ static const char *mb2_type_name(uint32_t type) {
     }
 }
 
+/* Saved Multiboot2 regions copied during pmm_init() so vmm_init() maps
+ * strictly RAM (usable + ACPI reclaimable + ACPI NVS) into the HHDM. */
+static PhysMemRegion g_mm_regions[MM_MAX_REGIONS];
+static uint32_t      g_mm_region_count = 0;
+
 void pmm_init(const PhysMemRegion *regions, uint32_t count,
               uint64_t mb_phys, uint32_t mb_size) {
     g_pmm_bmp_phys   = 0;
@@ -196,6 +201,11 @@ void pmm_init(const PhysMemRegion *regions, uint32_t count,
     g_pmm_total_free = 0;
     g_pmm_total_ram  = 0;
     g_pmm_next_hint  = 256;
+
+    g_mm_region_count = (count > MM_MAX_REGIONS) ? MM_MAX_REGIONS : count;
+    for (uint32_t i = 0; i < g_mm_region_count; i++) {
+        g_mm_regions[i] = regions[i];
+    }
 
     uint64_t kstart = (uint64_t)(uintptr_t)_kernel_phys_start + g_kernel_phys_delta;
     uint64_t kend   = (uint64_t)(uintptr_t)_kernel_phys_end   + g_kernel_phys_delta;
@@ -406,10 +416,16 @@ uint64_t pmm_free_frames(void)  { return g_pmm_total_free; }
 uint64_t pmm_total_frames(void) { return g_pmm_total_ram; }
 uint64_t pmm_max_phys(void)     { return g_pmm_max_phys; }
 
-/* ---------------- 4-Level Paging (VMM) with NX & W^X ---------------- */
+/* ---------------- 4-Level Paging (VMM) with NX, W^X & PAT/MMIO ---------------- */
 static uint64_t        g_pml4_phys = 0;
 static VmmAddressSpace g_kernel_as = { 0, 1, 0 };
-static uint64_t        g_hhdm_mapped_size = 0;
+static uint64_t        g_hhdm_mapped_size  = 0; /* highest mapped HHDM physical end */
+static uint64_t        g_hhdm_mapped_bytes = 0; /* total RAM bytes mapped in HHDM */
+static PhysSpan        g_hhdm_spans[MM_MAX_REGIONS * 2];
+static uint32_t        g_hhdm_span_count   = 0;
+static uint64_t        g_mmio_next_off     = 0;
+static int             g_pat_supported     = 0;
+static uint64_t        g_pat_msr_val       = 0;
 static uintptr_t       g_guard_saved[8];
 static size_t          g_guard_saved_count = 0;
 static uintptr_t       g_lfb_virt_saved    = 0;
@@ -461,9 +477,45 @@ void mm_set_user_global_max_pages(uint64_t max_pages) {
 
 uint64_t vmm_hhdm_size(void) { return g_hhdm_mapped_size; }
 
+int vmm_pat_supported(void) { return g_pat_supported; }
+uint64_t vmm_pat_msr_value(void) { return g_pat_msr_val; }
+
+int vmm_hhdm_range_mapped(uint64_t phys_addr, size_t len) {
+    if (g_phys_map_offset == 0 || len == 0) return 0;
+    if ((uint64_t)len > UINT64_MAX - phys_addr) return 0;
+    uint64_t end = phys_addr + (uint64_t)len;
+    for (uint32_t i = 0; i < g_hhdm_span_count; i++) {
+        if (phys_addr >= g_hhdm_spans[i].start && end <= g_hhdm_spans[i].end) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void *vmm_phys_to_hhdm(uint64_t phys_addr) {
-    if (g_phys_map_offset == 0 || phys_addr >= g_hhdm_mapped_size) return NULL;
+    if (!vmm_hhdm_range_mapped(phys_addr, 1u)) return NULL;
     return (void *)(uintptr_t)(HHDM_VIRT_BASE + phys_addr);
+}
+
+static void vmm_program_pat(void) {
+    uint32_t a1 = 1u, b1 = 0, c1 = 0, d1 = 0;
+    __asm__ volatile("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));
+    if ((d1 & (1u << 16)) != 0u) {
+        uint64_t pat = MSR_IA32_PAT_VALUE;
+        uint32_t lo = (uint32_t)(pat & 0xFFFFFFFFULL);
+        uint32_t hi = (uint32_t)(pat >> 32);
+        __asm__ volatile("wrmsr" : : "c"(MSR_IA32_PAT), "a"(lo), "d"(hi) : "memory");
+        uint32_t rlo = 0, rhi = 0;
+        __asm__ volatile("rdmsr" : "=a"(rlo), "=d"(rhi) : "c"(MSR_IA32_PAT));
+        g_pat_msr_val   = ((uint64_t)rhi << 32) | rlo;
+        g_pat_supported = 1;
+        serial_printf("[VMM] IA32_PAT programmed: 0x%016llX (PAT[0]=WB PAT[3]=UC PAT[4]=WC)\n",
+                      (unsigned long long)g_pat_msr_val);
+    } else {
+        g_pat_supported = 0;
+        g_pat_msr_val   = 0;
+        serial_printf("[WARN] CPU lacks PAT (CPUID.01H:EDX[16]); MMIO WC requests will use UC.\n");
+    }
 }
 
 static inline int is_canonical_va(uint64_t v) {
@@ -554,7 +606,8 @@ void vmm_unmap_page(uintptr_t virt) {
     irq_restore(irq);
 }
 
-static uint64_t vmm_query_pte_in(uint64_t pml4_phys, uintptr_t virt) {
+static uint64_t vmm_query_pte_in_full(uint64_t pml4_phys, uintptr_t virt, int *out_is_4k) {
+    if (out_is_4k) *out_is_4k = 0;
     if (!pml4_phys) return 0;
     uint64_t v = (uint64_t)virt;
     if (!is_canonical_va(v)) return 0;
@@ -572,7 +625,53 @@ static uint64_t vmm_query_pte_in(uint64_t pml4_phys, uintptr_t virt) {
     if (!(pd[idx2] & PTE_PRESENT)) return 0;
     if (pd[idx2] & PTE_PS) return pd[idx2];
     uint64_t *pt = (uint64_t *)phys_to_virt(pd[idx2] & PTE_ADDR_MASK);
+    if (out_is_4k) *out_is_4k = 1;
     return pt[idx1];
+}
+
+static uint64_t vmm_query_pte_in(uint64_t pml4_phys, uintptr_t virt) {
+    return vmm_query_pte_in_full(pml4_phys, virt, NULL);
+}
+
+void *vmm_map_mmio(uint64_t phys, size_t size, VmmCacheType cache_type) {
+    if (size == 0 || size > MMIO_MAX_SINGLE) return NULL;
+    if (cache_type != VMM_CACHE_UC && cache_type != VMM_CACHE_WC) return NULL;
+    if (phys > PTE_ADDR_MASK || (uint64_t)size > UINT64_MAX - phys) return NULL;
+
+    uint64_t phys_base = phys & PAGE_MASK;
+    uint64_t off       = phys & (PAGE_SIZE - 1ULL);
+    if ((uint64_t)size > UINT64_MAX - off - PAGE_SIZE) return NULL;
+    uint64_t map_bytes = (off + (uint64_t)size + PAGE_SIZE - 1ULL) & PAGE_MASK;
+    if (map_bytes == 0 || phys_base + map_bytes - PAGE_SIZE > PTE_ADDR_MASK) return NULL;
+
+    /* Reserve virtual range plus 1 trailing unmapped guard page inside MMIO_VIRT_BASE. */
+    uint64_t alloc_bytes = map_bytes + PAGE_SIZE;
+    uintptr_t irq = irq_save();
+    if (alloc_bytes > MMIO_VIRT_SIZE || g_mmio_next_off > MMIO_VIRT_SIZE - alloc_bytes) {
+        irq_restore(irq);
+        return NULL;
+    }
+    uintptr_t va_base = (uintptr_t)(MMIO_VIRT_BASE + g_mmio_next_off);
+    g_mmio_next_off += alloc_bytes;
+    irq_restore(irq);
+
+    /* Never set PTE_USER; always RW+NX with explicit UC or PAT WC cache attribute. */
+    uint64_t cache_flags = (cache_type == VMM_CACHE_WC && g_pat_supported)
+                           ? PTE_PAT
+                           : (PTE_PCD | PTE_PWT);
+    uint64_t flags = PTE_WRITABLE | PTE_NX | cache_flags;
+
+    for (uint64_t pos = 0; pos < map_bytes; pos += PAGE_SIZE) {
+        if (vmm_map_page(va_base + (uintptr_t)pos, phys_base + pos, flags) != 0) {
+            for (uint64_t u = 0; u < pos; u += PAGE_SIZE) {
+                vmm_unmap_page(va_base + (uintptr_t)u);
+            }
+            return NULL;
+        }
+    }
+    /* Ensure trailing guard page is unmapped. */
+    vmm_unmap_page(va_base + (uintptr_t)map_bytes);
+    return (void *)(va_base + (uintptr_t)off);
 }
 
 uint64_t vmm_query_pte(uintptr_t virt) {
@@ -628,18 +727,27 @@ static void format_perm_str(uint64_t pte, char out[4]) {
 }
 
 static void log_region_perm(const char *label, uintptr_t va) {
-    uint64_t pte = vmm_query_pte(va);
+    int is_4k = 0;
+    uint64_t pte = vmm_query_pte_in_full(g_pml4_phys, va, &is_4k);
     char perm[4];
     format_perm_str(pte, perm);
     if (!(pte & PTE_PRESENT)) {
         serial_printf("  %s @ 0x%016llX  %s  (UNMAPPED)\n",
                       label, (unsigned long long)va, perm);
     } else {
+        const char *cache_str = "";
+        if (is_4k && (pte & PTE_PAT) && !(pte & (PTE_PCD | PTE_PWT))) {
+            cache_str = " PAT=WC";
+        } else if ((pte & (PTE_PCD | PTE_PWT)) == (PTE_PCD | PTE_PWT)) {
+            cache_str = " UC";
+        } else if (pte & PTE_PCD) {
+            cache_str = " PCD=1";
+        }
         serial_printf("  %s @ 0x%016llX  %s  (P=1 W=%u NX=%u%s)\n",
                       label, (unsigned long long)va, perm,
                       (unsigned)((pte >> 1) & 1u),
                       (unsigned)((pte >> 63) & 1u),
-                      (pte & PTE_PCD) ? " PCD=1" : "");
+                      cache_str);
     }
 }
 
@@ -1101,10 +1209,11 @@ void vmm_print_region_summary(void) {
     if (g_guard_saved_count > 4) log_region_perm("guard(IST4)  ", g_guard_saved[4]);
     log_region_perm("HHDM(ktext)  ", (uintptr_t)(HHDM_VIRT_BASE + txt_pa));
     log_region_perm("HHDM(krodata)", (uintptr_t)(HHDM_VIRT_BASE + ro_pa));
-    log_region_perm("HHDM(RAM)    ", (uintptr_t)HHDM_VIRT_BASE);
+    log_region_perm("HHDM(RAM)    ", (uintptr_t)(HHDM_VIRT_BASE + g_pmm_bmp_phys));
     if (g_hhdm_mapped_size > PMM_BOOT_IDENT_LIMIT) {
         log_region_perm("HHDM(>4GiB)  ", (uintptr_t)(HHDM_VIRT_BASE + PMM_BOOT_IDENT_LIMIT));
     }
+    log_region_perm("HHDM(LAPIC)  ", (uintptr_t)(HHDM_VIRT_BASE + 0xFEE00000ULL));
     if (g_lfb_virt_saved) {
         log_region_perm("LFB(MMIO)    ", g_lfb_virt_saved);
     }
@@ -1112,10 +1221,117 @@ void vmm_print_region_summary(void) {
     log_region_perm("PML4[0]      ", (uintptr_t)0);
 }
 
+/* Build sorted, non-overlapping HHDM spans covering ONLY usable RAM (type 1),
+ * ACPI reclaimable (type 3), and ACPI NVS (type 4), excluding whole pages
+ * marked Reserved (type 2) or Bad RAM (type 5) and all unlisted MMIO holes. */
+static void vmm_build_hhdm_spans(void) {
+    static PhysSpan raw[MM_MAX_REGIONS];
+    uint32_t n_raw = 0;
+
+    for (uint32_t i = 0; i < g_mm_region_count; i++) {
+        uint32_t ty = g_mm_regions[i].type;
+        if (ty != 1u && ty != 3u && ty != 4u) continue;
+        if (g_mm_regions[i].len == 0) continue;
+        uint64_t rs = g_mm_regions[i].addr;
+        uint64_t re = rs + g_mm_regions[i].len;
+        if (re < rs) re = ~0ULL;
+        if (rs >= PMM_MAX_SUPPORTED_PHYS) continue;
+        if (re > PMM_MAX_SUPPORTED_PHYS) re = PMM_MAX_SUPPORTED_PHYS;
+        uint64_t ps = rs & PAGE_MASK;
+        uint64_t pe = (re + PAGE_SIZE - 1ULL) & PAGE_MASK;
+        if (pe > PMM_MAX_SUPPORTED_PHYS) pe = PMM_MAX_SUPPORTED_PHYS;
+        if (pe <= ps) continue;
+        if (n_raw < MM_MAX_REGIONS) {
+            raw[n_raw].start = ps;
+            raw[n_raw].end   = pe;
+            n_raw++;
+        }
+    }
+
+    /* Sort by start address and merge overlapping/adjacent RAM/ACPI spans. */
+    for (uint32_t i = 1; i < n_raw; i++) {
+        PhysSpan cur = raw[i];
+        uint32_t j = i;
+        while (j > 0 && raw[j - 1].start > cur.start) {
+            raw[j] = raw[j - 1];
+            j--;
+        }
+        raw[j] = cur;
+    }
+
+    g_hhdm_span_count = 0;
+    for (uint32_t i = 0; i < n_raw; i++) {
+        if (g_hhdm_span_count > 0 && raw[i].start <= g_hhdm_spans[g_hhdm_span_count - 1].end) {
+            if (raw[i].end > g_hhdm_spans[g_hhdm_span_count - 1].end) {
+                g_hhdm_spans[g_hhdm_span_count - 1].end = raw[i].end;
+            }
+        } else {
+            g_hhdm_spans[g_hhdm_span_count++] = raw[i];
+        }
+    }
+
+    /* Carve out whole 4 KiB pages explicitly marked Reserved (type 2) or Bad RAM (type 5). */
+    for (uint32_t r = 0; r < g_mm_region_count; r++) {
+        uint32_t ty = g_mm_regions[r].type;
+        if ((ty != 2u && ty != 5u) || g_mm_regions[r].len == 0) continue;
+        uint64_t rs = g_mm_regions[r].addr;
+        uint64_t re = rs + g_mm_regions[r].len;
+        if (re < rs) re = ~0ULL;
+        if (rs >= PMM_MAX_SUPPORTED_PHYS) continue;
+        if (re > PMM_MAX_SUPPORTED_PHYS) re = PMM_MAX_SUPPORTED_PHYS;
+        uint64_t cs = (rs + PAGE_SIZE - 1ULL) & PAGE_MASK;
+        uint64_t ce = re & PAGE_MASK;
+        if (ce <= cs) continue;
+
+        uint32_t i = 0;
+        while (i < g_hhdm_span_count) {
+            uint64_t s = g_hhdm_spans[i].start;
+            uint64_t e = g_hhdm_spans[i].end;
+            if (ce <= s || cs >= e) {
+                i++;
+                continue;
+            }
+            if (cs <= s && ce >= e) {
+                /* Entire span covered by reserved range: remove it. */
+                for (uint32_t k = i + 1; k < g_hhdm_span_count; k++) {
+                    g_hhdm_spans[k - 1] = g_hhdm_spans[k];
+                }
+                g_hhdm_span_count--;
+            } else if (cs <= s) {
+                g_hhdm_spans[i].start = ce;
+                i++;
+            } else if (ce >= e) {
+                g_hhdm_spans[i].end = cs;
+                i++;
+            } else {
+                /* Split span [s, e) into [s, cs) and [ce, e). */
+                if (g_hhdm_span_count < (MM_MAX_REGIONS * 2)) {
+                    for (uint32_t k = g_hhdm_span_count; k > i + 1; k--) {
+                        g_hhdm_spans[k] = g_hhdm_spans[k - 1];
+                    }
+                    g_hhdm_spans[i].end       = cs;
+                    g_hhdm_spans[i + 1].start = ce;
+                    g_hhdm_spans[i + 1].end   = e;
+                    g_hhdm_span_count++;
+                    i += 2;
+                } else {
+                    g_hhdm_spans[i].end = cs;
+                    i++;
+                }
+            }
+        }
+    }
+}
+
 void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
               const uintptr_t *guard_pages, size_t guard_count,
               uintptr_t *out_lfb_virt) {
     g_phys_map_offset = 0; /* identity map from boot.S is active */
+    g_mmio_next_off   = 0;
+
+    /* Program IA32_PAT explicitly before building MMIO WC/UC mappings and switching CR3. */
+    vmm_program_pat();
+
     g_pml4_phys = alloc_zero_table();
 
     g_guard_saved_count = guard_count < 8 ? guard_count : 8;
@@ -1135,27 +1351,35 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
     uint64_t ro_phys_start  = kernel_va_to_pa(ro_start);
     uint64_t ro_phys_end    = kernel_va_to_pa(ro_end);
 
-    /* 1. Direct Physical Map (HHDM) at 0xFFFF880000000000 covering [0, hhdm_end),
-     *    where hhdm_end = max(4 GiB, align_up_2M(pmm_max_phys)), all NX.
-     *    Any 2 MiB chunk overlapping kernel .text or .rodata physical frames is split
-     *    to 4 KiB pages with kernel .text/.rodata mapped R+NX (no writable alias!). */
-    uint64_t hhdm_end = (g_pmm_max_phys + 0x1FFFFFULL) & ~0x1FFFFFULL;
-    if (hhdm_end < PMM_BOOT_IDENT_LIMIT) hhdm_end = PMM_BOOT_IDENT_LIMIT;
-    if (hhdm_end > PMM_MAX_SUPPORTED_PHYS) hhdm_end = PMM_MAX_SUPPORTED_PHYS;
-    g_hhdm_mapped_size = hhdm_end;
+    /* 1. Direct Physical Map (HHDM) at 0xFFFF880000000000 covering ONLY usable RAM,
+     *    ACPI reclaimable, and ACPI NVS spans (non-RAM MMIO holes remain unmapped!).
+     *    Aligned 2 MiB interior chunks use 2 MiB WB+NX pages; edges and kernel
+     *    .text/.rodata frames use 4 KiB pages with kernel code/rodata mapped R--. */
+    vmm_build_hhdm_spans();
+    g_hhdm_mapped_size  = 0;
+    g_hhdm_mapped_bytes = 0;
 
-    for (uint64_t pa = 0; pa < hhdm_end; pa += 0x200000ULL) {
-        uint64_t chunk_end = pa + 0x200000ULL;
-        int overlaps_ro = (pa < txt_phys_end && chunk_end > txt_phys_start) ||
-                          (pa < ro_phys_end  && chunk_end > ro_phys_start);
-        if (!overlaps_ro) {
-            vmm_map_2m((uintptr_t)(HHDM_VIRT_BASE + pa), pa, PTE_WRITABLE | PTE_NX);
-        } else {
-            for (uint64_t p = pa; p < chunk_end; p += PAGE_SIZE) {
+    for (uint32_t i = 0; i < g_hhdm_span_count; i++) {
+        uint64_t s = g_hhdm_spans[i].start;
+        uint64_t e = g_hhdm_spans[i].end;
+        if (e > g_hhdm_mapped_size) g_hhdm_mapped_size = e;
+        g_hhdm_mapped_bytes += (e - s);
+
+        uint64_t p = s;
+        while (p < e) {
+            int aligned_2m = ((p & 0x1FFFFFULL) == 0ULL) && ((e - p) >= 0x200000ULL);
+            int overlaps_ro = aligned_2m &&
+                              ((p < txt_phys_end && p + 0x200000ULL > txt_phys_start) ||
+                               (p < ro_phys_end  && p + 0x200000ULL > ro_phys_start));
+            if (aligned_2m && !overlaps_ro) {
+                vmm_map_2m((uintptr_t)(HHDM_VIRT_BASE + p), p, PTE_WRITABLE | PTE_NX);
+                p += 0x200000ULL;
+            } else {
                 int is_kcode_or_ro = (p >= txt_phys_start && p < txt_phys_end) ||
                                      (p >= ro_phys_start  && p < ro_phys_end);
                 uint64_t flags = is_kcode_or_ro ? PTE_NX : (PTE_WRITABLE | PTE_NX);
                 vmm_map_page((uintptr_t)(HHDM_VIRT_BASE + p), p, flags);
+                p += PAGE_SIZE;
             }
         }
     }
@@ -1180,18 +1404,16 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
         vmm_map_page(va, pa, flags);
     }
 
-    /* 3. Linear Framebuffer MMIO mapping at LFB_VIRT_BASE (RW+NX+WT/UC). */
+    /* 3. Linear Framebuffer mapped Write-Combining (PAT WC) through vmm_map_mmio(). */
     uintptr_t lfb_virt = 0;
     if (lfb_phys != 0 && lfb_size > 0) {
-        uint64_t base_aligned = lfb_phys & PAGE_MASK;
-        uint64_t off          = lfb_phys & (PAGE_SIZE - 1ULL);
-        uint64_t map_bytes    = (off + lfb_size + PAGE_SIZE - 1ULL) & PAGE_MASK;
-        for (uint64_t pos = 0; pos < map_bytes; pos += PAGE_SIZE) {
-            vmm_map_page((uintptr_t)(LFB_VIRT_BASE + pos),
-                         base_aligned + pos,
-                         PTE_WRITABLE | PTE_PWT | PTE_PCD | PTE_NX);
+        void *mapped = vmm_map_mmio(lfb_phys, (size_t)lfb_size, VMM_CACHE_WC);
+        if (!mapped) {
+            serial_printf("[VMM] FATAL: vmm_map_mmio failed for LFB phys=0x%llX size=%llu\n",
+                          (unsigned long long)lfb_phys, (unsigned long long)lfb_size);
+            for (;;) { cli(); hlt(); }
         }
-        lfb_virt = (uintptr_t)(LFB_VIRT_BASE + off);
+        lfb_virt = (uintptr_t)mapped;
     }
     g_lfb_virt_saved = lfb_virt;
 
@@ -1201,9 +1423,9 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
 
     /* 5. Pre-allocate top-level PDPTs for all kernel dynamic PML4 slots so that
      *    copying kernel PML4[256..511] into per-process address spaces automatically
-     *    shares all future heap growth, thread stacks, LFB, and NAPP64 mappings. */
+     *    shares all future heap growth, thread stacks, MMIO/LFB, and NAPP64 mappings. */
     vmm_ensure_kernel_pml4_slot((uintptr_t)HHDM_VIRT_BASE);
-    vmm_ensure_kernel_pml4_slot((uintptr_t)LFB_VIRT_BASE);
+    vmm_ensure_kernel_pml4_slot((uintptr_t)MMIO_VIRT_BASE);
     vmm_ensure_kernel_pml4_slot((uintptr_t)KSTACK_VIRT_BASE);
     vmm_ensure_kernel_pml4_slot((uintptr_t)KHEAP_VIRT_BASE);
     vmm_ensure_kernel_pml4_slot((uintptr_t)NAPP_VIRT_BASE);
@@ -1227,9 +1449,11 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
 
     serial_printf("[VMM] 4-level paging + W^X active (CR3=0x%llX, PML4[0] unmapped, %llu guard pages unmapped).\n",
                   (unsigned long long)g_pml4_phys, (unsigned long long)unmapped_guards);
-    serial_printf("[VMM] HHDM=%p (%llu MB mapped) LFB=%p KHEAP=%p (%u KB mapped).\n",
+    serial_printf("[VMM] HHDM=%p (%u RAM/ACPI spans, %llu MB mapped, top=0x%llX, MMIO holes unmapped) LFB=%p KHEAP=%p (%u KB mapped).\n",
                   (void *)(uintptr_t)HHDM_VIRT_BASE,
-                  (unsigned long long)(g_hhdm_mapped_size / (1024ULL * 1024ULL)),
+                  (unsigned)g_hhdm_span_count,
+                  (unsigned long long)(g_hhdm_mapped_bytes / (1024ULL * 1024ULL)),
+                  (unsigned long long)g_hhdm_mapped_size,
                   (void *)lfb_virt,
                   (void *)(uintptr_t)KHEAP_VIRT_BASE,
                   (unsigned)(init_heap / 1024u));
