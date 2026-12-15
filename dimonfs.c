@@ -60,6 +60,12 @@ static int dirty_get(uint32_t lba) {
     if (lba >= FS_MAX_SECTORS) return 0;
     return (g_dirty[lba >> 3] >> (lba & 7u)) & 1;
 }
+#ifdef DIMON_SELFTEST
+static volatile int g_dimonfs_write_yield_hook = 0;
+void dimonfs_set_write_yield_hook(int enable) {
+    g_dimonfs_write_yield_hook = enable ? 1 : 0;
+}
+#endif
 #endif
 
 /* Mark every sector touched by [p, p+n) of the cached image as dirty. */
@@ -400,6 +406,13 @@ static int dimonfs_write_locked(DimonDisk *dk, const char *path, const void *buf
         uint32_t chunk = len - done; if (chunk > f.cluster_bytes) chunk = f.cluster_bytes;
         { uint8_t *cp = cluster_ptr(&f, c); memcpy(cp, (const uint8_t *)buf + done, chunk); dirty_ptr(&f, cp, chunk); done += chunk; }
     }
+#if defined(BAREMETAL) && defined(DIMON_SELFTEST)
+    /* S0.8: Hold dimonfs_lock across a deliberate thread_yield() mid-write so concurrent
+     * Ring 3 ELF spawns deterministically contend on the lock without corrupting FAT/g_dirty. */
+    if (g_dimonfs_write_yield_hook) {
+        dimonfs_selftest_yield_hook();
+    }
+#endif
     wr16(e + 26, first); wr32(e + 28, len); dirty_ptr(&f, e, 32); return dimonfs_sync_locked(dk);
 }
 

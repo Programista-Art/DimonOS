@@ -1549,18 +1549,37 @@ static int    g_slice = 0;
 static uint32_t g_uptime_secs = 0;   /* advanced by the test worker */
 static uint64_t g_next_proc_gen = 0;
 static uint32_t g_user_proc_count = 0;
-static volatile int g_fs_lock = 0;
-static volatile uint64_t g_fs_lock_acquires = 0;
+/* Uniprocessor-only sleeping yield-lock for dimonfs serialization.
+ * Uses irq_save() as its atomicity primitive and MUST become a real SMP
+ * sleeping mutex backed by a spinlock in Milestone 1E-3 (APs never touch
+ * dimonfs in 1E-2). Tracks owner PID and checks for recursive acquire and
+ * non-owner unlock (panics in DIMON_SELFTEST builds, logs error in release). */
+static volatile int      g_fs_lock             = 0;
+static volatile int      g_fs_lock_owner       = -1;
+static volatile uint64_t g_fs_lock_acquires    = 0;
 static volatile uint64_t g_fs_lock_contentions = 0;
 
 void dimonfs_lock(void) {
+    int cur_pid = g_current ? g_current->pid : 0;
     for (;;) {
         uintptr_t fl = irq_save();
         if (!g_fs_lock) {
-            g_fs_lock = 1;
+            g_fs_lock       = 1;
+            g_fs_lock_owner = cur_pid;
             g_fs_lock_acquires++;
             irq_restore(fl);
             return;
+        }
+        if (g_fs_lock_owner == cur_pid) {
+            irq_restore(fl);
+#ifdef DIMON_SELFTEST
+            serial_printf("[PANIC] dimonfs_lock: recursive acquire detected by pid=%d\n", cur_pid);
+            serial_puts("System halted.\n");
+            for (;;) { cli(); hlt(); }
+#else
+            serial_printf("[ERROR] dimonfs_lock: recursive acquire by pid=%d\n", cur_pid);
+            return;
+#endif
         }
         g_fs_lock_contentions++;
         irq_restore(fl);
@@ -1569,10 +1588,33 @@ void dimonfs_lock(void) {
 }
 
 void dimonfs_unlock(void) {
+    int cur_pid = g_current ? g_current->pid : 0;
     uintptr_t fl = irq_save();
-    g_fs_lock = 0;
+    if (!g_fs_lock || g_fs_lock_owner != cur_pid) {
+        int owner = g_fs_lock_owner;
+        int locked = g_fs_lock;
+        irq_restore(fl);
+#ifdef DIMON_SELFTEST
+        serial_printf("[PANIC] dimonfs_unlock: non-owner unlock (locked=%d owner=%d cur=%d)\n",
+                      locked, owner, cur_pid);
+        serial_puts("System halted.\n");
+        for (;;) { cli(); hlt(); }
+#else
+        serial_printf("[ERROR] dimonfs_unlock: non-owner unlock (locked=%d owner=%d cur=%d)\n",
+                      locked, owner, cur_pid);
+        return;
+#endif
+    }
+    g_fs_lock_owner = -1;
+    g_fs_lock       = 0;
     irq_restore(fl);
 }
+
+#ifdef DIMON_SELFTEST
+void dimonfs_selftest_yield_hook(void) {
+    thread_yield();
+}
+#endif
 
 static void *kmalloc_irqsafe(size_t sz) {
     uintptr_t fl = irq_save();
@@ -4317,6 +4359,7 @@ static void selftest_step0(DimonSystem *vm) {
 
     uint64_t free_before = pmm_free_frames();
     uint64_t acq_before  = g_fs_lock_acquires;
+    uint64_t cont_before = g_fs_lock_contentions;
     DimonDisk *dk = (DimonDisk *)vm;
 
     static uint8_t tx0[700];
@@ -4328,9 +4371,14 @@ static void selftest_step0(DimonSystem *vm) {
         selftest_fail("step0", "dimonfs_mkdir /RACE failed");
     }
 
+    /* S0.8: Hold dimonfs_lock across a thread_yield() inside dimonfs_write_locked()
+     * so concurrent Ring 3 ELF spawns deterministically contend on the lock. */
+    dimonfs_set_write_yield_hook(1);
+
     int sp1 = process_spawn_elf_fs("/BIN/FSPAWNR.ELF", 0);
     int sp2 = process_spawn_elf_fs("/BIN/FSPAWNR.ELF", 0);
     if (sp1 <= 0 || sp2 <= 0) {
+        dimonfs_set_write_yield_hook(0);
         selftest_fail("step0", "failed to spawn /BIN/FSPAWNR.ELF workers");
     }
 
@@ -4390,6 +4438,7 @@ static void selftest_step0(DimonSystem *vm) {
     }
 
     selftest_wait_users("timeout waiting for step0 spawners to finish");
+    dimonfs_set_write_yield_hook(0);
 
     /* Final readback verification after all concurrent user processes exited. */
     uint32_t fsz = 0;
@@ -4415,14 +4464,18 @@ static void selftest_step0(DimonSystem *vm) {
                       (unsigned long long)free_before, (unsigned long long)pmm_free_frames());
         selftest_fail("step0", "frame leak after step0");
     }
-    uint64_t acq_delta = g_fs_lock_acquires - acq_before;
+    uint64_t acq_delta  = g_fs_lock_acquires - acq_before;
+    uint64_t cont_delta = g_fs_lock_contentions - cont_before;
     if (acq_delta < 100ULL) {
         selftest_fail("step0", "dimonfs_lock acquisition count unexpectedly low");
+    }
+    if (cont_delta == 0ULL) {
+        selftest_fail("step0", "S0.8: dimonfs_lock contentions == 0 (race hook did not trigger contention)");
     }
     serial_printf("[TEST] step0 PASS: rng=OK fs_race=OK writes=%u lock_acquires=%llu contentions=%llu leak=0 free_restored=%llu\n",
                   (unsigned)writes,
                   (unsigned long long)acq_delta,
-                  (unsigned long long)g_fs_lock_contentions,
+                  (unsigned long long)cont_delta,
                   (unsigned long long)free_before);
 }
 
