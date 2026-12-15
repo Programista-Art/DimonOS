@@ -414,7 +414,7 @@ static uintptr_t       g_guard_saved[8];
 static size_t          g_guard_saved_count = 0;
 static uintptr_t       g_lfb_virt_saved    = 0;
 
-#define VMM_USER_ALLOWED_FLAGS (PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_PWT | PTE_PCD | PTE_NX)
+#define VMM_USER_ALLOWED_FLAGS (PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_PWT | PTE_PCD | PTE_OWNED | PTE_NX)
 
 uint64_t vmm_hhdm_size(void) { return g_hhdm_mapped_size; }
 
@@ -941,9 +941,11 @@ int vmm_as_destroy(VmmAddressSpace *as) {
 
                 for (uint64_t i1 = 0; i1 < 512u; i1++) {
                     if (pt[i1] & PTE_PRESENT) {
-                        uint64_t leaf_pa = pt[i1] & PTE_ADDR_MASK;
+                        uint64_t leaf_pte = pt[i1];
                         pt[i1] = 0;
-                        pmm_free_frame(leaf_pa);
+                        if (leaf_pte & PTE_OWNED) {
+                            pmm_free_frame(leaf_pte & PTE_ADDR_MASK);
+                        }
                     }
                 }
                 pd[i2] = 0;

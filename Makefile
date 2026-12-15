@@ -61,7 +61,12 @@ build/apps/SNAKE.APP: apps/snake.c apps/napp.ld napp.h tools/mknapp.py
 
 apps: build/apps/SNAKE.APP
 
-dimon-disk.img: dimon-mkiso apps
+dimon-disk.img: | dimon-mkiso build/apps/SNAKE.APP
+	@if [ ! -f dimon-disk.img ]; then \
+		./dimon-mkiso -o dimon-disk.img build/apps/SNAKE.APP:SNAKE.APP; \
+	fi
+
+reset-disk: dimon-mkiso build/apps/SNAKE.APP
 	./dimon-mkiso -o dimon-disk.img build/apps/SNAKE.APP:SNAKE.APP --force
 
 # Backward-compatibility alias (historical name; this is a raw FAT16 image).
@@ -185,7 +190,8 @@ clean:
 help:
 	@echo "Targets:"
 	@echo "  make all               kernel ELF + mkiso host tool"
-	@echo "  make dimon-disk.img    raw FAT16 disk image with native SNAKE.APP"
+	@echo "  make dimon-disk.img    create raw FAT16 disk image if missing (preserves user files)"
+	@echo "  make reset-disk        recreate dimon-disk.img from scratch (--force)"
 	@echo "  make dimon.iso         alias for dimon-disk.img (backward compat)"
 	@echo "  make dimon-baremetal.iso  bootable GRUB ISO-9660"
 	@echo "  make qemu              boot in QEMU (VGA/VBE, PC speaker, serial)"
@@ -195,6 +201,6 @@ help:
 	@echo "  make data-disk-new     writable FAT16 data disk for persistence"
 	@echo "  make run-qemu-persistent  boot ISO + IDE data disk"
 
-.PHONY: all apps disk-new baremetal baremetal-iso qemu kill-qemu run-qemu-persistent \
+.PHONY: all apps disk-new reset-disk baremetal baremetal-iso qemu kill-qemu run-qemu-persistent \
         test test-mknapp regression regression-artifacts regression-qemu regression-selftest regression-mm1a regression-persistent regression-uefi \
         data-disk-new data-disk-new-force data-disk-list clean help

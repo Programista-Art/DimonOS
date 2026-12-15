@@ -532,6 +532,12 @@ static void parse_multiboot(uint32_t magic, uintptr_t mb_addr) {
                   (unsigned long long)link_base,
                   (unsigned long long)g_kernel_phys_delta,
                   g_mb2_load_base);
+    if (g_kernel_phys_delta != 0 && g_mb2_load_base == 0) {
+        serial_printf("[PANIC] Kernel relocated (delta=0x%llX) but Multiboot2 Tag 21 is missing!\n",
+                      (unsigned long long)g_kernel_phys_delta);
+        serial_puts("System halted.\n");
+        for (;;) { cli(); hlt(); }
+    }
     if (g_mb2_load_base != 0 && (uint64_t)g_mb2_load_base != actual_base) {
         serial_printf("[PANIC] Multiboot2 Tag 21 load_base_addr 0x%X != runtime base 0x%llX!\n",
                       g_mb2_load_base, (unsigned long long)actual_base);
@@ -1978,30 +1984,30 @@ static void selftest_vmm_as(void) {
     const uintptr_t va_rx = (uintptr_t)0x0000000040001000ULL;
     const uintptr_t va_hi = (uintptr_t)0x00007FFFFFFFE000ULL;
 
-    if (vmm_as_map_user_page(&asA, va_rw, pa_a, PTE_WRITABLE | PTE_NX) != 0)
+    if (vmm_as_map_user_page(&asA, va_rw, pa_a, PTE_WRITABLE | PTE_NX | PTE_OWNED) != 0)
         selftest_fail("vmm_as", "map va_rw in asA failed");
-    if (vmm_as_map_user_page(&asB, va_rw, pa_b, PTE_WRITABLE | PTE_NX) != 0)
+    if (vmm_as_map_user_page(&asB, va_rw, pa_b, PTE_WRITABLE | PTE_NX | PTE_OWNED) != 0)
         selftest_fail("vmm_as", "map va_rw in asB failed");
-    if (vmm_as_map_user_page(&asA, va_rx, pa_rx, 0) != 0)
+    if (vmm_as_map_user_page(&asA, va_rx, pa_rx, PTE_OWNED) != 0)
         selftest_fail("vmm_as", "map va_rx (R-X) in asA failed");
-    if (vmm_as_map_user_page(&asA, va_hi, pa_hi, PTE_NX) != 0)
+    if (vmm_as_map_user_page(&asA, va_hi, pa_hi, PTE_NX | PTE_OWNED) != 0)
         selftest_fail("vmm_as", "map va_hi (R--) in asA failed");
 
-    /* Verify hardware PTE bits for RW-, R-X, R--, isolation, and shared kernel half. */
+    /* Verify hardware PTE bits for RW-, R-X, R--, PTE_OWNED, isolation, and shared kernel half. */
     uint64_t pte_a  = vmm_as_query_pte(&asA, va_rw);
     uint64_t pte_rx = vmm_as_query_pte(&asA, va_rx);
     uint64_t pte_hi = vmm_as_query_pte(&asA, va_hi);
     if ((pte_a & PTE_ADDR_MASK) != pa_a || !(pte_a & PTE_PRESENT) || !(pte_a & PTE_USER) ||
-        !(pte_a & PTE_WRITABLE) || !(pte_a & PTE_NX)) {
+        !(pte_a & PTE_WRITABLE) || !(pte_a & PTE_NX) || !(pte_a & PTE_OWNED)) {
         selftest_fail("vmm_as", "va_rw PTE in asA has wrong flags/phys");
     }
     if ((pte_rx & PTE_ADDR_MASK) != pa_rx || !(pte_rx & PTE_PRESENT) || !(pte_rx & PTE_USER) ||
-        (pte_rx & PTE_WRITABLE) || (pte_rx & PTE_NX)) {
-        selftest_fail("vmm_as", "va_rx PTE in asA is not R-X user");
+        (pte_rx & PTE_WRITABLE) || (pte_rx & PTE_NX) || !(pte_rx & PTE_OWNED)) {
+        selftest_fail("vmm_as", "va_rx PTE in asA is not R-X owned user");
     }
     if ((pte_hi & PTE_ADDR_MASK) != pa_hi || !(pte_hi & PTE_PRESENT) || !(pte_hi & PTE_USER) ||
-        (pte_hi & PTE_WRITABLE) || !(pte_hi & PTE_NX)) {
-        selftest_fail("vmm_as", "va_hi PTE in asA is not R-- user");
+        (pte_hi & PTE_WRITABLE) || !(pte_hi & PTE_NX) || !(pte_hi & PTE_OWNED)) {
+        selftest_fail("vmm_as", "va_hi PTE in asA is not R-- owned user");
     }
     if (vmm_as_query_pte(&asB, va_rx) != 0 || vmm_as_query_pte(kas, va_rw) != 0) {
         selftest_fail("vmm_as", "user mapping leaked into sibling or kernel AS");
@@ -2121,7 +2127,68 @@ static void selftest_vmm_as(void) {
         selftest_fail("vmm_as", "asDyn destroy did not return exact 1 PML4 frame");
     }
 
-    serial_printf("[TEST] vmm_as PASS: isolation=OK dyn_share=OK neg_checks=%d leak=0 free_restored=%llu\n",
+    /* Phase 3: Frame ownership (PTE_OWNED) — map one frame into two address spaces and destroy both
+     * without double-freeing (both unowned+unowned and owned+unowned cases). */
+    uint64_t free_shared0 = pmm_free_frames();
+    uint64_t pa_shared = pmm_alloc_frame();
+    if (!pa_shared) selftest_fail("vmm_as", "alloc pa_shared failed");
+    VmmAddressSpace asS1, asS2;
+    if (vmm_as_create(&asS1) != 0 || vmm_as_create(&asS2) != 0) {
+        selftest_fail("vmm_as", "create asS1/asS2 failed");
+    }
+    const uintptr_t va_sh = (uintptr_t)0x0000000040010000ULL;
+    if (vmm_as_map_user_page(&asS1, va_sh, pa_shared, PTE_WRITABLE | PTE_NX) != 0 ||
+        vmm_as_map_user_page(&asS2, va_sh, pa_shared, PTE_WRITABLE | PTE_NX) != 0) {
+        selftest_fail("vmm_as", "map shared unowned frame failed");
+    }
+    if ((vmm_as_query_pte(&asS1, va_sh) & PTE_OWNED) != 0 ||
+        (vmm_as_query_pte(&asS2, va_sh) & PTE_OWNED) != 0) {
+        selftest_fail("vmm_as", "shared unowned PTE unexpectedly has PTE_OWNED set");
+    }
+    if (vmm_as_switch(&asS1) != 0) selftest_fail("vmm_as", "switch to asS1 failed");
+    *(volatile uint64_t *)va_sh = 0x5A5A12345678A5A5ULL;
+    if (vmm_as_switch(&asS2) != 0 || *(volatile uint64_t *)va_sh != 0x5A5A12345678A5A5ULL) {
+        selftest_fail("vmm_as", "shared frame data mismatch between asS1 and asS2");
+    }
+    if (vmm_as_switch(kas) != 0) selftest_fail("vmm_as", "switch to kas failed after shared test");
+    if (vmm_as_destroy(&asS1) != 0 || vmm_as_destroy(&asS2) != 0) {
+        selftest_fail("vmm_as", "destroy asS1/asS2 failed");
+    }
+    /* Both user page tables were freed, but pa_shared (unowned) must still remain allocated. */
+    if (pmm_free_frames() != free_shared0 - 1ULL) {
+        selftest_fail("vmm_as", "unowned shared frame was freed by vmm_as_destroy");
+    }
+    pmm_free_frame(pa_shared);
+    if (pmm_free_frames() != free_shared0) {
+        selftest_fail("vmm_as", "freeing shared frame once did not restore free count");
+    }
+
+    /* Mixed ownership: owned in asM1, unowned alias in asM2. */
+    uint64_t pa_mix = pmm_alloc_frame();
+    if (!pa_mix) selftest_fail("vmm_as", "alloc pa_mix failed");
+    VmmAddressSpace asM1, asM2;
+    if (vmm_as_create(&asM1) != 0 || vmm_as_create(&asM2) != 0) {
+        selftest_fail("vmm_as", "create asM1/asM2 failed");
+    }
+    if (vmm_as_map_user_page(&asM1, va_sh, pa_mix, PTE_WRITABLE | PTE_NX | PTE_OWNED) != 0 ||
+        vmm_as_map_user_page(&asM2, va_sh, pa_mix, PTE_WRITABLE | PTE_NX) != 0) {
+        selftest_fail("vmm_as", "map mixed-ownership frame failed");
+    }
+    if (vmm_as_switch(&asM1) != 0) selftest_fail("vmm_as", "switch to asM1 failed");
+    *(volatile uint64_t *)va_sh = 0xCAFEBABE11223344ULL;
+    if (vmm_as_switch(kas) != 0) selftest_fail("vmm_as", "switch to kas failed");
+    if (vmm_as_destroy(&asM2) != 0) selftest_fail("vmm_as", "destroy unowned alias asM2 failed");
+    if (vmm_as_switch(&asM1) != 0 || *(volatile uint64_t *)va_sh != 0xCAFEBABE11223344ULL) {
+        selftest_fail("vmm_as", "owned frame corrupted after destroying unowned alias");
+    }
+    if (vmm_as_switch(kas) != 0 || vmm_as_destroy(&asM1) != 0) {
+        selftest_fail("vmm_as", "destroy owner asM1 failed");
+    }
+    if (pmm_free_frames() != free_shared0) {
+        selftest_fail("vmm_as", "mixed-ownership destroy leaked or double-freed frames");
+    }
+
+    serial_printf("[TEST] vmm_as PASS: isolation=OK dyn_share=OK shared_own=OK neg_checks=%d leak=0 free_restored=%llu\n",
                   neg_ok, (unsigned long long)free_before);
 }
 #endif

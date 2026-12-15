@@ -210,10 +210,10 @@ def run_vmm_as_test(root, kernel_elf, grub_cfg, base_out):
     text = run_boot_and_shutdown(root, iso, out, "256M", "mm1a_vmm_as")
 
     phys, delta = verify_relocated(text, "mm1a_vmm_as")
-    assert "[TEST] vmm_as PASS: isolation=OK dyn_share=OK neg_checks=15 leak=0" in text, text
+    assert "[TEST] vmm_as PASS: isolation=OK dyn_share=OK shared_own=OK neg_checks=15 leak=0" in text, text
     print(
         f"PASS mm1a vmm_as (relocated phys=0x{phys:X} delta=0x{delta:X}, "
-        "isolation + dynamic kernel share + 15 negative checks + 0 leaks)"
+        "isolation + dynamic kernel share + shared frame ownership + 15 negative checks + 0 leaks)"
     )
 
 

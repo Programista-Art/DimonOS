@@ -55,6 +55,13 @@ gdt64_low:
     .quad 0x00CF92000000FFFF   # 0x10: 64-bit Kernel Data
 gdt64_low_end:
 
+boot_err_missing_tag21:
+    .asciz "\r\n[BOOT] FATAL: kernel relocated (EIP delta != 0) but Multiboot2 Tag 21 is missing!\r\nSystem halted.\r\n"
+boot_err_delta_mismatch:
+    .asciz "\r\n[BOOT] FATAL: Multiboot2 Tag 21 load_base_addr delta does not match runtime EIP delta!\r\nSystem halted.\r\n"
+boot_err_no_long_mode:
+    .asciz "\r\n[BOOT] FATAL: CPU does not support x86_64 Long Mode!\r\nSystem halted.\r\n"
+
 # Low-memory boot page tables and temporary boot stack
 .section .boot.bss, "aw", @nobits
 .align 4096
@@ -89,50 +96,79 @@ _start:
     mov %eax, %edi
     mov %ebx, %esi
 
-    xor %edx, %edx              # EDX = phys_delta (default 0 if not relocated)
+    xor %edx, %edx              # EDX = tag21_delta (default 0)
     cmp $0x36D76289, %edi
-    jne .Lmb2_reloc_done
+    jne .Lmb2_tag21_missing
     test %esi, %esi
-    jz .Lmb2_reloc_done
+    jz .Lmb2_tag21_missing
     mov (%esi), %ecx            # ECX = mb2 total_size
     cmp $16, %ecx
-    jb .Lmb2_reloc_done
+    jb .Lmb2_tag21_missing
     cmp $0x100000, %ecx
-    ja .Lmb2_reloc_done
-    lea (%esi,%ecx,1), %ebp     # EBP = mb2_end
+    ja .Lmb2_tag21_missing
+    mov %esi, %ebp
+    add %ecx, %ebp              # EBP = mb2_end
+    jc .Lmb2_tag21_missing      # 32-bit address overflow guard
     lea 8(%esi), %ebx           # EBX = first tag
 .Lmb2_tag_loop:
-    lea 8(%ebx), %eax
-    cmp %ebp, %eax
-    ja .Lmb2_reloc_done
-    mov (%ebx), %eax            # tag->type
-    mov 4(%ebx), %ecx           # tag->size
+    cmp %ebp, %ebx
+    jae .Lmb2_tag21_missing
+    mov %ebp, %eax
+    sub %ebx, %eax              # EAX = remaining bytes in MB2 structure
+    cmp $8, %eax
+    jb .Lmb2_tag21_missing
+    mov 4(%ebx), %ecx           # ECX = tag->size
     cmp $8, %ecx
-    jb .Lmb2_reloc_done
+    jb .Lmb2_tag21_missing
+    cmp %eax, %ecx              # Validate tag->size against end of MB2 structure
+    ja .Lmb2_tag21_missing
+    mov (%ebx), %eax            # EAX = tag->type
     test %eax, %eax             # MB2_TAG_END (0)
-    jz .Lmb2_reloc_done
+    jz .Lmb2_tag21_missing
     cmp $21, %eax               # MB2_TAG_LOAD_BASE_ADDR (21)
     jne .Lmb2_tag_next
-    cmp $12, %ecx
-    jb .Lmb2_reloc_done
-    mov 8(%ebx), %edx           # actual physical load base
+    cmp $12, %ecx               # Tag 21 requires >= 12 bytes (already <= remaining)
+    jb .Lmb2_tag21_missing
+    mov 8(%ebx), %edx           # actual physical load_base_addr
     sub $_kernel_phys_start, %edx
+    mov $1, %ebx                # EBX = 1 (Tag 21 found & validated)
     jmp .Lmb2_reloc_done
 .Lmb2_tag_next:
     add $7, %ecx
+    jc .Lmb2_tag21_missing
     and $~7, %ecx
-    jz .Lmb2_reloc_done
+    jz .Lmb2_tag21_missing
+    mov %ebp, %eax
+    sub %ebx, %eax              # remaining bytes
+    cmp %eax, %ecx
+    ja .Lmb2_tag21_missing
     add %ecx, %ebx
     jmp .Lmb2_tag_loop
+.Lmb2_tag21_missing:
+    xor %ebx, %ebx              # EBX = 0 (Tag 21 absent or invalid)
 .Lmb2_reloc_done:
 
-    # Point ESP at the relocated boot stack, then verify exact EIP delta.
+    # Point ESP at the relocated boot stack (bounded to < 2 GiB before probing EIP),
+    # then compute true runtime EIP delta and compare against Multiboot2 Tag 21.
     mov $boot_stack_top, %esp
+    cmp $0x7F000000, %edx
+    jae .Lskip_esp_delta
     add %edx, %esp
+.Lskip_esp_delta:
     call .Lget_eip
 .Lget_eip:
     pop %eax
-    sub $.Lget_eip, %eax
+    sub $.Lget_eip, %eax        # EAX = true runtime EIP delta
+
+    test %ebx, %ebx
+    jz .Lcheck_missing_tag21
+    cmp %edx, %eax
+    jne .Lboot_reloc_mismatch
+    jmp .Lreloc_verified
+.Lcheck_missing_tag21:
+    test %eax, %eax
+    jnz .Lboot_reloc_missing_tag21
+.Lreloc_verified:
     push %eax                   # 0(%esp) = verified runtime phys_delta
 
     # Verify CPUID extended leaf, Long Mode (EDX bit 29), and NX/XD (EDX bit 20)
@@ -258,10 +294,63 @@ _start:
     pushl %eax
     lret
 
+.Lboot_reloc_missing_tag21:
+    lea boot_err_missing_tag21(%eax), %esi
+    jmp .Lboot_fatal_com1
+
+.Lboot_reloc_mismatch:
+    lea boot_err_delta_mismatch(%eax), %esi
+    jmp .Lboot_fatal_com1
+
 no_long_mode:
+    mov (%esp), %eax
+    lea boot_err_no_long_mode(%eax), %esi
+
+.Lboot_fatal_com1:
+    # Minimal stack-free COM1 (0x3F8) init + print + halt in 32-bit mode
+    mov $0x3F9, %dx
+    xor %al, %al
+    out %al, %dx                # IER = 0
+    mov $0x3FB, %dx
+    mov $0x80, %al
+    out %al, %dx                # LCR = DLAB
+    mov $0x3F8, %dx
+    mov $0x03, %al
+    out %al, %dx                # DLL = 3 (38400 baud)
+    mov $0x3F9, %dx
+    xor %al, %al
+    out %al, %dx                # DLM = 0
+    mov $0x3FB, %dx
+    mov $0x03, %al
+    out %al, %dx                # LCR = 8N1
+    mov $0x3FA, %dx
+    mov $0xC7, %al
+    out %al, %dx                # FCR = FIFO enable
+    mov $0x3FC, %dx
+    mov $0x0B, %al
+    out %al, %dx                # MCR = DTR|RTS|OUT2
+.Lboot_puts_loop:
+    mov (%esi), %bl
+    test %bl, %bl
+    jz .Lboot_halt_forever
+    mov $50000, %ecx
+.Lboot_tx_wait:
+    mov $0x3FD, %dx
+    in %dx, %al
+    test $0x20, %al
+    jnz .Lboot_tx_send
+    dec %ecx
+    jnz .Lboot_tx_wait
+.Lboot_tx_send:
+    mov $0x3F8, %dx
+    mov %bl, %al
+    out %al, %dx
+    inc %esi
+    jmp .Lboot_puts_loop
+.Lboot_halt_forever:
     cli
     hlt
-    jmp no_long_mode
+    jmp .Lboot_halt_forever
 
 .code64
 long_mode_low:

@@ -26,6 +26,7 @@
 #define PTE_PWT          (1ULL << 3)
 #define PTE_PCD          (1ULL << 4)
 #define PTE_PS           (1ULL << 7)
+#define PTE_OWNED        (1ULL << 9) /* OS bit 9: frame owned by address space, freed on destroy */
 #define PTE_NX           (1ULL << 63)
 #define PTE_ADDR_MASK    0x000FFFFFFFFFF000ULL
 
@@ -73,10 +74,11 @@ void     vmm_napp_unload(void);
 
 /* Per-process address spaces: shared kernel half (PML4[256..511]), private user half (PML4[0..255]).
  * - vmm_as_map_user_page() strictly validates user VA range, alignment, allowed flags, W^X (rejects RWX),
- *   and refuses overwriting an already-mapped page.
+ *   and refuses overwriting an already-mapped page. Pass PTE_OWNED if the address space owns the frame;
+ *   omit PTE_OWNED for shared, borrowed, or MMIO frames.
  * - vmm_as_unmap_user_page() unmaps the leaf PTE and returns its physical frame in out_phys without freeing it.
- * - vmm_as_destroy() rejects the kernel address space and the currently active CR3; it frees all remaining
- *   mapped user leaf frames and all user PT/PD/PDPT/PML4 frames while leaving PML4[256..511] untouched. */
+ * - vmm_as_destroy() rejects the kernel address space and the currently active CR3; it frees only leaf frames
+ *   marked PTE_OWNED plus all user PT/PD/PDPT/PML4 frames while leaving PML4[256..511] untouched. */
 typedef struct {
     uint64_t pml4_phys;
     int      is_kernel;
