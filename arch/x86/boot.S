@@ -746,6 +746,9 @@ EX_TABLE_ENTRY .Lsyscall_iretq, .Lsyscall_iretq_fault
 .extern irq15_c_handler
 .extern lapic_timer_c_handler
 .extern lapic_spurious_c_handler
+.extern ipi_ping_c_handler
+.extern ipi_tlb_c_handler
+.extern ipi_resched_c_handler
 .extern default_pic_master_c_handler
 .extern default_pic_slave_c_handler
 .extern default_isr_c_handler
@@ -1018,6 +1021,9 @@ IRQ_STUB irq14_stub, irq14_c_handler
 IRQ_STUB irq15_stub, irq15_c_handler
 IRQ_STUB lapic_timer_stub, lapic_timer_c_handler
 IRQ_STUB lapic_spurious_stub, lapic_spurious_c_handler
+IRQ_STUB ipi_ping_stub, ipi_ping_c_handler
+IRQ_STUB ipi_tlb_stub, ipi_tlb_c_handler
+IRQ_STUB ipi_resched_stub, ipi_resched_c_handler
 IRQ_STUB default_pic_master_stub, default_pic_master_c_handler
 IRQ_STUB default_pic_slave_stub, default_pic_slave_c_handler
 IRQ_STUB default_isr_stub, default_isr_c_handler

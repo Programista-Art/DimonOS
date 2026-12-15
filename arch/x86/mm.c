@@ -35,6 +35,7 @@ static uint64_t g_pmm_max_frame   = 0;
 static uint64_t g_pmm_total_free  = 0;
 static uint64_t g_pmm_total_ram   = 0;
 static uint64_t g_pmm_next_hint   = 256; /* start searching at 1 MiB */
+static uint64_t g_ap_trampoline_phys = 0;
 
 /* Offset from physical address to kernel-accessible virtual address:
  * 0 before CR3 switches (boot identity map), HHDM_VIRT_BASE after. */
@@ -203,6 +204,7 @@ void pmm_init(const PhysMemRegion *regions, uint32_t count,
     g_pmm_total_free = 0;
     g_pmm_total_ram  = 0;
     g_pmm_next_hint  = 256;
+    g_ap_trampoline_phys = 0;
 
     g_mm_region_count = (count > MM_MAX_REGIONS) ? MM_MAX_REGIONS : count;
     for (uint32_t i = 0; i < g_mm_region_count; i++) {
@@ -329,13 +331,35 @@ void pmm_init(const PhysMemRegion *regions, uint32_t count,
         pmm_mark_range_used(rstart, rend);
     }
 
-    /* Reserve low 1 MiB (BIOS/IVT/EBDA/VGA), kernel image, Multiboot2 info, and PMM bitmap. */
-    pmm_mark_range_used(0, 0x100000ULL);
+    /* Reserve kernel image, Multiboot2 info, and PMM bitmap first. */
     pmm_mark_range_used(kstart, kend);
     if (mb_phys && mb_size) {
         pmm_mark_range_used(mb_phys, mb_end);
     }
     pmm_mark_range_used(g_pmm_bmp_phys, g_pmm_bmp_phys + g_pmm_bmp_bytes);
+
+    /* Reserve one verified usable 4 KiB page below 1 MiB (avoiding page 0 IVT/BDA
+     * and EBDA >= 0x9F000) for the real-mode AP SIPI trampoline, BEFORE marking
+     * all of [0, 1 MiB) permanently used so PMM never hands it out again. */
+    uint64_t tramp_max_f = (g_pmm_max_frame < 0x9Fu) ? g_pmm_max_frame : 0x9Fu;
+    for (uint64_t f = 8u; f < tramp_max_f; f++) {
+        if (!bmp_test(f)) {
+            g_ap_trampoline_phys = f * PAGE_SIZE;
+            break;
+        }
+    }
+    if (g_ap_trampoline_phys == 0ULL) {
+        uint64_t lo_max = (g_pmm_max_frame < 8u) ? g_pmm_max_frame : 8u;
+        for (uint64_t f = 1u; f < lo_max; f++) {
+            if (!bmp_test(f)) {
+                g_ap_trampoline_phys = f * PAGE_SIZE;
+                break;
+            }
+        }
+    }
+
+    /* Reserve all of low 1 MiB (BIOS/IVT/EBDA/VGA + permanently reserved AP trampoline). */
+    pmm_mark_range_used(0, 0x100000ULL);
 
     if (n_usable != n_merged) {
         serial_printf("[PMM] Merged %u usable Multiboot2 regions into %u contiguous range(s).\n",
@@ -352,7 +376,16 @@ void pmm_init(const PhysMemRegion *regions, uint32_t count,
                   (unsigned long long)g_pmm_total_free,
                   (unsigned long long)g_pmm_total_ram,
                   (unsigned long long)((g_pmm_total_free * PAGE_SIZE) / (1024ULL * 1024ULL)));
+    if (g_ap_trampoline_phys != 0ULL) {
+        serial_printf("[PMM] Reserved AP trampoline page @ phys 0x%llX (SIPI vector 0x%02X).\n",
+                      (unsigned long long)g_ap_trampoline_phys,
+                      (unsigned)(g_ap_trampoline_phys >> 12));
+    } else {
+        serial_printf("[WARN] PMM: no usable RAM page below 1 MiB for AP trampoline.\n");
+    }
 }
+
+uint64_t pmm_ap_trampoline_phys(void) { return g_ap_trampoline_phys; }
 
 uint64_t pmm_alloc_frame_range(uint64_t min_phys, uint64_t max_phys) {
     uintptr_t flags = irq_save();
@@ -1048,6 +1081,52 @@ void *vmm_alloc_guarded_stack(size_t stack_bytes, uintptr_t *out_guard_va) {
 
     if (out_guard_va) *out_guard_va = guard_va;
     return (void *)stack_base;
+}
+
+uint64_t vmm_create_trampoline_pml4(uint64_t tramp_phys) {
+    if (g_phys_map_offset == 0 || !g_pml4_phys) return 0;
+    if (tramp_phys < PAGE_SIZE || tramp_phys >= 0xA0000ULL) return 0;
+    if ((tramp_phys & (PAGE_SIZE - 1ULL)) != 0ULL) return 0;
+
+    /* Temporary PML4 MUST reside below 4 GiB because 32-bit trampoline loads CR3. */
+    uint64_t pml4_pa = pmm_alloc_frame_range(0x100000ULL, PMM_BOOT_IDENT_LIMIT);
+    uint64_t pdpt_pa = pmm_alloc_frame_range(0x100000ULL, PMM_BOOT_IDENT_LIMIT);
+    uint64_t pd_pa   = pmm_alloc_frame_range(0x100000ULL, PMM_BOOT_IDENT_LIMIT);
+    uint64_t pt_pa   = pmm_alloc_frame_range(0x100000ULL, PMM_BOOT_IDENT_LIMIT);
+    if (!pml4_pa || !pdpt_pa || !pd_pa || !pt_pa) {
+        if (pml4_pa) pmm_free_frame(pml4_pa);
+        if (pdpt_pa) pmm_free_frame(pdpt_pa);
+        if (pd_pa)   pmm_free_frame(pd_pa);
+        if (pt_pa)   pmm_free_frame(pt_pa);
+        return 0;
+    }
+
+    uint64_t *pml4 = (uint64_t *)phys_to_virt(pml4_pa);
+    uint64_t *pdpt = (uint64_t *)phys_to_virt(pdpt_pa);
+    uint64_t *pd   = (uint64_t *)phys_to_virt(pd_pa);
+    uint64_t *pt   = (uint64_t *)phys_to_virt(pt_pa);
+    memset(pml4, 0, PAGE_SIZE);
+    memset(pdpt, 0, PAGE_SIZE);
+    memset(pd,   0, PAGE_SIZE);
+    memset(pt,   0, PAGE_SIZE);
+
+    /* Share the higher half (PML4[256..511]) with the master kernel PML4. */
+    uintptr_t irq = irq_save();
+    const uint64_t *k_pml4 = (const uint64_t *)phys_to_virt(g_pml4_phys);
+    for (uint64_t i = 256u; i < 512u; i++) {
+        pml4[i] = k_pml4[i];
+    }
+    irq_restore(irq);
+
+    /* Identity-map ONLY the single 4 KiB trampoline page as R-X (P=1, W=0, NX=0).
+     * Master kernel PML4[0] is never touched and remains strictly unmapped. */
+    uint64_t pt_idx = (tramp_phys >> 12) & 0x1FFu;
+    pml4[0]    = pdpt_pa | PTE_PRESENT | PTE_WRITABLE;
+    pdpt[0]    = pd_pa   | PTE_PRESENT | PTE_WRITABLE;
+    pd[0]      = pt_pa   | PTE_PRESENT | PTE_WRITABLE;
+    pt[pt_idx] = (tramp_phys & PTE_ADDR_MASK) | PTE_PRESENT;
+
+    return pml4_pa;
 }
 
 /* ---------------- Dedicated W^X NAPP64 Region ----------------

@@ -11,6 +11,7 @@
 #include "apic.h"
 #include "spinlock.h"
 #include "percpu.h"
+#include "smp.h"
 #include "../../dimon64.h"
 #include "../../dimonfs.h"
 #include "../../kernel_runtime.h"
@@ -445,6 +446,10 @@ static int g_require_smep_smap = 1;
 #else
 static int g_require_smep_smap = 0;
 #endif
+
+const char *kernel_cmdline(void) {
+    return g_cmdline;
+}
 
 static int boot_cmdline_has(const char *tok) {
     size_t tlen = strlen(tok);
@@ -1183,6 +1188,9 @@ extern void irq14_stub(void);
 extern void irq15_stub(void);
 extern void lapic_timer_stub(void);
 extern void lapic_spurious_stub(void);
+extern void ipi_ping_stub(void);
+extern void ipi_tlb_stub(void);
+extern void ipi_resched_stub(void);
 extern void default_pic_master_stub(void);
 extern void default_pic_slave_stub(void);
 extern void default_isr_stub(void);
@@ -1324,6 +1332,9 @@ static void idt_init(void) {
     idt_set_gate(APIC_VEC_IRQ14_ATA0,  (uintptr_t)irq14_stub,          0x08, 0, 0x8E); /* IRQ14: Primary ATA */
     idt_set_gate(APIC_VEC_IRQ15_ATA1,  (uintptr_t)irq15_stub,          0x08, 0, 0x8E); /* IRQ15: Secondary ATA */
     idt_set_gate(APIC_VEC_LAPIC_TIMER, (uintptr_t)lapic_timer_stub,    0x08, 0, 0x8E); /* LAPIC Periodic Timer */
+    idt_set_gate(APIC_VEC_IPI_PING,    (uintptr_t)ipi_ping_stub,       0x08, 0, 0x8E); /* SMP IPI Ping */
+    idt_set_gate(APIC_VEC_IPI_TLB,     (uintptr_t)ipi_tlb_stub,        0x08, 0, 0x8E); /* SMP IPI TLB (reserved) */
+    idt_set_gate(APIC_VEC_IPI_RESCHED, (uintptr_t)ipi_resched_stub,    0x08, 0, 0x8E); /* SMP IPI Resched (reserved) */
     idt_set_gate(APIC_VEC_SPURIOUS,    (uintptr_t)lapic_spurious_stub, 0x08, 0, 0x8E); /* LAPIC Spurious (no EOI) */
 
     idt_load_shared();
@@ -5201,11 +5212,13 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
         serial_printf("[DimonOS] Hardware initialized (%s + IOAPIC, IDT, LAPIC Timer 1000Hz [%s], PS/2 Kbd, PS/2 Mouse 800x600).\n",
                       apic_is_x2apic() ? "x2APIC" : "xAPIC",
                       apic_timer_calib_source());
+        smp_init(acpi_get_info());
     } else {
         pic_unmask_legacy();
         pit_init();
         sti();
         serial_puts("[DimonOS] Hardware initialized (PIC fallback, IDT, PIT 1000Hz, PS/2 Kbd, PS/2 Mouse 800x600).\n");
+        smp_init(NULL);
     }
 
 #ifdef DIMON_SELFTEST

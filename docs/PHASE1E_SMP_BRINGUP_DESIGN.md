@@ -147,12 +147,11 @@ For each enabled non-BSP candidate (serialized one AP at a time by the BSP):
 2. BSP populates `ApTrampolineData` (storing `attempt_token` last with `__ATOMIC_RELEASE` + `mfence`).
 3. **INIT IPI (assert):** `delivery_mode = INIT (5)`, `level = Assert (1)`, `trigger = Level (1)` (`0x0000C500`).
 4. **Wait 10 ms** (`apic_delay_us(10000)`).
-5. **INIT de-assert (xAPIC compatibility):** `delivery_mode = INIT (5)`, `level = De-assert (0)`, `trigger = Level (1)` (`0x00008500`) in xAPIC mode (not required/omitted in x2APIC per Intel SDM).
-6. **1st SIPI:** `delivery_mode = StartUp (6)`, `vector = tramp_phys >> 12` (`0x00004600 | vector`).
-7. **Wait up to 200 us** polling `__atomic_load_n(&cpu->state, __ATOMIC_ACQUIRE)` (also checking `cpu->entered` flag set immediately on C entry so an already-booting AP is never restarted by a 2nd SIPI!).
-8. **Conditional 2nd SIPI:** Send the 2nd SIPI **only if** `cpu->entered == 0` and `cpu->state == CPU_STARTING`.
-9. **Overall timeout (100 ms after last SIPI):** Poll `__atomic_load_n(&cpu->state, __ATOMIC_ACQUIRE)` in 50 us calibrated steps until `CPU_ONLINE`, `CPU_FAILED`, or 100 ms elapses.
-10. **Cleanup & Late-AP Fence:**
+5. **1st SIPI:** `delivery_mode = StartUp (6)`, `vector = tramp_phys >> 12` (`0x00004600 | vector`).
+6. **Wait up to 200 us** polling `__atomic_load_n(&cpu->entered, __ATOMIC_ACQUIRE)`, `cpu->state`, and `tramp_data->attempt_token` so an already-booting AP is never restarted by a 2nd SIPI.
+7. **Conditional 2nd SIPI:** Send the 2nd SIPI **only if** `cpu->entered == 0`, `cpu->state == CPU_STARTING`, and `tramp_data->attempt_token != 0`.
+8. **Overall timeout (500 ms after last SIPI):** Poll `__atomic_load_n(&cpu->state, __ATOMIC_ACQUIRE)` in 100 us calibrated steps until `CPU_ONLINE`, `CPU_FAILED`, or 500 ms elapses (generous headroom for multi-vCPU TCG runners while still bounding dead APs to 0.5 s).
+9. **Cleanup & Late-AP Fence:**
     - Store `0` into `tramp_data->attempt_token` (`__ATOMIC_RELEASE`) and `cpu->expected_token` (`__ATOMIC_RELEASE`).
     - If `cpu->state != CPU_ONLINE`, transition `cpu->state` to `CPU_FAILED`, log `[SMP] AP cpu=%u apic_id=%u timed out (marked FAILED)`, and continue bringing up remaining APs (never panic).
 

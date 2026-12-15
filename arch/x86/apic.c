@@ -51,6 +51,13 @@ static uint64_t           g_hpet_mapped_phys  = 0;
 static uint32_t           g_hpet_period_fs    = 0;
 static int                g_hpet_is_64bit     = 0;
 static int                g_hpet_ready        = 0;
+static uint64_t           g_tsc_per_10ms      = 0;
+
+static inline uint64_t apic_rdtsc_serialized(void) {
+    uint32_t lo = 0, hi = 0;
+    __asm__ volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
 #ifdef DIMON_SELFTEST
 static int                g_apic_fault_inject = APIC_FAULT_NONE;
 void apic_set_fault_inject(int mode) { g_apic_fault_inject = mode; }
@@ -261,6 +268,7 @@ static uint32_t calibrate_lapic_via_hpet(const AcpiInfo *acpi) {
     lapic_write(LAPIC_REG_LVT_TIMER, LAPIC_LVT_MASKED | APIC_VEC_LAPIC_TIMER);
 
     uint64_t t_start = *(const volatile uint64_t *)(g_hpet_mmio + HPET_REG_MAIN_CNT);
+    uint64_t tsc_start = apic_rdtsc_serialized();
     lapic_write(LAPIC_REG_TMR_ICR, 0xFFFFFFFFu);
 
     uint64_t elapsed_hpet = 0;
@@ -273,10 +281,14 @@ static uint32_t calibrate_lapic_via_hpet(const AcpiInfo *acpi) {
         __asm__ volatile("pause");
     }
 
+    uint64_t tsc_end = apic_rdtsc_serialized();
     uint32_t ccr = lapic_read(LAPIC_REG_TMR_CCR);
     lapic_write(LAPIC_REG_TMR_ICR, 0u);
 
     if (elapsed_hpet < target_ticks || ccr == 0u || ccr >= 0xFFFFFFFFu) return 0u;
+    if (tsc_end > tsc_start) {
+        g_tsc_per_10ms = tsc_end - tsc_start;
+    }
     uint32_t lapic_elapsed = 0xFFFFFFFFu - ccr;
     return lapic_elapsed / 10u;
 }
@@ -297,6 +309,7 @@ static uint32_t calibrate_lapic_via_pit_ch2(void) {
 
     /* Rising edge on gate (bit 0) starts PIT channel 2 countdown. */
     outb(0x61, (uint8_t)((gate & 0xFCu) | 0x01u));
+    uint64_t tsc_start = apic_rdtsc_serialized();
     lapic_write(LAPIC_REG_TMR_ICR, 0xFFFFFFFFu);
 
     int done = 0;
@@ -308,11 +321,15 @@ static uint32_t calibrate_lapic_via_pit_ch2(void) {
         __asm__ volatile("pause");
     }
 
+    uint64_t tsc_end = apic_rdtsc_serialized();
     uint32_t ccr = lapic_read(LAPIC_REG_TMR_CCR);
     lapic_write(LAPIC_REG_TMR_ICR, 0u);
     outb(0x61, (uint8_t)(gate & 0xFCu)); /* Keep speaker muted */
 
     if (!done || ccr == 0u || ccr >= 0xFFFFFFFFu) return 0u;
+    if (tsc_end > tsc_start) {
+        g_tsc_per_10ms = tsc_end - tsc_start;
+    }
     uint32_t lapic_elapsed = 0xFFFFFFFFu - ccr;
     return lapic_elapsed / 10u;
 }
@@ -616,3 +633,196 @@ int         apic_is_active(void)          { return g_apic_active; }
 int         apic_is_x2apic(void)          { return g_lapic_x2apic; }
 uint32_t    apic_timer_ticks_per_ms(void) { return g_lapic_ticks_ms; }
 const char *apic_timer_calib_source(void) { return g_calib_source; }
+
+static void pit_ch2_delay_us_chunk(uint64_t us) {
+    /* 1,193,182 Hz PIT channel 2 hardware countdown (max ~50 ms per chunk). */
+    while (us > 0ULL) {
+        uint64_t step = (us > 10000ULL) ? 10000ULL : us;
+        uint64_t ticks64 = (step * 1193182ULL + 999999ULL) / 1000000ULL;
+        if (ticks64 < 2ULL) ticks64 = 2ULL;
+        if (ticks64 > 65535ULL) ticks64 = 65535ULL;
+        uint16_t ticks = (uint16_t)ticks64;
+
+        uint8_t gate = inb(0x61);
+        outb(0x61, (uint8_t)(gate & 0xFCu));
+        outb(0x43, 0xB0u);
+        outb(0x42, (uint8_t)(ticks & 0xFFu));
+        outb(0x42, (uint8_t)((ticks >> 8) & 0xFFu));
+        outb(0x61, (uint8_t)((gate & 0xFCu) | 0x01u));
+        while ((inb(0x61) & 0x20u) == 0u) {
+            __asm__ volatile("pause");
+        }
+        outb(0x61, (uint8_t)(gate & 0xFCu));
+        us -= step;
+    }
+}
+
+void apic_delay_us(uint64_t us) {
+    if (us == 0ULL) return;
+    if (g_hpet_ready && g_hpet_mmio && g_hpet_period_fs != 0u) {
+        while (us > 0ULL) {
+            /* Chunk at 100 ms to avoid 64-bit multiplication overflow and 32-bit HPET wrap. */
+            uint64_t step = (us > 100000ULL) ? 100000ULL : us;
+            uint64_t target = (step * 1000000000ULL) / (uint64_t)g_hpet_period_fs;
+            if (target == 0ULL) target = 1ULL;
+            uint64_t t0 = *(const volatile uint64_t *)(g_hpet_mmio + HPET_REG_MAIN_CNT);
+            for (;;) {
+                uint64_t t1 = *(const volatile uint64_t *)(g_hpet_mmio + HPET_REG_MAIN_CNT);
+                uint64_t elapsed = g_hpet_is_64bit
+                                   ? (t1 - t0)
+                                   : (uint64_t)(uint32_t)((uint32_t)t1 - (uint32_t)t0);
+                if (elapsed >= target) break;
+                __asm__ volatile("pause");
+            }
+            us -= step;
+        }
+        return;
+    }
+
+    if (g_tsc_per_10ms >= 10000ULL) {
+        while (us > 0ULL) {
+            uint64_t step = (us > 100000ULL) ? 100000ULL : us;
+            uint64_t target_tsc = (step * g_tsc_per_10ms) / 10000ULL;
+            if (target_tsc == 0ULL) target_tsc = 1ULL;
+            uint64_t t0 = apic_rdtsc_serialized();
+            uint32_t iters = 0;
+            while ((apic_rdtsc_serialized() - t0) < target_tsc) {
+                __asm__ volatile("pause");
+                if ((++iters & 63u) == 0u) io_wait();
+            }
+            us -= step;
+        }
+        return;
+    }
+
+    pit_ch2_delay_us_chunk(us);
+}
+
+int apic_init_ap(const AcpiInfo *acpi, uint32_t acpi_uid, uint32_t *out_apic_id) {
+    uint32_t a1 = 1u, b1 = 0, c1 = 0, d1 = 0;
+    __asm__ volatile("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));
+    if ((d1 & (1u << 9)) == 0u) return -1;
+
+    uint64_t apic_base = apic_rdmsr(MSR_IA32_APIC_BASE);
+    if (g_lapic_x2apic) {
+        if ((c1 & (1u << 21)) == 0u && !(apic_base & APIC_BASE_X2APIC)) {
+            return -1; /* AP lacks x2APIC while BSP operates in x2APIC mode */
+        }
+        if (!(apic_base & APIC_BASE_GLOBAL_EN) || !(apic_base & APIC_BASE_X2APIC)) {
+            apic_base |= (APIC_BASE_GLOBAL_EN | APIC_BASE_X2APIC);
+            apic_wrmsr(MSR_IA32_APIC_BASE, apic_base);
+        }
+    } else {
+        if (apic_base & APIC_BASE_X2APIC) {
+            return -1; /* Cannot revert firmware-enabled x2APIC back to xAPIC */
+        }
+        if (!(apic_base & APIC_BASE_GLOBAL_EN)) {
+            apic_base |= APIC_BASE_GLOBAL_EN;
+            apic_wrmsr(MSR_IA32_APIC_BASE, apic_base);
+        }
+        if (!g_lapic_mmio) return -1;
+    }
+
+    uint32_t my_id = lapic_id();
+    if (out_apic_id) *out_apic_id = my_id;
+
+    lapic_write(LAPIC_REG_TPR, 0u);
+    lapic_write(LAPIC_REG_SVR, LAPIC_SVR_ENABLE | APIC_VEC_SPURIOUS);
+    lapic_write(LAPIC_REG_ESR, 0u);
+    lapic_write(LAPIC_REG_ESR, 0u);
+
+    uint32_t ver     = lapic_read(LAPIC_REG_VER);
+    uint32_t max_lvt = (ver >> 16) & 0xFFu;
+    lapic_write(LAPIC_REG_LVT_TIMER, LAPIC_LVT_MASKED | APIC_VEC_LAPIC_TIMER);
+    lapic_write(LAPIC_REG_TMR_ICR, 0u);
+    lapic_write(LAPIC_REG_LVT_LINT0, LAPIC_LVT_MASKED);
+    lapic_write(LAPIC_REG_LVT_LINT1, LAPIC_LVT_MASKED);
+    if (max_lvt >= 3u) lapic_write(LAPIC_REG_LVT_ERROR, LAPIC_LVT_MASKED);
+    if (max_lvt >= 4u) lapic_write(LAPIC_REG_LVT_PERF,  LAPIC_LVT_MASKED);
+    if (max_lvt >= 5u) lapic_write(LAPIC_REG_LVT_THERM, LAPIC_LVT_MASKED);
+
+    /* Configure LINT1 as NMI according to MADT entries matching this AP's ACPI UID
+     * (or wildcard 0xFF / 0xFFFFFFFF); LINT0 stays strictly masked on APs. */
+    if (acpi) {
+        for (uint32_t i = 0; i < acpi->nmi_count; i++) {
+            const AcpiLapicNmiEntry *n = &acpi->nmis[i];
+            if (n->lint != 1u) continue;
+            int match = (n->is_x2apic && n->acpi_uid == 0xFFFFFFFFu) ||
+                        (!n->is_x2apic && n->acpi_uid == 0xFFu) ||
+                        (acpi_uid != 0xFFFFFFFFu && n->acpi_uid == acpi_uid);
+            if (!match) continue;
+            uint32_t lvt = LAPIC_LVT_NMI;
+            if ((n->flags & 0x3u) == 3u)        lvt |= LAPIC_LVT_POL_LOW;
+            if (((n->flags >> 2) & 0x3u) == 3u) lvt |= LAPIC_LVT_TRIG_LEVEL;
+            lapic_write(LAPIC_REG_LVT_LINT1, lvt);
+            break;
+        }
+    }
+
+    return 0;
+}
+
+#define LAPIC_ICR_DELIV_STATUS (1u << 12)
+
+static int lapic_icr_wait_idle(uint64_t timeout_us) {
+    if (g_lapic_x2apic) return 0;
+    if (!g_lapic_mmio) return -1;
+    if ((g_lapic_mmio[LAPIC_REG_ICR_LO >> 2] & LAPIC_ICR_DELIV_STATUS) == 0u) {
+        return 0;
+    }
+    uint64_t waited = 0;
+    while (waited < timeout_us) {
+        apic_delay_us(10u);
+        waited += 10u;
+        if ((g_lapic_mmio[LAPIC_REG_ICR_LO >> 2] & LAPIC_ICR_DELIV_STATUS) == 0u) {
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int lapic_send_icr(uint32_t dest_apic_id, uint32_t icr_lo, int is_shorthand) {
+    if (!g_apic_active) return -1;
+    if (g_lapic_x2apic) {
+        /* Intel SDM Vol 3A §10.12.9: serialize memory stores before non-serializing
+         * WRMSR to IA32_X2APIC_ICR (MSR 0x830). */
+        __asm__ volatile("mfence\n\tlfence" : : : "memory");
+        uint64_t icr = ((uint64_t)(is_shorthand ? 0u : dest_apic_id) << 32) | (uint64_t)icr_lo;
+        apic_wrmsr(apic_x2apic_msr_for_reg(LAPIC_REG_ICR_LO), icr);
+        return 0;
+    }
+    if (!g_lapic_mmio) return -1;
+    if (!is_shorthand && dest_apic_id > 255u) return -1;
+
+    uintptr_t fl = irq_save();
+    if (lapic_icr_wait_idle(50000u) != 0) {
+        irq_restore(fl);
+        return -1;
+    }
+    g_lapic_mmio[LAPIC_REG_ICR_HI >> 2] = is_shorthand ? 0u : ((dest_apic_id & 0xFFu) << 24);
+    g_lapic_mmio[LAPIC_REG_ICR_LO >> 2] = icr_lo;
+    (void)g_lapic_mmio[LAPIC_REG_ID >> 2];
+    int rc = lapic_icr_wait_idle(50000u);
+    irq_restore(fl);
+    return rc;
+}
+
+int apic_send_init_ipi(uint32_t apic_id) {
+    /* Delivery Mode = INIT (5), Level = Assert (1), Trigger = Level (1). */
+    return lapic_send_icr(apic_id, 0x0000C500u, 0);
+}
+
+int apic_send_sipi(uint32_t apic_id, uint8_t vector) {
+    /* Delivery Mode = StartUp (6), Level = Assert (1), Trigger = Edge (0). */
+    return lapic_send_icr(apic_id, 0x00004600u | (uint32_t)vector, 0);
+}
+
+int apic_send_ipi(uint32_t apic_id, uint8_t vector) {
+    /* Delivery Mode = Fixed (0), Level = Assert (1), Trigger = Edge (0). */
+    return lapic_send_icr(apic_id, 0x00004000u | (uint32_t)vector, 0);
+}
+
+int apic_send_ipi_all_but_self(uint8_t vector) {
+    /* Shorthand = All Excluding Self (3 << 18), Delivery = Fixed (0), Level = Assert. */
+    return lapic_send_icr(0u, (3u << 18) | 0x00004000u | (uint32_t)vector, 1);
+}
