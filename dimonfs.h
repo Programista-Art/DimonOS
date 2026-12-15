@@ -35,6 +35,10 @@ const char *dimonfs_error(int rc);
 #ifdef BAREMETAL
 void dimonfs_lock(void);
 void dimonfs_unlock(void);
+#ifdef DIMON_SELFTEST
+void dimonfs_set_write_yield_hook(int enable);
+void dimonfs_selftest_yield_hook(void);
+#endif
 #endif
 
 #endif

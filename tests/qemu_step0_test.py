@@ -211,7 +211,14 @@ def main():
     assert text.count("[FS-SPAWNR] PASS (waves=8)") == 2, text
     m = re.search(r"\[TEST\] step0 PASS: rng=OK fs_race=OK writes=(\d+) lock_acquires=(\d+) contentions=(\d+) leak=0", text)
     assert m, f"missing step0 PASS marker:\n{text}"
+    assert int(m.group(3)) > 0, f"[step0] expected contentions > 0, got {m.group(3)}"
     assert "Shutdown requested; final frame flushed." in text, text
+
+    rel_elf = root / "dimon-kernel.elf"
+    if rel_elf.exists():
+        nm = subprocess.run(["nm", str(rel_elf)], capture_output=True, text=True, check=True)
+        for sym in ("dimonfs_set_write_yield_hook", "dimonfs_selftest_yield_hook"):
+            assert sym not in nm.stdout, f"release ELF contains selftest symbol {sym}"
 
     print(
         f"PASS step0 (rng_erratum=OK, fs_race writes={m.group(1)} lock_acquires={m.group(2)} "

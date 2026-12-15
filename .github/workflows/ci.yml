@@ -40,7 +40,10 @@ jobs:
       - name: Run regression suite
         env:
           DIMON_QEMU_DEBUG: "1"
-        run: make regression REG_BUILD=/tmp/dr
+          DIMON_REQUIRE_X2APIC: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}
+        run: |
+          qemu-system-x86_64 --version
+          make regression REG_BUILD=/tmp/dr
 
       - name: Upload QEMU serial and debug logs on failure
         if: failure()

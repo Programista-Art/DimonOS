@@ -61,6 +61,7 @@ void     pmm_free_frame(uint64_t phys_addr);
 uint64_t pmm_free_frames(void);
 uint64_t pmm_total_frames(void);
 uint64_t pmm_max_phys(void);
+uint64_t pmm_ap_trampoline_phys(void);
 
 /* 4-level paging / virtual memory manager (with NX and W^X enforcement). */
 void     vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
@@ -73,14 +74,28 @@ uint64_t vmm_query_pte(uintptr_t virt);
 uint64_t vmm_hhdm_size(void);
 void    *vmm_phys_to_hhdm(uint64_t phys_addr);
 int      vmm_hhdm_range_mapped(uint64_t phys_addr, size_t len);
+int      vmm_phys_intersects_ram(uint64_t phys_addr, uint64_t len);
 void    *vmm_map_mmio(uint64_t phys, size_t size, VmmCacheType cache_type);
+int      vmm_unmap_mmio(void *va, size_t size);
 int      vmm_pat_supported(void);
 uint64_t vmm_pat_msr_value(void);
 void     vmm_print_region_summary(void);
+#ifdef DIMON_SELFTEST
+uint32_t vmm_hhdm_span_count(void);
+int      vmm_hhdm_get_span(uint32_t idx, uint64_t *out_start, uint64_t *out_end);
+#endif
 
 /* Guarded thread stack allocator (16 KiB RW+NX stack with unmapped 4 KiB guard page below). */
 void    *vmm_alloc_thread_stack(int slot, size_t stack_bytes);
 void     vmm_free_thread_stack(int slot);
+
+/* Permanent guarded stack allocator for AP kernel and IST stacks (RW+NX + 4 KiB guard below). */
+void    *vmm_alloc_guarded_stack(size_t stack_bytes, uintptr_t *out_guard_va);
+
+/* Create a separate temporary PML4 below 4 GiB for AP startup: identity-maps ONLY
+ * the single 4 KiB trampoline page (R-X) plus copies kernel PML4[256..511].
+ * Never modifies the master kernel PML4 (PML4[0] remains unmapped). */
+uint64_t vmm_create_trampoline_pml4(uint64_t tramp_phys);
 
 /* Paged kernel heap backend for kmalloc/kfree (RW+NX). */
 void    *vmm_heap_base(void);

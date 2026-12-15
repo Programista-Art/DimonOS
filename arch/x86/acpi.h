@@ -21,6 +21,7 @@
 #define ACPI_ERR_OVERLAP    -6
 #define ACPI_ERR_UNMAPPED   -7
 #define ACPI_ERR_NOT_FOUND  -8
+#define ACPI_ERR_OVERFLOW   -9
 
 typedef struct {
     uint8_t  revision;
@@ -66,6 +67,7 @@ typedef struct {
     uint64_t          lapic_phys;
     uint32_t          madt_flags; /* bit 0 = PCAT_COMPAT (dual 8259 PICs present) */
     uint32_t          cpu_count;
+    uint32_t          cpu_ignored;
     AcpiCpuEntry      cpus[ACPI_MAX_CPUS];
     uint32_t          ioapic_count;
     AcpiIoapicEntry   ioapics[ACPI_MAX_IOAPICS];
@@ -92,5 +94,10 @@ int acpi_init(const uint8_t *rsdp2, size_t rsdp2_len,
               const uint8_t *rsdp1, size_t rsdp1_len);
 
 const AcpiInfo *acpi_get_info(void);
+#ifdef DIMON_SELFTEST
+/* Test helper: attempts acpi_map_window(phys, len), immediately unmaps if temporary MMIO,
+ * and returns 0 if mapped or -1 if rejected. */
+int acpi_test_map_window(uint64_t phys, size_t len);
+#endif
 
 #endif /* DIMON_ARCH_X86_ACPI_H */

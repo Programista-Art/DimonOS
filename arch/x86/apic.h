@@ -11,6 +11,9 @@
 #define APIC_VEC_IRQ14_ATA0  0x2Eu
 #define APIC_VEC_IRQ15_ATA1  0x2Fu
 #define APIC_VEC_LAPIC_TIMER 0x30u
+#define APIC_VEC_IPI_PING    0xF0u
+#define APIC_VEC_IPI_TLB     0xF1u /* Reserved for 1E-3 TLB shootdown */
+#define APIC_VEC_IPI_RESCHED 0xF2u /* Reserved for 1E-3 reschedule */
 #define APIC_VEC_SPURIOUS    0xFFu
 
 /* Local APIC register offsets (xAPIC MMIO; x2APIC MSR = 0x800 + (reg >> 4)). */
@@ -20,6 +23,8 @@
 #define LAPIC_REG_EOI        0x0B0u
 #define LAPIC_REG_SVR        0x0F0u
 #define LAPIC_REG_ESR        0x280u
+#define LAPIC_REG_ICR_LO     0x300u
+#define LAPIC_REG_ICR_HI     0x310u
 #define LAPIC_REG_LVT_TIMER  0x320u
 #define LAPIC_REG_LVT_THERM  0x330u
 #define LAPIC_REG_LVT_PERF   0x340u
@@ -44,5 +49,28 @@ void     lapic_eoi(void);
 uint32_t apic_x2apic_msr_for_reg(uint32_t reg_offset);
 uint32_t apic_timer_ticks_per_ms(void);
 const char *apic_timer_calib_source(void);
+int      apic_validate_ioapic_ranges(const uint32_t *gsi_bases, const uint32_t *pins, uint32_t count);
+int      apic_validate_ioapic_dest(uint32_t dest_apic_id);
+
+/* Calibrated busy-wait delay using HPET (preferred) or PIT-calibrated TSC (no raw loops). */
+void     apic_delay_us(uint64_t us);
+
+/* Initialize an Application Processor's Local APIC (matching BSP xAPIC/x2APIC mode,
+ * SVR enabled, TPR=0, timer/error/perf/thermal/LINT0 masked, LINT1 NMI per MADT). */
+int      apic_init_ap(const AcpiInfo *acpi, uint32_t acpi_uid, uint32_t *out_apic_id);
+
+/* Intel MP INIT-SIPI-SIPI and Fixed IPI delivery (xAPIC MMIO and x2APIC MSR). */
+int      apic_send_init_ipi(uint32_t apic_id);
+int      apic_send_sipi(uint32_t apic_id, uint8_t vector);
+int      apic_send_ipi(uint32_t apic_id, uint8_t vector);
+int      apic_send_ipi_all_but_self(uint8_t vector);
+
+#ifdef DIMON_SELFTEST
+#define APIC_FAULT_NONE       0
+#define APIC_FAULT_IOAPIC_MAP 1
+#define APIC_FAULT_ROUTE      2
+#define APIC_FAULT_CALIB      3
+void     apic_set_fault_inject(int mode);
+#endif
 
 #endif /* DIMON_ARCH_X86_APIC_H */

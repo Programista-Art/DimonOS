@@ -9,6 +9,9 @@
 #include "fpu.h"
 #include "acpi.h"
 #include "apic.h"
+#include "spinlock.h"
+#include "percpu.h"
+#include "smp.h"
 #include "../../dimon64.h"
 #include "../../dimonfs.h"
 #include "../../kernel_runtime.h"
@@ -290,8 +293,13 @@ int snprintf(char *str, size_t size, const char *format, ...) {
     return rc;
 }
 
-/* --- Serial Output (COM1 0x3F8) for Debugging & Telemetry --- */
+/* --- Serial Output (COM1 0x3F8) for Debugging & Telemetry ---
+ * Minimal spinlock protects only the COM1 UART port so AP error/mismatch logs
+ * cannot interleave with BSP output. Never acquired in NMI context; fatal panic
+ * paths break the lock so crash diagnostics always print. */
 static int g_serial_init = 0;
+static SpinLock g_serial_lock = SPINLOCK_INIT;
+
 static void serial_init(void) {
     outb(0x3F9, 0x00);
     outb(0x3FB, 0x80);
@@ -303,18 +311,28 @@ static void serial_init(void) {
     g_serial_init = 1;
 }
 
-void baremetal_putchar(char c) {
+static void baremetal_putchar_unlocked(char c) {
     if (!g_serial_init) serial_init();
-    if (c == '\n') baremetal_putchar('\r');
+    if (c == '\n') baremetal_putchar_unlocked('\r');
     uint32_t timeout = 50000;
     while ((inb(0x3FD) & 0x20) == 0 && --timeout);
     if (timeout > 0) outb(0x3F8, (uint8_t)c);
 }
 
+void baremetal_putchar(char c) {
+    uintptr_t flags = spin_lock_irqsave(&g_serial_lock);
+    baremetal_putchar_unlocked(c);
+    spin_unlock_irqrestore(&g_serial_lock, flags);
+}
+
 static void serial_puts(const char *s) {
-    uintptr_t flags = irq_save();
-    while (*s) baremetal_putchar(*s++);
-    irq_restore(flags);
+    uintptr_t flags = spin_lock_irqsave(&g_serial_lock);
+    while (*s) baremetal_putchar_unlocked(*s++);
+    spin_unlock_irqrestore(&g_serial_lock, flags);
+}
+
+static void serial_force_unlock_for_panic(void) {
+    __atomic_store_n(&g_serial_lock.locked, 0u, __ATOMIC_RELEASE);
 }
 
 void serial_printf(const char *fmt, ...) __attribute__((used));
@@ -428,6 +446,10 @@ static int g_require_smep_smap = 1;
 #else
 static int g_require_smep_smap = 0;
 #endif
+
+const char *kernel_cmdline(void) {
+    return g_cmdline;
+}
 
 static int boot_cmdline_has(const char *tok) {
     size_t tlen = strlen(tok);
@@ -799,15 +821,30 @@ static inline void wrmsr(uint32_t msr, uint64_t val) {
     __asm__ volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi) : "memory");
 }
 
-typedef struct {
-    uint64_t kernel_rsp;  /* offset 0: current thread's kernel stack top */
-    uint64_t user_rsp;    /* offset 8: scratch user RSP saved on syscall entry */
-} CpuLocal;
+CpuLocal g_cpus[SMP_MAX_CPUS] __attribute__((aligned(64)));
+uint32_t g_cpu_count = 1u;
 
-_Static_assert(offsetof(CpuLocal, kernel_rsp) == 0, "CpuLocal.kernel_rsp must be at offset 0");
-_Static_assert(offsetof(CpuLocal, user_rsp) == 8, "CpuLocal.user_rsp must be at offset 8");
+CpuLocal *cpu_by_index(uint32_t idx) {
+    uint32_t n = __atomic_load_n(&g_cpu_count, __ATOMIC_ACQUIRE);
+    if (idx >= n || idx >= SMP_MAX_CPUS) return NULL;
+    return &g_cpus[idx];
+}
 
-static CpuLocal g_cpu0 __attribute__((aligned(64)));
+uint32_t cpu_count_total(void) {
+    return __atomic_load_n(&g_cpu_count, __ATOMIC_ACQUIRE);
+}
+
+uint32_t cpu_count_online(void) {
+    uint32_t n = __atomic_load_n(&g_cpu_count, __ATOMIC_ACQUIRE);
+    if (n > SMP_MAX_CPUS) n = SMP_MAX_CPUS;
+    uint32_t online = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (__atomic_load_n(&g_cpus[i].state, __ATOMIC_ACQUIRE) == CPU_ONLINE) {
+            online++;
+        }
+    }
+    return online;
+}
 
 struct ex_table_entry {
     uint64_t fault_rip;
@@ -1006,22 +1043,7 @@ int copy_to_user(void *user_dst, const void *src, size_t len) {
     return (rc == 0) ? 0 : -DIMON_EFAULT;
 }
 
-/* --- 64-bit TSS + IST Stacks (IST1=#DF, IST2=NMI, IST3=#DB, IST4=#MC) --- */
-struct tss64 {
-    uint32_t reserved0;
-    uint64_t rsp0;
-    uint64_t rsp1;
-    uint64_t rsp2;
-    uint64_t reserved1;
-    uint64_t ist[7];
-    uint64_t reserved2;
-    uint16_t reserved3;
-    uint16_t iomap_base;
-} __attribute__((packed));
-
-_Static_assert(sizeof(struct tss64) == 104, "tss64 must be 104 bytes");
-
-#define IST_STACK_SIZE 16384u
+/* --- Per-CPU 64-bit GDT/TSS + BSP IST Stacks (IST1=#DF, IST2=NMI, IST3=#DB, IST4=#MC) --- */
 struct guarded_ist_stack {
     uint8_t guard[4096];
     uint8_t stack[IST_STACK_SIZE];
@@ -1031,51 +1053,112 @@ static struct guarded_ist_stack g_ist1_df  __attribute__((aligned(4096)));
 static struct guarded_ist_stack g_ist2_nmi __attribute__((aligned(4096)));
 static struct guarded_ist_stack g_ist3_db  __attribute__((aligned(4096)));
 static struct guarded_ist_stack g_ist4_mc  __attribute__((aligned(4096)));
-static struct tss64 g_tss __attribute__((aligned(16)));
 
 struct gdt_ptr {
     uint16_t limit;
     uint64_t base;
 } __attribute__((packed));
 
-extern uint64_t gdt64_high[7];
-extern struct gdt_ptr gdt64_high_ptr;
 extern uint8_t kernel_stack_guard[];
 extern uint8_t kernel_stack_top[];
 
-static void tss_init(void) {
-    memset(&g_tss, 0, sizeof(g_tss));
-    g_tss.rsp0       = (uint64_t)(uintptr_t)kernel_stack_top;
-    g_tss.ist[0]     = (uint64_t)(uintptr_t)(g_ist1_df.stack  + sizeof(g_ist1_df.stack));  /* IST1: #DF */
-    g_tss.ist[1]     = (uint64_t)(uintptr_t)(g_ist2_nmi.stack + sizeof(g_ist2_nmi.stack)); /* IST2: NMI */
-    g_tss.ist[2]     = (uint64_t)(uintptr_t)(g_ist3_db.stack  + sizeof(g_ist3_db.stack));  /* IST3: #DB */
-    g_tss.ist[3]     = (uint64_t)(uintptr_t)(g_ist4_mc.stack  + sizeof(g_ist4_mc.stack));  /* IST4: #MC */
-    g_tss.iomap_base = (uint16_t)sizeof(struct tss64);
+void cpu_init_gdt_tss(CpuLocal *cpu, uint64_t kstack_top, uint64_t kstack_guard,
+                      const uint64_t ist_ends[4], const uint64_t ist_guards[4]) {
+    cpu->self         = cpu;
+    cpu->kernel_rsp   = kstack_top;
+    cpu->user_rsp     = 0;
+    cpu->kstack_top   = kstack_top;
+    cpu->kstack_guard = kstack_guard;
+    cpu->tss          = &cpu->tss_storage;
 
-    g_cpu0.kernel_rsp = g_tss.rsp0;
-    g_cpu0.user_rsp   = 0;
-    wrmsr(MSR_IA32_GS_BASE, (uint64_t)(uintptr_t)&g_cpu0);
-    wrmsr(MSR_IA32_KERNEL_GS_BASE, 0ULL);
+    memset(&cpu->tss_storage, 0, sizeof(cpu->tss_storage));
+    cpu->tss_storage.rsp0       = kstack_top;
+    cpu->tss_storage.iomap_base = (uint16_t)sizeof(struct tss64);
+    for (int k = 0; k < 4; k++) {
+        /* Reserve top 16 bytes of each IST stack for expected kernel CpuLocal *
+         * (read at 176(%rsp) by isr_paranoid_common_stub). */
+        uint64_t ist_top = (ist_ends[k] & ~0xFULL) - 16ULL;
+        uint64_t *meta = (uint64_t *)(uintptr_t)ist_top;
+        meta[0] = (uint64_t)(uintptr_t)cpu;
+        meta[1] = 0ULL;
+        cpu->ist_tops[k]        = ist_top;
+        cpu->ist_guards[k]      = ist_guards[k];
+        cpu->tss_storage.ist[k] = ist_top;
+    }
 
-    uint64_t base  = (uint64_t)(uintptr_t)&g_tss;
-    uint64_t limit = (uint64_t)(sizeof(struct tss64) - 1);
-    uint64_t desc_lo = (limit & 0xFFFFULL)
-                     | ((base & 0xFFFFFFULL) << 16)
-                     | (0x89ULL << 40)              /* P=1, DPL=0, S=0, Type=0x9 (64-bit TSS avail) */
-                     | (((limit >> 16) & 0xFULL) << 48)
-                     | (((base >> 24) & 0xFFULL) << 56);
-    uint64_t desc_hi = (base >> 32) & 0xFFFFFFFFULL;
+    cpu->gdt[0] = 0ULL;
+    cpu->gdt[1] = 0x00AF9A000000FFFFULL; /* 0x08: 64-bit Kernel Code (DPL=0, L=1) */
+    cpu->gdt[2] = 0x00CF92000000FFFFULL; /* 0x10: 64-bit Kernel Data (DPL=0) */
+    cpu->gdt[3] = 0x00CFF2000000FFFFULL; /* 0x18: User Data (0x1B, STAR+8) */
+    cpu->gdt[4] = 0x00AFFA000000FFFFULL; /* 0x20: 64-bit User Code (0x23, STAR+16) */
 
-    gdt64_high[5] = desc_lo;
-    gdt64_high[6] = desc_hi;
+    uint64_t base  = (uint64_t)(uintptr_t)&cpu->tss_storage;
+    uint64_t limit = (uint64_t)(sizeof(struct tss64) - 1u);
+    cpu->gdt[5] = (limit & 0xFFFFULL)
+                | ((base & 0xFFFFFFULL) << 16)
+                | (0x89ULL << 40)        /* P=1, DPL=0, S=0, Type=0x9 (64-bit TSS avail) */
+                | (((limit >> 16) & 0xFULL) << 48)
+                | (((base >> 24) & 0xFFULL) << 56);
+    cpu->gdt[6] = (base >> 32) & 0xFFFFFFFFULL;
+}
 
-    /* Reload higher-half GDTR so GDT (KCODE/KDATA/UDATA/UCODE/TSS) is active before ltr. */
-    __asm__ volatile("lgdt %0" : : "m"(gdt64_high_ptr) : "memory");
-    uint16_t tr_sel = 0x28;
+void cpu_load_gdt_tss_gs(CpuLocal *cpu) {
+    struct gdt_ptr gdtr;
+    gdtr.limit = (uint16_t)(sizeof(cpu->gdt) - 1u);
+    gdtr.base  = (uint64_t)(uintptr_t)cpu->gdt;
+    __asm__ volatile(
+        "lgdt %0\n\t"
+        "pushq $0x08\n\t"
+        "leaq 1f(%%rip), %%rax\n\t"
+        "pushq %%rax\n\t"
+        "lretq\n\t"
+        "1:\n\t"
+        "movw $0x10, %%ax\n\t"
+        "movw %%ax, %%ds\n\t"
+        "movw %%ax, %%es\n\t"
+        "movw %%ax, %%fs\n\t"
+        "movw %%ax, %%gs\n\t"
+        "movw %%ax, %%ss\n\t"
+        :
+        : "m"(gdtr)
+        : "rax", "memory"
+    );
+    uint16_t tr_sel = 0x28u;
     __asm__ volatile("ltr %0" : : "r"(tr_sel) : "memory");
+    /* Must write IA32_GS_BASE AFTER reloading %gs, since loading %gs zeroes GS_BASE. */
+    wrmsr(MSR_IA32_GS_BASE, (uint64_t)(uintptr_t)cpu);
+    wrmsr(MSR_IA32_KERNEL_GS_BASE, 0ULL);
+}
+
+static void tss_init(void) {
+    CpuLocal *bsp = &g_cpus[0];
+    memset(bsp, 0, sizeof(*bsp));
+    bsp->cpu_index = 0u;
+    bsp->is_bsp    = 1u;
+    bsp->state     = CPU_ONLINE;
+    g_cpu_count    = 1u;
+
+    uint64_t ist_ends[4] = {
+        (uint64_t)(uintptr_t)(g_ist1_df.stack  + sizeof(g_ist1_df.stack)),
+        (uint64_t)(uintptr_t)(g_ist2_nmi.stack + sizeof(g_ist2_nmi.stack)),
+        (uint64_t)(uintptr_t)(g_ist3_db.stack  + sizeof(g_ist3_db.stack)),
+        (uint64_t)(uintptr_t)(g_ist4_mc.stack  + sizeof(g_ist4_mc.stack))
+    };
+    uint64_t ist_guards[4] = {
+        (uint64_t)(uintptr_t)g_ist1_df.guard,
+        (uint64_t)(uintptr_t)g_ist2_nmi.guard,
+        (uint64_t)(uintptr_t)g_ist3_db.guard,
+        (uint64_t)(uintptr_t)g_ist4_mc.guard
+    };
+    cpu_init_gdt_tss(bsp,
+                     (uint64_t)(uintptr_t)kernel_stack_top,
+                     (uint64_t)(uintptr_t)kernel_stack_guard,
+                     ist_ends, ist_guards);
+    cpu_load_gdt_tss_gs(bsp);
+
     serial_printf("[DimonOS] 64-bit GDT & TSS loaded (TR=0x28, UDATA=0x1B, UCODE=0x23, IST1=#DF@%p, IST2=NMI@%p, IST3=#DB@%p, IST4=#MC@%p)\n",
-                  (void *)(uintptr_t)g_tss.ist[0], (void *)(uintptr_t)g_tss.ist[1],
-                  (void *)(uintptr_t)g_tss.ist[2], (void *)(uintptr_t)g_tss.ist[3]);
+                  (void *)(uintptr_t)bsp->tss->ist[0], (void *)(uintptr_t)bsp->tss->ist[1],
+                  (void *)(uintptr_t)bsp->tss->ist[2], (void *)(uintptr_t)bsp->tss->ist[3]);
 }
 
 /* --- IDT (64-bit Interrupt Descriptor Table) --- */
@@ -1105,6 +1188,9 @@ extern void irq14_stub(void);
 extern void irq15_stub(void);
 extern void lapic_timer_stub(void);
 extern void lapic_spurious_stub(void);
+extern void ipi_ping_stub(void);
+extern void ipi_tlb_stub(void);
+extern void ipi_resched_stub(void);
 extern void default_pic_master_stub(void);
 extern void default_pic_slave_stub(void);
 extern void default_isr_stub(void);
@@ -1208,6 +1294,13 @@ static void idt_set_gate(int num, uintptr_t base, uint16_t sel, uint8_t ist, uin
     g_idt[num].zero        = 0;
 }
 
+void idt_load_shared(void) {
+    struct idt_ptr ptr;
+    ptr.limit = (uint16_t)(sizeof(g_idt) - 1u);
+    ptr.base  = (uint64_t)(uintptr_t)&g_idt;
+    __asm__ volatile("lidt %0" : : "m"(ptr) : "memory");
+}
+
 static void idt_init(void) {
     tss_init();
 
@@ -1239,12 +1332,12 @@ static void idt_init(void) {
     idt_set_gate(APIC_VEC_IRQ14_ATA0,  (uintptr_t)irq14_stub,          0x08, 0, 0x8E); /* IRQ14: Primary ATA */
     idt_set_gate(APIC_VEC_IRQ15_ATA1,  (uintptr_t)irq15_stub,          0x08, 0, 0x8E); /* IRQ15: Secondary ATA */
     idt_set_gate(APIC_VEC_LAPIC_TIMER, (uintptr_t)lapic_timer_stub,    0x08, 0, 0x8E); /* LAPIC Periodic Timer */
+    idt_set_gate(APIC_VEC_IPI_PING,    (uintptr_t)ipi_ping_stub,       0x08, 0, 0x8E); /* SMP IPI Ping */
+    idt_set_gate(APIC_VEC_IPI_TLB,     (uintptr_t)ipi_tlb_stub,        0x08, 0, 0x8E); /* SMP IPI TLB (reserved) */
+    idt_set_gate(APIC_VEC_IPI_RESCHED, (uintptr_t)ipi_resched_stub,    0x08, 0, 0x8E); /* SMP IPI Resched (reserved) */
     idt_set_gate(APIC_VEC_SPURIOUS,    (uintptr_t)lapic_spurious_stub, 0x08, 0, 0x8E); /* LAPIC Spurious (no EOI) */
 
-    struct idt_ptr ptr;
-    ptr.limit = (uint16_t)(sizeof(g_idt) - 1);
-    ptr.base  = (uint64_t)(uintptr_t)&g_idt;
-    __asm__ volatile("lidt %0" : : "m"(ptr));
+    idt_load_shared();
     serial_puts("[DimonOS] 64-bit IDT loaded (256 gates, IST1=#DF, IST2=NMI, IST3=#DB, IST4=#MC).\n");
 }
 
@@ -1330,16 +1423,25 @@ static uint64_t ex_table_lookup(uint64_t fault_rip) {
     return 0;
 }
 
-/* NOTE (pre-SMP invariant): C code on exception and interrupt paths MUST NEVER
- * access %gs directly (IST handlers like NMI/#DB/#MC/#DF may preempt Ring 0
- * around syscall/sysret swapgs). */
+/* Paranoid IST vectors (#DB=1, NMI=2, #DF=8, #MC=18) enter via
+ * isr_paranoid_common_stub, which validates IA32_GS_BASE against the per-CPU
+ * pointer stored at the top of the IST stack before calling here. */
 void exception_c_handler(struct isr_frame *f) {
     /* NMI (vector 2) is an asynchronous kernel event: never log or touch UART/locks
      * in NMI context, never trigger a fixup, never kill a user process, and never panic.
-     * Only record a snapshot, increment the counter, and resume cleanly. */
+     * Only update this CPU's lock-free per-CPU NMI counters and resume cleanly. */
     if (f->vector == 2ULL) {
-        g_nmi_last_rip = f->rip;
-        g_nmi_last_cs  = f->cs;
+        CpuLocal *cpu = this_cpu();
+        if (cpu && cpu->self == cpu) {
+            __atomic_store_n(&cpu->nmi_gs_ok, 1u, __ATOMIC_RELEASE);
+            cpu->nmi_last_rip = f->rip;
+            cpu->nmi_last_cs  = f->cs;
+            __atomic_add_fetch(&cpu->nmi_count, 1ULL, __ATOMIC_RELEASE);
+            if (cpu->is_bsp) {
+                g_nmi_last_rip = f->rip;
+                g_nmi_last_cs  = f->cs;
+            }
+        }
         __atomic_add_fetch(&g_nmi_count, 1ULL, __ATOMIC_RELEASE);
         return;
     }
@@ -1372,16 +1474,21 @@ void exception_c_handler(struct isr_frame *f) {
     }
 
     cli();
+    serial_force_unlock_for_panic();
     speaker_stop();
 
     uint64_t cr2 = 0, cr3 = 0;
     __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    CpuLocal *panic_cpu = this_cpu();
+    uint32_t panic_cpu_idx = (panic_cpu && panic_cpu->self == panic_cpu) ? panic_cpu->cpu_index : 0u;
+    uint32_t panic_apic_id = (panic_cpu && panic_cpu->self == panic_cpu) ? panic_cpu->apic_id   : 0u;
 
     const char *name = (f->vector < 32) ? g_exc_names[f->vector] : "Unknown Exception";
     serial_puts("\n=======================================================\n");
     serial_puts("  *** KERNEL PANIC: CPU EXCEPTION ***\n");
     serial_puts("=======================================================\n");
+    serial_printf("CPU    : index=%u apic_id=%u\n", panic_cpu_idx, panic_apic_id);
     serial_printf("Vector : %llu (%s)\n", (unsigned long long)f->vector, name);
     serial_printf("ErrCode: 0x%llX\n", (unsigned long long)f->err_code);
     serial_printf("RIP    : 0x%llX  CS: 0x%llX  RFLAGS: 0x%llX\n",
@@ -1549,18 +1656,37 @@ static int    g_slice = 0;
 static uint32_t g_uptime_secs = 0;   /* advanced by the test worker */
 static uint64_t g_next_proc_gen = 0;
 static uint32_t g_user_proc_count = 0;
-static volatile int g_fs_lock = 0;
-static volatile uint64_t g_fs_lock_acquires = 0;
+/* Uniprocessor-only sleeping yield-lock for dimonfs serialization.
+ * Uses irq_save() as its atomicity primitive and MUST become a real SMP
+ * sleeping mutex backed by a spinlock in Milestone 1E-3 (APs never touch
+ * dimonfs in 1E-2). Tracks owner PID and checks for recursive acquire and
+ * non-owner unlock (panics in DIMON_SELFTEST builds, logs error in release). */
+static volatile int      g_fs_lock             = 0;
+static volatile int      g_fs_lock_owner       = -1;
+static volatile uint64_t g_fs_lock_acquires    = 0;
 static volatile uint64_t g_fs_lock_contentions = 0;
 
 void dimonfs_lock(void) {
+    int cur_pid = g_current ? g_current->pid : 0;
     for (;;) {
         uintptr_t fl = irq_save();
         if (!g_fs_lock) {
-            g_fs_lock = 1;
+            g_fs_lock       = 1;
+            g_fs_lock_owner = cur_pid;
             g_fs_lock_acquires++;
             irq_restore(fl);
             return;
+        }
+        if (g_fs_lock_owner == cur_pid) {
+            irq_restore(fl);
+#ifdef DIMON_SELFTEST
+            serial_printf("[PANIC] dimonfs_lock: recursive acquire detected by pid=%d\n", cur_pid);
+            serial_puts("System halted.\n");
+            for (;;) { cli(); hlt(); }
+#else
+            serial_printf("[ERROR] dimonfs_lock: recursive acquire by pid=%d\n", cur_pid);
+            return;
+#endif
         }
         g_fs_lock_contentions++;
         irq_restore(fl);
@@ -1569,10 +1695,33 @@ void dimonfs_lock(void) {
 }
 
 void dimonfs_unlock(void) {
+    int cur_pid = g_current ? g_current->pid : 0;
     uintptr_t fl = irq_save();
-    g_fs_lock = 0;
+    if (!g_fs_lock || g_fs_lock_owner != cur_pid) {
+        int owner = g_fs_lock_owner;
+        int locked = g_fs_lock;
+        irq_restore(fl);
+#ifdef DIMON_SELFTEST
+        serial_printf("[PANIC] dimonfs_unlock: non-owner unlock (locked=%d owner=%d cur=%d)\n",
+                      locked, owner, cur_pid);
+        serial_puts("System halted.\n");
+        for (;;) { cli(); hlt(); }
+#else
+        serial_printf("[ERROR] dimonfs_unlock: non-owner unlock (locked=%d owner=%d cur=%d)\n",
+                      locked, owner, cur_pid);
+        return;
+#endif
+    }
+    g_fs_lock_owner = -1;
+    g_fs_lock       = 0;
     irq_restore(fl);
 }
+
+#ifdef DIMON_SELFTEST
+void dimonfs_selftest_yield_hook(void) {
+    thread_yield();
+}
+#endif
 
 static void *kmalloc_irqsafe(size_t sz) {
     uintptr_t fl = irq_save();
@@ -1703,8 +1852,10 @@ void thread_init(void) {
     g_threads[0].as = vmm_kernel_as();
     snprintf(g_threads[0].name, sizeof(g_threads[0].name), "desktop");
     g_current = &g_threads[0];
-    g_tss.rsp0 = g_threads[0].kstack_top;
-    g_cpu0.kernel_rsp = g_threads[0].kstack_top;
+    CpuLocal *bsp = this_cpu();
+    bsp->current_thread = g_current;
+    bsp->tss->rsp0      = g_threads[0].kstack_top;
+    bsp->kernel_rsp     = g_threads[0].kstack_top;
     g_slice = 0;
     irq_restore(flags);
 }
@@ -1869,8 +2020,10 @@ static void schedule_locked(void) {
 
     VmmAddressSpace *next_as = next->as ? next->as : vmm_kernel_as();
     uint64_t next_kstack = next->kstack_top ? next->kstack_top : (uint64_t)(uintptr_t)kernel_stack_top;
-    g_tss.rsp0 = next_kstack;
-    g_cpu0.kernel_rsp = next_kstack;
+    CpuLocal *cpu = this_cpu();
+    cpu->current_thread = next;
+    cpu->tss->rsp0      = next_kstack;
+    cpu->kernel_rsp     = next_kstack;
     if (next_as && next_as->pml4_phys && vmm_current_cr3() != next_as->pml4_phys) {
         vmm_as_switch(next_as);
     }
@@ -4317,6 +4470,7 @@ static void selftest_step0(DimonSystem *vm) {
 
     uint64_t free_before = pmm_free_frames();
     uint64_t acq_before  = g_fs_lock_acquires;
+    uint64_t cont_before = g_fs_lock_contentions;
     DimonDisk *dk = (DimonDisk *)vm;
 
     static uint8_t tx0[700];
@@ -4328,9 +4482,14 @@ static void selftest_step0(DimonSystem *vm) {
         selftest_fail("step0", "dimonfs_mkdir /RACE failed");
     }
 
+    /* S0.8: Hold dimonfs_lock across a thread_yield() inside dimonfs_write_locked()
+     * so concurrent Ring 3 ELF spawns deterministically contend on the lock. */
+    dimonfs_set_write_yield_hook(1);
+
     int sp1 = process_spawn_elf_fs("/BIN/FSPAWNR.ELF", 0);
     int sp2 = process_spawn_elf_fs("/BIN/FSPAWNR.ELF", 0);
     if (sp1 <= 0 || sp2 <= 0) {
+        dimonfs_set_write_yield_hook(0);
         selftest_fail("step0", "failed to spawn /BIN/FSPAWNR.ELF workers");
     }
 
@@ -4390,6 +4549,7 @@ static void selftest_step0(DimonSystem *vm) {
     }
 
     selftest_wait_users("timeout waiting for step0 spawners to finish");
+    dimonfs_set_write_yield_hook(0);
 
     /* Final readback verification after all concurrent user processes exited. */
     uint32_t fsz = 0;
@@ -4415,14 +4575,18 @@ static void selftest_step0(DimonSystem *vm) {
                       (unsigned long long)free_before, (unsigned long long)pmm_free_frames());
         selftest_fail("step0", "frame leak after step0");
     }
-    uint64_t acq_delta = g_fs_lock_acquires - acq_before;
+    uint64_t acq_delta  = g_fs_lock_acquires - acq_before;
+    uint64_t cont_delta = g_fs_lock_contentions - cont_before;
     if (acq_delta < 100ULL) {
         selftest_fail("step0", "dimonfs_lock acquisition count unexpectedly low");
+    }
+    if (cont_delta == 0ULL) {
+        selftest_fail("step0", "S0.8: dimonfs_lock contentions == 0 (race hook did not trigger contention)");
     }
     serial_printf("[TEST] step0 PASS: rng=OK fs_race=OK writes=%u lock_acquires=%llu contentions=%llu leak=0 free_restored=%llu\n",
                   (unsigned)writes,
                   (unsigned long long)acq_delta,
-                  (unsigned long long)g_fs_lock_contentions,
+                  (unsigned long long)cont_delta,
                   (unsigned long long)free_before);
 }
 
@@ -4496,6 +4660,71 @@ static void selftest_acpi_apic(void) {
         selftest_fail("acpi_apic", "vmm_map_mmio accepted invalid cache_type");
     neg_ok++;
 
+    /* S0.2: Hostile LAPIC/IOAPIC/HPET addresses pointing into usable RAM must be rejected. */
+    uint64_t ram_frame = pmm_alloc_frame();
+    if (!ram_frame) selftest_fail("acpi_apic", "pmm_alloc_frame failed for S0.2 test");
+    if (vmm_map_mmio(ram_frame, PAGE_SIZE, VMM_CACHE_UC) != NULL)
+        selftest_fail("acpi_apic", "S0.2: vmm_map_mmio accepted usable RAM");
+    neg_ok++;
+    if (vmm_map_mmio(ram_frame, PAGE_SIZE, VMM_CACHE_WC) != NULL)
+        selftest_fail("acpi_apic", "S0.2: vmm_map_mmio WC accepted usable RAM");
+    neg_ok++;
+    if (vmm_map_mmio(0x00100000ULL, PAGE_SIZE, VMM_CACHE_UC) != NULL)
+        selftest_fail("acpi_apic", "S0.2: vmm_map_mmio accepted low usable RAM 0x100000");
+    neg_ok++;
+
+    /* Crafted MADT with LAPIC pointing into usable RAM -> rejected. */
+    memset(buf, 0, 96u);
+    memcpy(buf, "APIC", 4u);
+    st_wr32(buf + 4, 56u);
+    st_wr32(buf + 36, (uint32_t)ram_frame);
+    buf[44] = 1u; buf[45] = 12u; st_wr32(buf + 48, 0xFEC00000u); st_wr32(buf + 52, 0u);
+    st_fix_csum(buf, 56u, 9u);
+    if (acpi_parse_madt(buf, 56u, &parsed) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "S0.2: MADT LAPIC pointing into usable RAM not rejected");
+    neg_ok++;
+
+    /* Crafted MADT with IOAPIC pointing into usable RAM -> rejected. */
+    st_wr32(buf + 36, 0xFEE00000u);
+    st_wr32(buf + 48, (uint32_t)ram_frame);
+    st_fix_csum(buf, 56u, 9u);
+    if (acpi_parse_madt(buf, 56u, &parsed) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "S0.2: MADT IOAPIC pointing into usable RAM not rejected");
+    neg_ok++;
+
+    /* Crafted HPET pointing into usable RAM -> rejected. */
+    memset(buf, 0, 64u);
+    memcpy(buf, "HPET", 4u);
+    st_wr32(buf + 4, 56u);
+    buf[40] = 0u;
+    st_wr64(buf + 44, ram_frame);
+    st_fix_csum(buf, 56u, 9u);
+    if (acpi_parse_hpet(buf, 56u, &parsed) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "S0.2: HPET pointing into usable RAM not rejected");
+    neg_ok++;
+    pmm_free_frame(ram_frame);
+
+    /* S0.2: Table straddling a real RAM/Reserved boundary must be rejected by acpi_map_window & vmm_map_mmio. */
+    int straddle_tested = 0;
+    uint32_t n_spans = vmm_hhdm_span_count();
+    for (uint32_t i = 0; i < n_spans; i++) {
+        uint64_t sp_s = 0, sp_e = 0;
+        if (vmm_hhdm_get_span(i, &sp_s, &sp_e) == 0 && sp_e > sp_s + 64ULL) {
+            if (!vmm_hhdm_range_mapped(sp_e, 64u)) {
+                uint64_t straddle_pa = sp_e - 16ULL;
+                if (acpi_test_map_window(straddle_pa, 64u) == 0)
+                    selftest_fail("acpi_apic", "S0.2: acpi_map_window accepted RAM/Reserved straddling range");
+                if (vmm_map_mmio(straddle_pa, 64u, VMM_CACHE_UC) != NULL)
+                    selftest_fail("acpi_apic", "S0.2: vmm_map_mmio accepted RAM/Reserved straddling range");
+                straddle_tested = 1;
+                neg_ok += 2u;
+                break;
+            }
+        }
+    }
+    if (!straddle_tested) selftest_fail("acpi_apic", "S0.2: could not locate RAM/Reserved boundary");
+
+    /* S0.3: vmm_map_mmio + vmm_unmap_mmio unmaps PTE, flushes TLB, and returns VA range for reuse. */
     void *test_mmio = vmm_map_mmio(0xFEE00000ULL, PAGE_SIZE, VMM_CACHE_UC);
     if (!test_mmio) selftest_fail("acpi_apic", "vmm_map_mmio UC test mapping failed");
     uintptr_t test_va = (uintptr_t)test_mmio;
@@ -4509,6 +4738,23 @@ static void selftest_acpi_apic(void) {
     }
     if (vmm_query_pte(test_va + PAGE_SIZE) != 0ULL) {
         selftest_fail("acpi_apic", "vmm_map_mmio trailing guard page is not unmapped");
+    }
+    if (vmm_unmap_mmio(test_mmio, PAGE_SIZE) != 0) {
+        selftest_fail("acpi_apic", "S0.3: vmm_unmap_mmio failed on valid mapping");
+    }
+    if (vmm_query_pte(test_va) != 0ULL) {
+        selftest_fail("acpi_apic", "S0.3: PTE still present after vmm_unmap_mmio");
+    }
+    if (vmm_unmap_mmio(test_mmio, PAGE_SIZE) == 0) {
+        selftest_fail("acpi_apic", "S0.3: double vmm_unmap_mmio unexpectedly succeeded");
+    }
+    neg_ok++;
+    void *reused_mmio = vmm_map_mmio(0xFEE00000ULL, PAGE_SIZE, VMM_CACHE_UC);
+    if (reused_mmio != test_mmio) {
+        selftest_fail("acpi_apic", "S0.3: unmapped MMIO VA slot was not returned to allocator");
+    }
+    if (vmm_unmap_mmio(reused_mmio, PAGE_SIZE) != 0) {
+        selftest_fail("acpi_apic", "S0.3: second vmm_unmap_mmio failed");
     }
 
     /* 2. Hostile crafted RSDP validation tests. */
@@ -4605,10 +4851,10 @@ static void selftest_acpi_apic(void) {
     neg_ok++;
     st_wr32(buf + 4, 52u);
     st_wr64(buf + 36, 0x00100000ULL);
-    st_wr64(buf + 44, 0x00100000ULL); /* duplicate child pointer */
+    st_wr64(buf + 44, 0x00100000ULL); /* S0.7: duplicate child pointer skipped with warning */
     st_fix_csum(buf, 52u, 9u);
-    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_ERR_OVERLAP)
-        selftest_fail("acpi_apic", "XSDT duplicate child table pointer not rejected");
+    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_OK || cnt != 1u || addrs[0] != 0x00100000ULL)
+        selftest_fail("acpi_apic", "S0.7: duplicate XSDT child pointer was not deduplicated cleanly");
     neg_ok++;
     st_wr64(buf + 44, 0ULL); /* null child pointer */
     st_fix_csum(buf, 52u, 9u);
@@ -4777,6 +5023,76 @@ static void selftest_acpi_apic(void) {
         selftest_fail("acpi_apic", "HPET non-memory GAS not rejected");
     neg_ok++;
 
+    /* 5b. S0.4 & S0.5 hostile IOAPIC/MADT limit and destination width checks. */
+    {
+        static uint8_t big_madt[1024];
+        /* MADT with ACPI_MAX_IOAPICS + 1 IOAPICs must return ACPI_ERR_OVERFLOW (never silently drop). */
+        memset(big_madt, 0, sizeof(big_madt));
+        memcpy(big_madt, "APIC", 4u);
+        st_wr32(big_madt + 36, 0xFEE00000u);
+        uint32_t moff = 44u;
+        for (uint32_t i = 0; i < ACPI_MAX_IOAPICS + 1u; i++) {
+            big_madt[moff + 0] = 1u;
+            big_madt[moff + 1] = 12u;
+            big_madt[moff + 2] = (uint8_t)i;
+            st_wr32(big_madt + moff + 4, 0xFEC00000u + i * 0x1000u);
+            st_wr32(big_madt + moff + 8, i * 24u);
+            moff += 12u;
+        }
+        st_wr32(big_madt + 4, moff);
+        st_fix_csum(big_madt, moff, 9u);
+        if (acpi_parse_madt(big_madt, moff, &parsed) != ACPI_ERR_OVERFLOW)
+            selftest_fail("acpi_apic", "S0.4: MADT with >ACPI_MAX_IOAPICS did not return ACPI_ERR_OVERFLOW");
+        neg_ok++;
+
+        /* MADT with ACPI_MAX_CPUS + 2 CPUs must cap at ACPI_MAX_CPUS and record cpu_ignored == 2. */
+        memset(big_madt, 0, sizeof(big_madt));
+        memcpy(big_madt, "APIC", 4u);
+        st_wr32(big_madt + 36, 0xFEE00000u);
+        moff = 44u;
+        big_madt[moff + 0] = 1u; big_madt[moff + 1] = 12u;
+        st_wr32(big_madt + moff + 4, 0xFEC00000u); st_wr32(big_madt + moff + 8, 0u);
+        moff += 12u;
+        for (uint32_t i = 0; i < ACPI_MAX_CPUS + 2u; i++) {
+            big_madt[moff + 0] = 0u;
+            big_madt[moff + 1] = 8u;
+            big_madt[moff + 2] = (uint8_t)i;
+            big_madt[moff + 3] = (uint8_t)i;
+            st_wr32(big_madt + moff + 4, 1u);
+            moff += 8u;
+        }
+        st_wr32(big_madt + 4, moff);
+        st_fix_csum(big_madt, moff, 9u);
+        memset(&parsed, 0, sizeof(parsed));
+        if (acpi_parse_madt(big_madt, moff, &parsed) != ACPI_OK ||
+            parsed.cpu_count != ACPI_MAX_CPUS || parsed.cpu_ignored != 2u)
+            selftest_fail("acpi_apic", "S0.4: MADT CPU cap/cpu_ignored count wrong");
+        neg_ok++;
+
+        /* S0.4: IOAPIC pins > 240 and overlapping GSI ranges must be rejected. */
+        uint32_t b_bad[2] = { 0u, 16u };
+        uint32_t p_bad[2] = { 24u, 24u };
+        if (apic_validate_ioapic_ranges(b_bad, p_bad, 2u) == 0)
+            selftest_fail("acpi_apic", "S0.4: overlapping IOAPIC GSI ranges not rejected");
+        neg_ok++;
+        uint32_t b_hi[1] = { 0u };
+        uint32_t p_hi[1] = { 241u };
+        if (apic_validate_ioapic_ranges(b_hi, p_hi, 1u) == 0)
+            selftest_fail("acpi_apic", "S0.4: IOAPIC pins > 240 not rejected");
+        neg_ok++;
+        uint32_t b_ok[2] = { 0u, 24u };
+        uint32_t p_ok[2] = { 24u, 24u };
+        if (apic_validate_ioapic_ranges(b_ok, p_ok, 2u) != 0)
+            selftest_fail("acpi_apic", "S0.4: valid disjoint IOAPIC GSI ranges rejected");
+
+        /* S0.5: IOAPIC destination APIC ID > 255 must be rejected. */
+        if (apic_validate_ioapic_dest(256u) == 0 || apic_validate_ioapic_dest(0x102u) == 0)
+            selftest_fail("acpi_apic", "S0.5: IOAPIC dest APIC ID > 255 not rejected");
+        if (apic_validate_ioapic_dest(0u) != 0 || apic_validate_ioapic_dest(255u) != 0)
+            selftest_fail("acpi_apic", "S0.5: valid 8-bit IOAPIC dest rejected");
+        neg_ok++;
+    }
+
     /* 6. x2APIC MSR mapping helper + live APIC/PIC/LAPIC-timer/scheduler checks. */
     if (apic_x2apic_msr_for_reg(LAPIC_REG_ID)        != 0x802u ||
         apic_x2apic_msr_for_reg(LAPIC_REG_EOI)       != 0x80Bu ||
@@ -4798,12 +5114,13 @@ static void selftest_acpi_apic(void) {
         selftest_fail("acpi_apic", "PIT IRQ0 unexpectedly fired in APIC mode");
     }
 
-    /* Prove LAPIC timer drives preemptive scheduling without cooperative yield. */
+    /* Prove LAPIC timer drives preemptive scheduling without cooperative yield.
+     * Sleep with hlt() between ticks so QEMU TCG timer delivery is never starved. */
     uint64_t t0 = g_lapic_timer_ticks;
     uint32_t w0 = g_threads[1].ticks;
-    for (uint64_t spin = 0; spin < 200000000ULL; spin++) {
+    for (uint32_t iter = 0; iter < 500u; iter++) {
         if (g_lapic_timer_ticks >= t0 + 50ULL && g_threads[1].ticks > w0) break;
-        __asm__ volatile("pause");
+        hlt();
     }
     uint64_t t_delta = g_lapic_timer_ticks - t0;
     uint32_t w_delta = g_threads[1].ticks - w0;
@@ -4824,6 +5141,426 @@ static void selftest_acpi_apic(void) {
                   (unsigned)apic_timer_ticks_per_ms(),
                   (unsigned long long)t_delta,
                   (unsigned)w_delta);
+}
+
+static void selftest_smp(void) {
+    if (!apic_is_active()) {
+        selftest_fail("smp", "APIC is not active");
+    }
+
+    CpuLocal *bsp = this_cpu();
+    if (!bsp || bsp != &g_cpus[0] || bsp->self != bsp || bsp->cpu_index != 0u) {
+        selftest_fail("smp", "BSP this_cpu() / self pointer mismatch");
+    }
+    if (__atomic_load_n(&bsp->state, __ATOMIC_ACQUIRE) != CPU_ONLINE) {
+        selftest_fail("smp", "BSP state is not CPU_ONLINE");
+    }
+    if (vmm_query_pte(0) != 0ULL) {
+        selftest_fail("smp", "kernel PML4[0] unexpectedly mapped after AP bringup");
+    }
+
+    uint32_t total  = cpu_count_total();
+    uint32_t online = cpu_count_online();
+    if (total == 0u || total > SMP_MAX_CPUS || online == 0u || online > total) {
+        selftest_fail("smp", "invalid cpu_count_total / cpu_count_online");
+    }
+    if (smp_failed_count() != 0u) {
+        selftest_fail("smp", "one or more APs marked CPU_FAILED");
+    }
+
+    /* 1. Verify distinct APIC IDs, self pointers, hardware parity, and disjoint guarded stacks. */
+    static uint64_t s_stk_lo[SMP_MAX_CPUS * 5u];
+    static uint64_t s_stk_hi[SMP_MAX_CPUS * 5u];
+    uint32_t stk_cnt = 0u;
+    uint32_t seen_online = 0u;
+
+    for (uint32_t i = 0; i < total; i++) {
+        CpuLocal *c = cpu_by_index(i);
+        if (!c || c != &g_cpus[i] || c->self != c || c->cpu_index != i) {
+            selftest_fail("smp", "cpu_by_index / self pointer mismatch");
+        }
+        for (uint32_t j = 0; j < i; j++) {
+            if (g_cpus[j].apic_id == c->apic_id) {
+                selftest_fail("smp", "duplicate APIC ID in live g_cpus table");
+            }
+        }
+        int32_t st = __atomic_load_n(&c->state, __ATOMIC_ACQUIRE);
+        if (st != CPU_ONLINE) continue;
+        seen_online++;
+
+        /* Verify guard pages unmapped and collect all 5 stacks (kstack + IST1..IST4). */
+        if (c->kstack_guard == 0ULL || vmm_query_pte((uintptr_t)c->kstack_guard) != 0ULL) {
+            selftest_fail("smp", "CPU kernel stack guard page is mapped or zero");
+        }
+        s_stk_lo[stk_cnt] = c->kstack_top - AP_KSTACK_SIZE;
+        s_stk_hi[stk_cnt] = c->kstack_top;
+        stk_cnt++;
+
+        for (int k = 0; k < 4; k++) {
+            if (c->ist_guards[k] == 0ULL || vmm_query_pte((uintptr_t)c->ist_guards[k]) != 0ULL) {
+                selftest_fail("smp", "CPU IST guard page is mapped or zero");
+            }
+            uint64_t end = c->ist_tops[k] + 16ULL;
+            uint64_t *meta = (uint64_t *)(uintptr_t)c->ist_tops[k];
+            if (meta[0] != (uint64_t)(uintptr_t)c) {
+                selftest_fail("smp", "CPU IST top CpuLocal * metadata mismatch");
+            }
+            s_stk_lo[stk_cnt] = end - IST_STACK_SIZE;
+            s_stk_hi[stk_cnt] = end;
+            stk_cnt++;
+        }
+
+        if (i == 0u) continue;
+        if (c->current_thread != NULL) {
+            selftest_fail("smp", "AP current_thread must be NULL in Milestone 1E-2");
+        }
+        if (c->snap_cr0   != bsp->snap_cr0   ||
+            c->snap_cr4   != bsp->snap_cr4   ||
+            c->snap_efer  != bsp->snap_efer  ||
+            c->snap_xcr0  != bsp->snap_xcr0  ||
+            c->snap_pat   != bsp->snap_pat   ||
+            c->snap_star  != bsp->snap_star  ||
+            c->snap_lstar != bsp->snap_lstar ||
+            c->snap_fmask != bsp->snap_fmask) {
+            serial_printf("[TEST] smp parity mismatch on cpu=%u: CR0=%llX/%llX CR4=%llX/%llX EFER=%llX/%llX XCR0=%llX/%llX PAT=%llX/%llX\n",
+                          (unsigned)i,
+                          (unsigned long long)c->snap_cr0,  (unsigned long long)bsp->snap_cr0,
+                          (unsigned long long)c->snap_cr4,  (unsigned long long)bsp->snap_cr4,
+                          (unsigned long long)c->snap_efer, (unsigned long long)bsp->snap_efer,
+                          (unsigned long long)c->snap_xcr0, (unsigned long long)bsp->snap_xcr0,
+                          (unsigned long long)c->snap_pat,  (unsigned long long)bsp->snap_pat);
+            selftest_fail("smp", "AP control-register/MSR parity mismatch vs BSP");
+        }
+    }
+    if (seen_online != online) {
+        selftest_fail("smp", "online CPU count mismatch");
+    }
+    for (uint32_t a = 0; a < stk_cnt; a++) {
+        for (uint32_t b = a + 1u; b < stk_cnt; b++) {
+            if (s_stk_lo[a] < s_stk_hi[b] && s_stk_lo[b] < s_stk_hi[a]) {
+                selftest_fail("smp", "overlapping kernel or IST stack across CPUs");
+            }
+        }
+    }
+
+    /* 2. Paranoid IST entry test in BOTH normal Ring 0 AND simulated syscall_entry swapgs window
+     *    (CS == 0x08 while IA32_GS_BASE == 0 and IA32_KERNEL_GS_BASE == &g_cpus[0]). */
+    {
+        uintptr_t fl = irq_save();
+        __atomic_store_n(&bsp->nmi_gs_ok, 0u, __ATOMIC_RELEASE);
+        uint64_t n0 = __atomic_load_n(&bsp->nmi_count, __ATOMIC_ACQUIRE);
+        __asm__ volatile("int $2" : : : "memory");
+        uint64_t n1 = __atomic_load_n(&bsp->nmi_count, __ATOMIC_ACQUIRE);
+        uint8_t  ok1 = __atomic_load_n(&bsp->nmi_gs_ok, __ATOMIC_ACQUIRE);
+        uint64_t gs1 = rdmsr(MSR_IA32_GS_BASE);
+        uint64_t kg1 = rdmsr(MSR_IA32_KERNEL_GS_BASE);
+
+        __atomic_store_n(&bsp->nmi_gs_ok, 0u, __ATOMIC_RELEASE);
+        __asm__ volatile("swapgs\n\tint $2\n\tswapgs" : : : "memory");
+        uint64_t n2 = __atomic_load_n(&bsp->nmi_count, __ATOMIC_ACQUIRE);
+        uint8_t  ok2 = __atomic_load_n(&bsp->nmi_gs_ok, __ATOMIC_ACQUIRE);
+        uint64_t gs2 = rdmsr(MSR_IA32_GS_BASE);
+        uint64_t kg2 = rdmsr(MSR_IA32_KERNEL_GS_BASE);
+        irq_restore(fl);
+        nmi_flush_log();
+
+        if (n1 != n0 + 1ULL || ok1 != 1u || gs1 != (uint64_t)(uintptr_t)bsp || kg1 != 0ULL) {
+            selftest_fail("smp", "paranoid IST2 entry failed in kernel mode");
+        }
+        if (n2 != n1 + 1ULL || ok2 != 1u || gs2 != (uint64_t)(uintptr_t)bsp || kg2 != 0ULL) {
+            selftest_fail("smp", "paranoid IST2 entry failed in swapgs window (CS=0x08, GS_BASE=0)");
+        }
+    }
+
+    /* 3. Bidirectional IPI ping-pong between BSP and every online AP, plus all-but-self broadcasts. */
+    const uint32_t ipi_rounds = 32u;
+    uint32_t total_pongs = 0u;
+    smp_set_ipi_pong_enabled(1);
+    for (uint32_t i = 1u; i < total; i++) {
+        CpuLocal *ap = &g_cpus[i];
+        if (__atomic_load_n(&ap->state, __ATOMIC_ACQUIRE) != CPU_ONLINE) continue;
+        for (uint32_t r = 0; r < ipi_rounds; r++) {
+            uint64_t ap_before  = __atomic_load_n(&ap->ipi_ping_count, __ATOMIC_ACQUIRE);
+            uint64_t bsp_before = __atomic_load_n(&bsp->ipi_ping_count, __ATOMIC_ACQUIRE);
+            if (apic_send_ipi(ap->apic_id, APIC_VEC_IPI_PING) != 0) {
+                smp_set_ipi_pong_enabled(0);
+                selftest_fail("smp", "apic_send_ipi failed");
+            }
+            uint32_t t0 = g_ticks_ms;
+            uint32_t fast_polls = 0u;
+            while (__atomic_load_n(&ap->ipi_ping_count, __ATOMIC_ACQUIRE) < ap_before + 1ULL ||
+                   __atomic_load_n(&bsp->ipi_ping_count, __ATOMIC_ACQUIRE) < bsp_before + 1ULL) {
+                if (g_ticks_ms - t0 > 3000u) {
+                    smp_set_ipi_pong_enabled(0);
+                    selftest_fail("smp", "IPI ping-pong timeout");
+                }
+                if (fast_polls < 20u) {
+                    apic_delay_us(10u);
+                    fast_polls++;
+                } else {
+                    hlt();
+                }
+            }
+            if (__atomic_load_n(&ap->ipi_ping_count, __ATOMIC_ACQUIRE) != ap_before + 1ULL ||
+                __atomic_load_n(&bsp->ipi_ping_count, __ATOMIC_ACQUIRE) != bsp_before + 1ULL) {
+                smp_set_ipi_pong_enabled(0);
+                selftest_fail("smp", "IPI ping-pong count mismatch (duplicate or stray IPI)");
+            }
+            total_pongs++;
+        }
+    }
+    smp_set_ipi_pong_enabled(0);
+
+    /* All-but-self broadcast on PING, reserved TLB, and reserved RESCHED vectors.
+     * Wait for every online AP to observe each round before sending the next IPI of
+     * the same vector (LAPIC IRR is a 1-bit-per-vector latch, not a queue). */
+    if (online > 1u) {
+        static uint64_t b_ping[SMP_MAX_CPUS];
+        static uint64_t b_tlb[SMP_MAX_CPUS];
+        static uint64_t b_resched[SMP_MAX_CPUS];
+        for (uint32_t i = 0; i < total; i++) {
+            b_ping[i]    = __atomic_load_n(&g_cpus[i].ipi_ping_count, __ATOMIC_ACQUIRE);
+            b_tlb[i]     = __atomic_load_n(&g_cpus[i].ipi_tlb_count, __ATOMIC_ACQUIRE);
+            b_resched[i] = __atomic_load_n(&g_cpus[i].ipi_resched_count, __ATOMIC_ACQUIRE);
+        }
+        for (uint64_t r = 1ULL; r <= 4ULL; r++) {
+            if (apic_send_ipi_all_but_self(APIC_VEC_IPI_PING) != 0) {
+                selftest_fail("smp", "all-but-self PING broadcast failed");
+            }
+            uint32_t t0 = g_ticks_ms;
+            for (;;) {
+                int done = 1;
+                for (uint32_t i = 1u; i < total; i++) {
+                    if (__atomic_load_n(&g_cpus[i].state, __ATOMIC_ACQUIRE) != CPU_ONLINE) continue;
+                    if (__atomic_load_n(&g_cpus[i].ipi_ping_count, __ATOMIC_ACQUIRE) < b_ping[i] + r) {
+                        done = 0;
+                        break;
+                    }
+                }
+                if (done) break;
+                if (g_ticks_ms - t0 > 3000u) selftest_fail("smp", "all-but-self PING broadcast timeout");
+                hlt();
+            }
+        }
+        for (uint64_t r = 1ULL; r <= 2ULL; r++) {
+            if (apic_send_ipi_all_but_self(APIC_VEC_IPI_TLB) != 0 ||
+                apic_send_ipi_all_but_self(APIC_VEC_IPI_RESCHED) != 0) {
+                selftest_fail("smp", "all-but-self reserved IPI broadcast failed");
+            }
+            uint32_t t0 = g_ticks_ms;
+            for (;;) {
+                int done = 1;
+                for (uint32_t i = 1u; i < total; i++) {
+                    if (__atomic_load_n(&g_cpus[i].state, __ATOMIC_ACQUIRE) != CPU_ONLINE) continue;
+                    if (__atomic_load_n(&g_cpus[i].ipi_tlb_count, __ATOMIC_ACQUIRE) < b_tlb[i] + r ||
+                        __atomic_load_n(&g_cpus[i].ipi_resched_count, __ATOMIC_ACQUIRE) < b_resched[i] + r) {
+                        done = 0;
+                        break;
+                    }
+                }
+                if (done) break;
+                if (g_ticks_ms - t0 > 3000u) selftest_fail("smp", "all-but-self reserved IPI broadcast timeout");
+                hlt();
+            }
+        }
+        if (__atomic_load_n(&bsp->ipi_ping_count, __ATOMIC_ACQUIRE)    != b_ping[0] ||
+            __atomic_load_n(&bsp->ipi_tlb_count, __ATOMIC_ACQUIRE)     != b_tlb[0] ||
+            __atomic_load_n(&bsp->ipi_resched_count, __ATOMIC_ACQUIRE) != b_resched[0]) {
+            selftest_fail("smp", "all-but-self broadcast unexpectedly delivered to BSP");
+        }
+        for (uint32_t i = 1u; i < total; i++) {
+            if (__atomic_load_n(&g_cpus[i].state, __ATOMIC_ACQUIRE) != CPU_ONLINE) continue;
+            if (__atomic_load_n(&g_cpus[i].ipi_ping_count, __ATOMIC_ACQUIRE)    != b_ping[i] + 4ULL ||
+                __atomic_load_n(&g_cpus[i].ipi_tlb_count, __ATOMIC_ACQUIRE)     != b_tlb[i] + 2ULL ||
+                __atomic_load_n(&g_cpus[i].ipi_resched_count, __ATOMIC_ACQUIRE) != b_resched[i] + 2ULL) {
+                selftest_fail("smp", "all-but-self broadcast AP count mismatch");
+            }
+        }
+    }
+
+    /* 4. Deliberately unresponsive AP: send INIT-SIPI-SIPI to non-existent APIC ID 0xFE. */
+    {
+        uint64_t elapsed_us = 0;
+        int st = smp_test_unresponsive_ap(0xFEu, &elapsed_us);
+        if (st != CPU_FAILED) {
+            selftest_fail("smp", "unresponsive AP hook did not return CPU_FAILED");
+        }
+    }
+
+    /* 5. Hostile MADT enumeration unit tests:
+     *    (a) duplicate APIC IDs, (b) BSP missing from MADT, (c) disabled + online-capable entries,
+     *    (d) x2APIC Type 9 entries with IDs > 255. */
+    {
+        static AcpiInfo   h_info;
+        static SmpEnumCpu h_out[SMP_MAX_CPUS];
+        SmpEnumSummary    h_sum;
+
+        /* (a) Duplicate APIC IDs */
+        memset(&h_info, 0, sizeof(h_info));
+        h_info.valid = 1; h_info.has_madt = 1; h_info.cpu_count = 6u;
+        h_info.cpus[0] = (AcpiCpuEntry){ 0u, 0u, 1u, 0u };
+        h_info.cpus[1] = (AcpiCpuEntry){ 1u, 1u, 1u, 0u };
+        h_info.cpus[2] = (AcpiCpuEntry){ 2u, 1u, 1u, 0u }; /* dup AP */
+        h_info.cpus[3] = (AcpiCpuEntry){ 3u, 2u, 1u, 0u };
+        h_info.cpus[4] = (AcpiCpuEntry){ 4u, 0u, 1u, 0u }; /* dup BSP */
+        h_info.cpus[5] = (AcpiCpuEntry){ 5u, 2u, 1u, 0u }; /* dup AP */
+        smp_enumerate_madt(&h_info, 0u, h_out, SMP_MAX_CPUS, &h_sum, 0);
+        if (h_sum.total != 3u || h_sum.enabled_aps != 2u || h_sum.dup_ignored != 3u || !h_sum.bsp_in_madt ||
+            h_out[0].apic_id != 0u || h_out[1].apic_id != 1u || h_out[2].apic_id != 2u) {
+            selftest_fail("smp", "hostile MADT (duplicate APIC IDs) check failed");
+        }
+
+        /* (b) BSP missing from MADT */
+        memset(&h_info, 0, sizeof(h_info));
+        h_info.valid = 1; h_info.has_madt = 1; h_info.cpu_count = 2u;
+        h_info.cpus[0] = (AcpiCpuEntry){ 1u, 1u, 1u, 0u };
+        h_info.cpus[1] = (AcpiCpuEntry){ 2u, 2u, 1u, 0u };
+        smp_enumerate_madt(&h_info, 5u, h_out, SMP_MAX_CPUS, &h_sum, 0);
+        if (h_sum.bsp_in_madt != 0 || h_sum.total != 3u || h_sum.enabled_aps != 2u ||
+            h_out[0].apic_id != 5u || !h_out[0].is_bsp ||
+            h_out[1].apic_id != 1u || h_out[2].apic_id != 2u) {
+            selftest_fail("smp", "hostile MADT (BSP missing) check failed");
+        }
+
+        /* (c) Disabled (flags=0) and Online-Capable (flags=2, ACPI 6.3) entries */
+        memset(&h_info, 0, sizeof(h_info));
+        h_info.valid = 1; h_info.has_madt = 1; h_info.cpu_count = 6u;
+        h_info.cpus[0] = (AcpiCpuEntry){ 0u, 0u, 1u, 0u };
+        h_info.cpus[1] = (AcpiCpuEntry){ 1u, 1u, 1u, 0u };
+        h_info.cpus[2] = (AcpiCpuEntry){ 2u, 2u, 0u, 0u }; /* disabled */
+        h_info.cpus[3] = (AcpiCpuEntry){ 3u, 3u, 2u, 0u }; /* online-capable only */
+        h_info.cpus[4] = (AcpiCpuEntry){ 4u, 4u, 2u, 0u }; /* online-capable only */
+        h_info.cpus[5] = (AcpiCpuEntry){ 5u, 5u, 0u, 0u }; /* disabled */
+        smp_enumerate_madt(&h_info, 0u, h_out, SMP_MAX_CPUS, &h_sum, 0);
+        if (h_sum.total != 4u || h_sum.enabled_aps != 1u || h_sum.online_capable != 2u ||
+            h_sum.disabled_ignored != 2u ||
+            h_out[1].initial_state != CPU_OFFLINE ||
+            h_out[2].initial_state != CPU_ONLINE_CAPABLE ||
+            h_out[3].initial_state != CPU_ONLINE_CAPABLE) {
+            selftest_fail("smp", "hostile MADT (disabled/online-capable) check failed");
+        }
+
+        /* (d) x2APIC entries with APIC IDs > 255 */
+        memset(&h_info, 0, sizeof(h_info));
+        h_info.valid = 1; h_info.has_madt = 1; h_info.cpu_count = 4u;
+        h_info.cpus[0] = (AcpiCpuEntry){ 0x10u, 0x100u, 1u, 1u }; /* BSP x2APIC > 255 */
+        h_info.cpus[1] = (AcpiCpuEntry){ 0x11u, 0x105u, 1u, 1u }; /* AP x2APIC > 255 */
+        h_info.cpus[2] = (AcpiCpuEntry){ 0x12u, 0x300u, 2u, 1u }; /* online-capable x2APIC */
+        h_info.cpus[3] = (AcpiCpuEntry){ 0x13u, 0x105u, 1u, 1u }; /* dup x2APIC */
+        smp_enumerate_madt(&h_info, 0x100u, h_out, SMP_MAX_CPUS, &h_sum, 0);
+        if (!h_sum.bsp_in_madt || h_sum.total != 3u || h_sum.enabled_aps != 1u ||
+            h_sum.online_capable != 1u || h_sum.dup_ignored != 1u ||
+            h_out[0].apic_id != 0x100u || h_out[1].apic_id != 0x105u || !h_out[1].is_x2apic ||
+            h_out[2].apic_id != 0x300u || h_out[2].initial_state != CPU_ONLINE_CAPABLE) {
+            selftest_fail("smp", "hostile MADT (x2APIC > 255) check failed");
+        }
+    }
+
+    serial_printf("[TEST] smp PASS: online=%u total=%u mode=%s parity=OK stacks=OK paranoid_gs=OK ipi_pongs=%u bcast=OK timeout_ap=OK hostile_madt=4/4\n",
+                  (unsigned)online, (unsigned)total,
+                  apic_is_x2apic() ? "x2APIC" : "xAPIC",
+                  (unsigned)total_pongs);
+}
+
+static void selftest_smp_nmi(void) {
+    uint64_t free_before   = pmm_free_frames();
+    uint64_t budget_before = mm_user_global_pages();
+    uint32_t total         = cpu_count_total();
+    uint32_t online        = cpu_count_online();
+    if (online < 2u) {
+        selftest_fail("smp_nmi", "expected >= 2 online CPUs for SMP NMI test");
+    }
+
+    static uint64_t nmi_before[SMP_MAX_CPUS];
+    for (uint32_t i = 0; i < total; i++) {
+        nmi_before[i] = __atomic_load_n(&g_cpus[i].nmi_count, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&g_cpus[i].nmi_gs_ok, 0u, __ATOMIC_RELEASE);
+    }
+
+    /* Spawn NMISPIN.ELF (Ring 3 spin) + WORKERA.ELF (heavy Ring 3 <-> syscall_entry path)
+     * on the BSP while QEMU HMP delivers NMI to ALL CPUs simultaneously. */
+    uint64_t flag_pa = pmm_alloc_frame();
+    volatile uint64_t *flag_hh = flag_pa ? (volatile uint64_t *)vmm_phys_to_hhdm(flag_pa) : NULL;
+    if (!flag_pa || !flag_hh) selftest_fail("smp_nmi", "alloc flag_pa failed");
+    memset((void *)(uintptr_t)flag_hh, 0, PAGE_SIZE);
+
+    uintptr_t fl = irq_save();
+    int spin_pid = process_spawn_elf_fs("/BIN/NMISPIN.ELF", 0);
+    if (spin_pid <= 0 || vmm_as_map_user_page(g_threads[spin_pid].as,
+                                              (uintptr_t)0x0000000080000000ULL,
+                                              flag_pa, PTE_NX | PTE_OWNED) != 0) {
+        irq_restore(fl);
+        selftest_fail("smp_nmi", "failed to spawn/map /BIN/NMISPIN.ELF");
+    }
+    irq_restore(fl);
+
+    int work_pid = process_spawn_elf_fs("/BIN/WORKERA.ELF", 0);
+    if (work_pid <= 0) {
+        *flag_hh = 1ULL;
+        selftest_wait_users("cleanup after WORKERA spawn failure");
+        selftest_fail("smp_nmi", "failed to spawn /BIN/WORKERA.ELF");
+    }
+
+    serial_printf("[TEST] smp_nmi_ready online=%u\n", (unsigned)online);
+
+    uint32_t t0 = g_ticks_ms;
+    for (;;) {
+        int all_hit = 1;
+        for (uint32_t i = 0; i < total; i++) {
+            if (__atomic_load_n(&g_cpus[i].state, __ATOMIC_ACQUIRE) != CPU_ONLINE) continue;
+            if (__atomic_load_n(&g_cpus[i].nmi_count, __ATOMIC_ACQUIRE) <= nmi_before[i] ||
+                __atomic_load_n(&g_cpus[i].nmi_gs_ok, __ATOMIC_ACQUIRE) != 1u) {
+                all_hit = 0;
+                break;
+            }
+        }
+        if (all_hit) break;
+        if (g_ticks_ms - t0 > 15000u) {
+            *flag_hh = 1ULL;
+            selftest_wait_users("cleanup after smp_nmi timeout");
+            selftest_fail("smp_nmi", "timeout waiting for NMI on all online CPUs");
+        }
+        if (selftest_user_count() == 0) {
+            selftest_fail("smp_nmi", "user processes exited before NMI arrived");
+        }
+        thread_yield();
+    }
+
+    nmi_flush_log();
+    *flag_hh = 1ULL;
+    selftest_wait_users("timeout waiting for user processes to exit after SMP NMI");
+
+    /* Verify every online AP still responds to an IPI ping after handling NMI. */
+    uint64_t min_nmi = ~0ULL;
+    uint64_t sum_nmi = 0ULL;
+    for (uint32_t i = 0; i < total; i++) {
+        if (__atomic_load_n(&g_cpus[i].state, __ATOMIC_ACQUIRE) != CPU_ONLINE) continue;
+        uint64_t delta = __atomic_load_n(&g_cpus[i].nmi_count, __ATOMIC_ACQUIRE) - nmi_before[i];
+        uint8_t  gs_ok = __atomic_load_n(&g_cpus[i].nmi_gs_ok, __ATOMIC_ACQUIRE);
+        if (delta == 0ULL || gs_ok != 1u) {
+            selftest_fail("smp_nmi", "CPU missing NMI count or valid GS after NMI");
+        }
+        if (delta < min_nmi) min_nmi = delta;
+        sum_nmi += delta;
+        if (i > 0u) {
+            uint64_t p0 = __atomic_load_n(&g_cpus[i].ipi_ping_count, __ATOMIC_ACQUIRE);
+            if (apic_send_ipi(g_cpus[i].apic_id, APIC_VEC_IPI_PING) != 0) {
+                selftest_fail("smp_nmi", "post-NMI IPI send failed");
+            }
+            uint32_t tw = g_ticks_ms;
+            while (__atomic_load_n(&g_cpus[i].ipi_ping_count, __ATOMIC_ACQUIRE) < p0 + 1ULL) {
+                if (g_ticks_ms - tw > 2000u) selftest_fail("smp_nmi", "AP unresponsive to IPI after NMI");
+                hlt();
+            }
+        }
+    }
+
+    if (pmm_free_frames() != free_before || mm_user_global_pages() != budget_before) {
+        selftest_fail("smp_nmi", "frame or user budget leak after SMP NMI");
+    }
+    serial_printf("[TEST] smp_nmi PASS: online=%u min_nmi=%llu total_nmi=%llu all_gs_ok=1 post_ipi=OK leak=0 free_restored=%llu\n",
+                  (unsigned)online, (unsigned long long)min_nmi, (unsigned long long)sum_nmi,
+                  (unsigned long long)free_before);
 }
 #endif
 
@@ -4877,16 +5614,31 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
      * 1000 Hz LAPIC timer when MADT is present (8259 PIC + PIT is fallback only). */
     pic_remap_masked();
     mouse_init();
+#ifdef DIMON_SELFTEST
+    const char *apic_fault_name = NULL;
+    if (cmdline_has_token("apic_fail=ioapic_map")) {
+        apic_set_fault_inject(APIC_FAULT_IOAPIC_MAP);
+        apic_fault_name = "ioapic_map";
+    } else if (cmdline_has_token("apic_fail=route")) {
+        apic_set_fault_inject(APIC_FAULT_ROUTE);
+        apic_fault_name = "route";
+    } else if (cmdline_has_token("apic_fail=calib")) {
+        apic_set_fault_inject(APIC_FAULT_CALIB);
+        apic_fault_name = "calib";
+    }
+#endif
     if (apic_init(acpi_get_info()) == 0) {
         sti();
         serial_printf("[DimonOS] Hardware initialized (%s + IOAPIC, IDT, LAPIC Timer 1000Hz [%s], PS/2 Kbd, PS/2 Mouse 800x600).\n",
                       apic_is_x2apic() ? "x2APIC" : "xAPIC",
                       apic_timer_calib_source());
+        smp_init(acpi_get_info());
     } else {
         pic_unmask_legacy();
         pit_init();
         sti();
         serial_puts("[DimonOS] Hardware initialized (PIC fallback, IDT, PIT 1000Hz, PS/2 Kbd, PS/2 Mouse 800x600).\n");
+        smp_init(NULL);
     }
 
 #ifdef DIMON_SELFTEST
@@ -5031,6 +5783,28 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     }
     if (cmdline_has_token("test=acpi_apic")) {
         selftest_acpi_apic();
+    }
+    if (cmdline_has_token("test=smp")) {
+        selftest_smp();
+    }
+    if (cmdline_has_token("test=smp_nmi")) {
+        selftest_smp_nmi();
+    }
+    if (apic_fault_name != NULL) {
+        if (apic_is_active()) {
+            selftest_fail("apic_fallback", "APIC remained active despite fault injection");
+        }
+        uint64_t p0 = g_pit_irq0_ticks;
+        for (uint32_t iter = 0; iter < 5000u; iter++) {
+            if (g_pit_irq0_ticks >= p0 + 1000ULL) break;
+            hlt();
+        }
+        uint64_t p_delta = g_pit_irq0_ticks - p0;
+        if (p_delta < 1000ULL || g_lapic_timer_ticks != 0ULL) {
+            selftest_fail("apic_fallback", "PIT fallback did not advance >= 1000 ticks");
+        }
+        serial_printf("[TEST] apic_fallback PASS: fault=%s pit_ticks=%llu lapic_timer=0\n",
+                      apic_fault_name, (unsigned long long)g_pit_irq0_ticks);
     }
     if (cmdline_has_token("test=napp")) {
         int nrc = desktop_selftest_napp(&vm, "/SNAKE.APP");
