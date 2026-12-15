@@ -63,6 +63,11 @@ SMP_NMI_RE = re.compile(
     r"all_gs_ok=1 post_ipi=OK leak=0 free_restored=(\d+)"
 )
 
+SMP_1E3A_RE = re.compile(
+    r"\[TEST\] smp_1e3a PASS: online=(\d+) lockdep=5/5 mtx_cont=(\d+) "
+    r"mmio_sd=OK range_global_sd=OK downgrade_vs_upgrade=OK leak=0"
+)
+
 
 def qemu_debug_args(out):
     if os.environ.get("DIMON_QEMU_DEBUG") == "1" or os.environ.get("CI", "").lower() in ("1", "true", "yes"):
@@ -541,11 +546,40 @@ def run_panic_smp_case(root, kernel_elf, grub_cfg, out):
     print(f"PASS {label} (reports=1 stopped=3/3 all_4_cpus_HLT_IF0=OK post_panic_nmi=OK panic_fb=OK)")
 
 
+def run_smp_1e3a_case(root, kernel_elf, grub_cfg, out):
+    """1E-3a: Verify lockdep (rank/recursion/sleep/non-owner), ticket spinlocks + sleeping
+    mutexes, and cross-CPU TLB shootdown (MMIO unmap, large/global range, downgrade vs upgrade)."""
+    label = "smp_1e3a_q35_4cpu"
+    iso = make_test_iso(kernel_elf, grub_cfg, out / "iso_build", "test=smp_1e3a")
+    proc, log_f, serial, monitor, qemu_log = launch_qemu(
+        root, iso, out, machine="q35", cpu="qemu64,+smep,+smap", smp="4", ovmf=False
+    )
+    hmp = HMP(monitor)
+    try:
+        verify_desktop_responsive(hmp, out, label)
+    except Exception:
+        hmp.close()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+        log_f.close()
+        raise
+
+    serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
+    m = SMP_1E3A_RE.search(serial_text)
+    assert m, f"[{label}] Missing [TEST] smp_1e3a PASS marker:\n{serial_text}"
+    online = int(m.group(1))
+    mtx_cont = int(m.group(2))
+    assert online == 4 and mtx_cont > 0, (online, mtx_cont)
+    print(f"PASS {label} (online={online} lockdep=5/5 mtx_cont={mtx_cont} mmio_sd=OK range_global_sd=OK downgrade_vs_upgrade=OK leak=0 desktop=OK)")
+
+
 def run_release_smp_checks(root, grub_cfg, out):
     rel_elf = root / "dimon-kernel.elf"
     assert rel_elf.exists(), f"missing release kernel {rel_elf}"
     nm = subprocess.run(["nm", str(rel_elf)], capture_output=True, text=True, check=True)
     for forbidden in ("selftest_smp", "selftest_smp_nmi", "selftest_panic_smp",
+                      "selftest_smp_1e3a", "lockdep_expect_violation",
                       "smp_test_unresponsive_ap", "smp_set_selftest_fail_ap",
                       "smp_trigger_selftest_panic"):
         assert forbidden not in nm.stdout, f"release ELF contains selftest symbol {forbidden}"
@@ -644,6 +678,9 @@ def main():
 
     # 5c. S0.6: SMP-safe panic triggered on AP 1 while BSP + APs 2..3 spin busy.
     run_panic_smp_case(root, kernel_elf, grub_cfg, out_base / "panic_smp")
+
+    # 5d. 1E-3a: Lockdep, sleeping mutexes, and cross-CPU TLB shootdown (MMIO, range/global, downgrade vs upgrade).
+    run_smp_1e3a_case(root, kernel_elf, grub_cfg, out_base / "smp_1e3a")
 
     # 6. x2APIC SMP (-smp 4 +x2apic) on q35 BIOS and q35 OVMF.
     for ovmf in (False, True):

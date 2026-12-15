@@ -920,11 +920,12 @@ void ipi_ping_c_handler(void) {
 
 void ipi_tlb_c_handler(void) {
     irq_enter();
-    /* Reserved for Milestone 1E-3 TLB shootdown: count and EOI only until Part F. */
     CpuLocal *cpu = this_cpu();
     if (cpu && cpu->self == cpu) {
         __atomic_add_fetch(&cpu->ipi_tlb_count, 1ULL, __ATOMIC_RELEASE);
     }
+    /* Service any pending cross-CPU TLB shootdown request before EOI. */
+    vmm_tlb_poll_local();
     lapic_eoi();
     irq_exit();
 }

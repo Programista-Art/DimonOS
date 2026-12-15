@@ -5957,6 +5957,184 @@ static void selftest_panic_smp(void) {
         __asm__ volatile("pause" : : : "memory");
     }
 }
+
+/* 1E-3a selftest: lockdep rank/recursion/sleep/non-owner assertions, ticket spinlock
+ * + sleeping mutex contention correctness, and cross-CPU TLB shootdown (MMIO unmap,
+ * >16-page CR3 reload, global-page PGE toggle, and downgrade-vs-upgrade semantics). */
+static SpinLock g_t1e3a_spin = SPINLOCK_INIT_RANK(LOCK_RANK_TEST_SPIN1, "t1e3a_spin");
+static Mutex    g_t1e3a_mtx  = MUTEX_INIT_RANK(LOCK_RANK_TEST_MUTEX, "t1e3a_mtx");
+static uint64_t g_t1e3a_spin_cnt = 0;
+static uint64_t g_t1e3a_mtx_cnt  = 0;
+static int      g_t1e3a_done     = 0;
+
+static void selftest_1e3a_worker(void) {
+    for (uint32_t i = 0; i < 200u; i++) {
+        spin_lock(&g_t1e3a_spin);
+        g_t1e3a_spin_cnt++;
+        spin_unlock(&g_t1e3a_spin);
+
+        mutex_lock(&g_t1e3a_mtx);
+        g_t1e3a_mtx_cnt++;
+        if ((i & 7u) == 0u) thread_yield();
+        mutex_unlock(&g_t1e3a_mtx);
+    }
+    atomic_fetch_add_acq_rel(&g_t1e3a_done, 1);
+}
+
+static void selftest_smp_1e3a(void) {
+    uint64_t free_before = pmm_free_frames();
+    uint32_t total  = cpu_count_total();
+    uint32_t online = cpu_count_online();
+    if (online < 2u) {
+        selftest_fail("smp_1e3a", "expected >= 2 online CPUs for 1E-3a SMP test");
+    }
+
+    /* 1. Lockdep violation detection: rank inversion, recursion, sleep-under-spinlock,
+     *    mutex rank inversion, and non-owner mutex unlock. */
+    SpinLock sp_lo = SPINLOCK_INIT_RANK(LOCK_RANK_TEST_SPIN1, "test_sp_lo");
+    SpinLock sp_hi = SPINLOCK_INIT_RANK(LOCK_RANK_TEST_SPIN2, "test_sp_hi");
+    Mutex    mx_lo = MUTEX_INIT_RANK(12u, "test_mx_lo");
+    Mutex    mx_hi = MUTEX_INIT_RANK(LOCK_RANK_TEST_MUTEX, "test_mx_hi");
+
+    lockdep_reset_violations();
+    lockdep_expect_violation(1);
+
+    /* (a) Spinlock rank inversion: acquire rank 32 while holding rank 34 */
+    spin_lock(&sp_hi);
+    spin_lock(&sp_lo);
+    spin_unlock(&sp_lo);
+    spin_unlock(&sp_hi);
+
+    /* (b) Spinlock recursive acquire */
+    spin_lock(&sp_lo);
+    spin_lock(&sp_lo);
+    spin_unlock(&sp_lo);
+
+    /* (c) Illegal sleep under spinlock (preempt_count > 0) */
+    spin_lock(&sp_lo);
+    assert_can_sleep("selftest_spinlock_sleep");
+    spin_unlock(&sp_lo);
+
+    /* (d) Mutex rank inversion: acquire rank 12 while holding rank 15 */
+    mutex_lock(&mx_hi);
+    mutex_lock(&mx_lo);
+    mutex_unlock(&mx_lo);
+    mutex_unlock(&mx_hi);
+
+    /* (e) Non-owner mutex unlock */
+    mutex_unlock(&mx_lo);
+
+    lockdep_expect_violation(0);
+    uint32_t caught = lockdep_violations_caught();
+    if (caught != 5u || preempt_count_get() != 0 || irq_depth_get() != 0) {
+        serial_printf("[TEST] smp_1e3a FAIL: caught=%u preempt=%d irq=%d\n",
+                      (unsigned)caught, preempt_count_get(), irq_depth_get());
+        selftest_fail("smp_1e3a", "lockdep violation check mismatch");
+    }
+
+    /* 2. Spinlock + sleeping Mutex correctness & contention stats */
+    g_t1e3a_spin_cnt = 0;
+    g_t1e3a_mtx_cnt  = 0;
+    atomic_store_release(&g_t1e3a_done, 0);
+    uint64_t mtx_cont0 = atomic_load_relaxed(&g_t1e3a_mtx.contentions);
+    if (thread_create("lk_w1", selftest_1e3a_worker) <= 0 ||
+        thread_create("lk_w2", selftest_1e3a_worker) <= 0) {
+        selftest_fail("smp_1e3a", "failed to create lock worker threads");
+    }
+    uint32_t t0 = kernel_get_ticks_ms();
+    while (atomic_load_acquire(&g_t1e3a_done) < 2) {
+        if (kernel_get_ticks_ms() - t0 > 5000u) selftest_fail("smp_1e3a", "lock workers timed out");
+        thread_yield();
+    }
+    thread_yield(); /* allow zombie reap */
+    uint64_t mtx_cont_delta = atomic_load_relaxed(&g_t1e3a_mtx.contentions) - mtx_cont0;
+    if (g_t1e3a_spin_cnt != 400ULL || g_t1e3a_mtx_cnt != 400ULL || mtx_cont_delta == 0ULL) {
+        selftest_fail("smp_1e3a", "spinlock/mutex counter or contention mismatch");
+    }
+
+    /* 3. Cross-CPU TLB shootdown on vmm_unmap_mmio (S0.3 + F.4) */
+    static uint64_t tlb_before[SMP_MAX_CPUS];
+    for (uint32_t i = 0; i < total; i++) {
+        tlb_before[i] = atomic_load_acquire(&g_cpus[i].ipi_tlb_count);
+    }
+    void *mmio_p = vmm_map_mmio(0xFED40000ULL, PAGE_SIZE, VMM_CACHE_UC);
+    if (!mmio_p) selftest_fail("smp_1e3a", "vmm_map_mmio for shootdown test failed");
+    if (vmm_unmap_mmio(mmio_p, PAGE_SIZE) != 0) {
+        selftest_fail("smp_1e3a", "vmm_unmap_mmio failed");
+    }
+    for (uint32_t i = 1u; i < total; i++) {
+        if (atomic_load_acquire(&g_cpus[i].state) != CPU_ONLINE) continue;
+        if (atomic_load_acquire(&g_cpus[i].ipi_tlb_count) < tlb_before[i] + 1ULL) {
+            selftest_fail("smp_1e3a", "AP did not receive TLB shootdown IPI from vmm_unmap_mmio");
+        }
+        tlb_before[i] = atomic_load_acquire(&g_cpus[i].ipi_tlb_count);
+    }
+
+    /* 4. Large-range (>16 pages, CR3 reload) & global-page (CR4.PGE toggle) shootdowns */
+    vmm_tlb_shootdown(NULL, (uintptr_t)MMIO_VIRT_BASE, 32u, 0);
+    vmm_tlb_shootdown(NULL, (uintptr_t)MMIO_VIRT_BASE, 32u, 1);
+    for (uint32_t i = 1u; i < total; i++) {
+        if (atomic_load_acquire(&g_cpus[i].state) != CPU_ONLINE) continue;
+        if (atomic_load_acquire(&g_cpus[i].ipi_tlb_count) < tlb_before[i] + 2ULL) {
+            selftest_fail("smp_1e3a", "AP missed large-range or global TLB shootdown IPI");
+        }
+    }
+
+    /* 5. Permission downgrade (RW->RO triggers shootdown) vs upgrade (RO->RW does NOT) */
+    VmmAddressSpace as;
+    if (vmm_as_create(&as) != 0) selftest_fail("smp_1e3a", "vmm_as_create failed");
+    uint64_t upa = pmm_alloc_frame();
+    if (!upa) selftest_fail("smp_1e3a", "pmm_alloc_frame failed");
+    const uintptr_t uva = (uintptr_t)0x0000000040000000ULL;
+    if (vmm_as_map_user_page(&as, uva, upa, PTE_WRITABLE | PTE_NX | PTE_OWNED) != 0) {
+        selftest_fail("smp_1e3a", "vmm_as_map_user_page failed");
+    }
+    if (vmm_as_switch(&as) != 0 || (atomic_load_acquire(&as.active_cpus) & 1ULL) == 0ULL) {
+        vmm_as_switch(vmm_kernel_as());
+        selftest_fail("smp_1e3a", "vmm_as_switch did not set active_cpus bit 0");
+    }
+    uint64_t sd0 = vmm_tlb_shootdown_count();
+    if (vmm_as_protect_user_page(&as, uva, PTE_NX | PTE_OWNED) != 0) {
+        vmm_as_switch(vmm_kernel_as());
+        selftest_fail("smp_1e3a", "RW->RO downgrade failed");
+    }
+    uint64_t sd1 = vmm_tlb_shootdown_count();
+    if (sd1 != sd0 + 1ULL) {
+        vmm_as_switch(vmm_kernel_as());
+        selftest_fail("smp_1e3a", "RW->RO permission downgrade did not issue TLB shootdown");
+    }
+    if (vmm_as_protect_user_page(&as, uva, PTE_WRITABLE | PTE_NX | PTE_OWNED) != 0) {
+        vmm_as_switch(vmm_kernel_as());
+        selftest_fail("smp_1e3a", "RO->RW upgrade failed");
+    }
+    uint64_t sd2 = vmm_tlb_shootdown_count();
+    if (sd2 != sd1) {
+        vmm_as_switch(vmm_kernel_as());
+        selftest_fail("smp_1e3a", "RO->RW permission upgrade unexpectedly issued TLB shootdown");
+    }
+    vmm_as_switch(vmm_kernel_as());
+    uint64_t unmapped_pa = 0;
+    if (vmm_as_unmap_user_page(&as, uva, &unmapped_pa) != 0 || unmapped_pa != upa) {
+        selftest_fail("smp_1e3a", "vmm_as_unmap_user_page failed");
+    }
+    if (vmm_tlb_shootdown_count() != sd2 + 1ULL) {
+        selftest_fail("smp_1e3a", "vmm_as_unmap_user_page did not issue TLB shootdown");
+    }
+    pmm_free_frame(unmapped_pa);
+    if (vmm_as_destroy(&as) != 0) selftest_fail("smp_1e3a", "vmm_as_destroy failed");
+
+    for (uint32_t i = 0; i < total; i++) {
+        if (atomic_load_acquire(&g_cpus[i].nmi_depth) != 0 ||
+            atomic_load_acquire(&g_cpus[i].nmi_nest_violations) != 0ULL) {
+            selftest_fail("smp_1e3a", "unexpected NMI depth or nesting violation");
+        }
+    }
+    if (pmm_free_frames() != free_before) {
+        selftest_fail("smp_1e3a", "frame leak after smp_1e3a selftest");
+    }
+    serial_printf("[TEST] smp_1e3a PASS: online=%u lockdep=5/5 mtx_cont=%llu mmio_sd=OK range_global_sd=OK downgrade_vs_upgrade=OK leak=0\n",
+                  (unsigned)online, (unsigned long long)mtx_cont_delta);
+}
 #endif
 
 /* --- Kernel Main --- */
@@ -5999,6 +6177,7 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
         (uintptr_t)g_ist4_mc.guard
     };
     vmm_init(g_lfb_base, lfb_bytes, guard_pages, 5, &g_lfb_virt);
+    vmm_tlb_init();
     acpi_init(g_mb2_acpi2_len ? g_mb2_acpi2_rsdp : NULL, g_mb2_acpi2_len,
               g_mb2_acpi1_len ? g_mb2_acpi1_rsdp : NULL, g_mb2_acpi1_len);
     syscall_init();
@@ -6192,6 +6371,9 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     }
     if (cmdline_has_token("test=panic_smp")) {
         selftest_panic_smp();
+    }
+    if (cmdline_has_token("test=smp_1e3a")) {
+        selftest_smp_1e3a();
     }
     if (apic_fault_name != NULL) {
         if (apic_is_active()) {
