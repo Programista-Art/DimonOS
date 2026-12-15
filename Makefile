@@ -123,7 +123,7 @@ test: dimon-mkiso apps dimon-disk.img
 	python3 tests/fs_unit_test.py
 	@echo "=== FS unit tests passed ==="
 
-regression: test test-mknapp regression-qemu regression-selftest regression-mm1a regression-usermode regression-elf regression-fpu regression-step0 regression-persistent regression-uefi
+regression: test test-mknapp regression-qemu regression-selftest regression-mm1a regression-usermode regression-elf regression-fpu regression-step0 regression-apic regression-persistent regression-uefi
 
 test-mknapp: apps $(REG_BUILD)/apps/BIGCODE.APP
 	python3 tests/mknapp_test.py --build-dir $(REG_BUILD)
@@ -377,6 +377,9 @@ regression-fpu: regression-artifacts
 regression-step0: regression-artifacts
 	python3 tests/qemu_step0_test.py --build-dir $(REG_BUILD)
 
+regression-apic: regression-artifacts
+	python3 tests/qemu_apic_test.py --build-dir $(REG_BUILD)
+
 regression-persistent: regression-artifacts
 	python3 tests/qemu_persistent_regression.py --build-dir $(REG_BUILD)
 
@@ -404,5 +407,5 @@ help:
 	@echo "  make run-qemu-persistent  boot ISO + IDE data disk"
 
 .PHONY: all apps disk-new reset-disk baremetal baremetal-iso qemu kill-qemu run-qemu-persistent \
-        test test-mknapp regression regression-artifacts regression-qemu regression-selftest regression-mm1a regression-usermode regression-elf regression-fpu regression-step0 regression-persistent regression-uefi \
+        test test-mknapp regression regression-artifacts regression-qemu regression-selftest regression-mm1a regression-usermode regression-elf regression-fpu regression-step0 regression-apic regression-persistent regression-uefi \
         data-disk-new data-disk-new-force data-disk-list clean help

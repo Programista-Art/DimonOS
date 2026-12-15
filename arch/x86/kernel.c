@@ -4425,6 +4425,406 @@ static void selftest_step0(DimonSystem *vm) {
                   (unsigned long long)g_fs_lock_contentions,
                   (unsigned long long)free_before);
 }
+
+static void st_wr16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void st_wr32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void st_wr64(uint8_t *p, uint64_t v) {
+    st_wr32(p, (uint32_t)(v & 0xFFFFFFFFULL));
+    st_wr32(p + 4, (uint32_t)(v >> 32));
+}
+
+static void st_fix_csum(uint8_t *buf, size_t len, size_t csum_off) {
+    buf[csum_off] = 0u;
+    uint8_t sum = 0u;
+    for (size_t i = 0; i < len; i++) sum = (uint8_t)(sum + buf[i]);
+    buf[csum_off] = (uint8_t)(0u - sum);
+}
+
+static void selftest_acpi_apic(void) {
+    static uint8_t  buf[256];
+    static AcpiInfo parsed;
+    static uint64_t addrs[16];
+    AcpiRsdpInfo    rsdp;
+    uint32_t        neg_ok = 0;
+
+    /* 1. MMIO policy, IA32_PAT MSR, RAM-only HHDM, and vmm_map_mmio checks. */
+    if (vmm_pat_supported()) {
+        if (vmm_pat_msr_value() != MSR_IA32_PAT_VALUE) {
+            selftest_fail("acpi_apic", "IA32_PAT MSR value mismatch");
+        }
+    }
+    uint64_t lfb_pte = vmm_query_pte(g_lfb_virt);
+    if (!(lfb_pte & PTE_PRESENT) || !(lfb_pte & PTE_WRITABLE) ||
+        !(lfb_pte & PTE_NX) || (lfb_pte & PTE_USER)) {
+        selftest_fail("acpi_apic", "LFB PTE missing RW+NX or has PTE_USER");
+    }
+    if (vmm_pat_supported()) {
+        if (!(lfb_pte & PTE_PAT) || (lfb_pte & (PTE_PCD | PTE_PWT))) {
+            selftest_fail("acpi_apic", "LFB PTE is not PAT[4]=WC");
+        }
+    }
+    if (vmm_phys_to_hhdm(0xFEE00000ULL) != NULL ||
+        vmm_phys_to_hhdm(0xFEC00000ULL) != NULL ||
+        vmm_phys_to_hhdm(0xFED00000ULL) != NULL ||
+        vmm_hhdm_range_mapped(0xFEE00000ULL, PAGE_SIZE) != 0 ||
+        vmm_query_pte((uintptr_t)(HHDM_VIRT_BASE + 0xFEE00000ULL)) != 0ULL) {
+        selftest_fail("acpi_apic", "MMIO hole unexpectedly mapped in HHDM");
+    }
+    if (vmm_map_mmio(0xFEE00000ULL, 0u, VMM_CACHE_UC) != NULL)
+        selftest_fail("acpi_apic", "vmm_map_mmio accepted size=0");
+    neg_ok++;
+    if (vmm_map_mmio(0xFEE00000ULL, (size_t)(MMIO_MAX_SINGLE + PAGE_SIZE), VMM_CACHE_UC) != NULL)
+        selftest_fail("acpi_apic", "vmm_map_mmio accepted size > MMIO_MAX_SINGLE");
+    neg_ok++;
+    if (vmm_map_mmio(UINT64_MAX - 0x100ULL, PAGE_SIZE, VMM_CACHE_UC) != NULL)
+        selftest_fail("acpi_apic", "vmm_map_mmio accepted phys+size overflow");
+    neg_ok++;
+    if (vmm_map_mmio(0x0010000000000000ULL, PAGE_SIZE, VMM_CACHE_UC) != NULL)
+        selftest_fail("acpi_apic", "vmm_map_mmio accepted physical address > PTE_ADDR_MASK");
+    neg_ok++;
+    if (vmm_map_mmio(0xFEE00000ULL, PAGE_SIZE, (VmmCacheType)99) != NULL)
+        selftest_fail("acpi_apic", "vmm_map_mmio accepted invalid cache_type");
+    neg_ok++;
+
+    void *test_mmio = vmm_map_mmio(0xFEE00000ULL, PAGE_SIZE, VMM_CACHE_UC);
+    if (!test_mmio) selftest_fail("acpi_apic", "vmm_map_mmio UC test mapping failed");
+    uintptr_t test_va = (uintptr_t)test_mmio;
+    if (test_va < MMIO_VIRT_BASE || test_va >= MMIO_VIRT_BASE + MMIO_VIRT_SIZE) {
+        selftest_fail("acpi_apic", "vmm_map_mmio returned VA outside MMIO window");
+    }
+    uint64_t mm_pte = vmm_query_pte(test_va);
+    if (!(mm_pte & PTE_PRESENT) || !(mm_pte & PTE_WRITABLE) || !(mm_pte & PTE_NX) ||
+        (mm_pte & PTE_USER) || !(mm_pte & PTE_PCD) || !(mm_pte & PTE_PWT) || (mm_pte & PTE_PAT)) {
+        selftest_fail("acpi_apic", "vmm_map_mmio UC PTE flags incorrect");
+    }
+    if (vmm_query_pte(test_va + PAGE_SIZE) != 0ULL) {
+        selftest_fail("acpi_apic", "vmm_map_mmio trailing guard page is not unmapped");
+    }
+
+    /* 2. Hostile crafted RSDP validation tests. */
+    memset(buf, 0, 64u);
+    memcpy(buf, "RSD PTR ", 8u);
+    buf[15] = 0u; /* ACPI 1.0 */
+    st_wr32(buf + 16, 0x000F0000u);
+    st_fix_csum(buf, 20u, 8u);
+    if (acpi_validate_rsdp(buf, 20u, &rsdp) != ACPI_OK || rsdp.use_xsdt != 0 || rsdp.rsdt_phys != 0xF0000ULL)
+        selftest_fail("acpi_apic", "valid ACPI 1.0 RSDP rejected");
+    if (acpi_validate_rsdp(buf, 19u, &rsdp) != ACPI_ERR_TRUNCATED)
+        selftest_fail("acpi_apic", "truncated RSDP not rejected");
+    neg_ok++;
+    buf[7] = 'X';
+    if (acpi_validate_rsdp(buf, 20u, &rsdp) != ACPI_ERR_SIG)
+        selftest_fail("acpi_apic", "bad RSDP signature not rejected");
+    neg_ok++;
+    buf[7] = ' ';
+    buf[8] ^= 1u;
+    if (acpi_validate_rsdp(buf, 20u, &rsdp) != ACPI_ERR_CHECKSUM)
+        selftest_fail("acpi_apic", "bad RSDP v1 checksum not rejected");
+    neg_ok++;
+    buf[15] = 1u; /* undefined rev 1 */
+    st_fix_csum(buf, 20u, 8u);
+    if (acpi_validate_rsdp(buf, 36u, &rsdp) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "RSDP rev=1 not rejected");
+    neg_ok++;
+
+    /* Valid ACPI 2.0 RSDP + hostile mutations. */
+    memset(buf, 0, 64u);
+    memcpy(buf, "RSD PTR ", 8u);
+    buf[15] = 2u;
+    st_wr32(buf + 16, 0x000F0000u);
+    st_wr32(buf + 20, 36u);
+    st_wr64(buf + 24, 0x000000000F77D000ULL);
+    st_fix_csum(buf, 20u, 8u);
+    st_fix_csum(buf, 36u, 32u);
+    if (acpi_validate_rsdp(buf, 36u, &rsdp) != ACPI_OK || rsdp.use_xsdt != 1 || rsdp.xsdt_phys != 0xF77D000ULL)
+        selftest_fail("acpi_apic", "valid ACPI 2.0 RSDP rejected");
+    if (acpi_validate_rsdp(buf, 35u, &rsdp) != ACPI_ERR_TRUNCATED)
+        selftest_fail("acpi_apic", "truncated ACPI 2.0 RSDP not rejected");
+    neg_ok++;
+    buf[32] ^= 1u;
+    if (acpi_validate_rsdp(buf, 36u, &rsdp) != ACPI_ERR_CHECKSUM)
+        selftest_fail("acpi_apic", "bad ACPI 2.0 extended checksum not rejected");
+    neg_ok++;
+    st_wr32(buf + 20, 64u); /* length > avail_len */
+    st_fix_csum(buf, 20u, 8u);
+    st_fix_csum(buf, 64u, 32u);
+    if (acpi_validate_rsdp(buf, 36u, &rsdp) != ACPI_ERR_LENGTH)
+        selftest_fail("acpi_apic", "RSDP length overflow not rejected");
+    neg_ok++;
+    st_wr32(buf + 20, 20u); /* length < 36 */
+    st_fix_csum(buf, 20u, 8u);
+    if (acpi_validate_rsdp(buf, 36u, &rsdp) != ACPI_ERR_LENGTH)
+        selftest_fail("acpi_apic", "RSDP length < 36 not rejected");
+    neg_ok++;
+    st_wr32(buf + 20, 36u);
+    st_wr32(buf + 16, 0u);
+    st_wr64(buf + 24, 0ULL);
+    st_fix_csum(buf, 20u, 8u);
+    st_fix_csum(buf, 36u, 32u);
+    if (acpi_validate_rsdp(buf, 36u, &rsdp) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "RSDP with zero XSDT and RSDT not rejected");
+    neg_ok++;
+
+    /* 3. Hostile crafted XSDT / RSDT tests. */
+    uint32_t cnt = 0;
+    memset(buf, 0, 64u);
+    memcpy(buf, "XSDT", 4u);
+    st_wr32(buf + 4, 52u); /* 36 + 2 * 8 */
+    st_wr64(buf + 36, 0x00100000ULL);
+    st_wr64(buf + 44, 0x00200000ULL);
+    st_fix_csum(buf, 52u, 9u);
+    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_OK || cnt != 2u)
+        selftest_fail("acpi_apic", "valid crafted XSDT rejected");
+    buf[0] = 'F';
+    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_ERR_SIG)
+        selftest_fail("acpi_apic", "bad XSDT signature not rejected");
+    neg_ok++;
+    buf[0] = 'X';
+    buf[9] ^= 1u;
+    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_ERR_CHECKSUM)
+        selftest_fail("acpi_apic", "bad XSDT checksum not rejected");
+    neg_ok++;
+    st_wr32(buf + 4, 128u); /* length > buf_len */
+    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_ERR_LENGTH)
+        selftest_fail("acpi_apic", "XSDT length overflow not rejected");
+    neg_ok++;
+    st_wr32(buf + 4, 41u); /* 36 + 5 trailing partial bytes */
+    st_fix_csum(buf, 41u, 9u);
+    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_ERR_TRUNCATED)
+        selftest_fail("acpi_apic", "XSDT trailing partial entry not rejected");
+    neg_ok++;
+    st_wr32(buf + 4, 52u);
+    st_wr64(buf + 36, 0x00100000ULL);
+    st_wr64(buf + 44, 0x00100000ULL); /* duplicate child pointer */
+    st_fix_csum(buf, 52u, 9u);
+    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_ERR_OVERLAP)
+        selftest_fail("acpi_apic", "XSDT duplicate child table pointer not rejected");
+    neg_ok++;
+    st_wr64(buf + 44, 0ULL); /* null child pointer */
+    st_fix_csum(buf, 52u, 9u);
+    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "XSDT null child pointer not rejected");
+    neg_ok++;
+
+    /* 4. Hostile crafted MADT tests + positive x2APIC Type 9/10 + Type 5 test. */
+    memset(buf, 0, 256u);
+    memcpy(buf, "APIC", 4u);
+    st_wr32(buf + 36, 0xFEE00000u);
+    st_wr32(buf + 40, 1u);
+    uint32_t off = 44u;
+    /* Type 0 (LAPIC, 8 B) */
+    buf[off + 0] = 0u; buf[off + 1] = 8u; buf[off + 2] = 0u; buf[off + 3] = 0u; st_wr32(buf + off + 4, 1u);
+    off += 8u;
+    /* Type 1 (IOAPIC, 12 B) */
+    buf[off + 0] = 1u; buf[off + 1] = 12u; buf[off + 2] = 0u; st_wr32(buf + off + 4, 0xFEC00000u); st_wr32(buf + off + 8, 0u);
+    off += 12u;
+    /* Type 2 (ISO IRQ 0 -> GSI 2, 10 B) */
+    buf[off + 0] = 2u; buf[off + 1] = 10u; buf[off + 2] = 0u; buf[off + 3] = 0u; st_wr32(buf + off + 4, 2u); st_wr16(buf + off + 8, 0u);
+    off += 10u;
+    /* Type 4 (LAPIC NMI LINT1, 6 B) */
+    buf[off + 0] = 4u; buf[off + 1] = 6u; buf[off + 2] = 0xFFu; st_wr16(buf + off + 3, 5u); buf[off + 5] = 1u;
+    off += 6u;
+    /* Type 5 (LAPIC 64-bit address override, 12 B) */
+    buf[off + 0] = 5u; buf[off + 1] = 12u; st_wr64(buf + off + 4, 0x00000000FEE01000ULL);
+    off += 12u;
+    /* Type 9 (x2APIC CPU, 16 B) */
+    buf[off + 0] = 9u; buf[off + 1] = 16u; st_wr32(buf + off + 4, 0x102u); st_wr32(buf + off + 8, 1u); st_wr32(buf + off + 12, 7u);
+    off += 16u;
+    /* Type 10 (x2APIC NMI LINT1, 12 B) */
+    buf[off + 0] = 10u; buf[off + 1] = 12u; st_wr16(buf + off + 2, 5u); st_wr32(buf + off + 4, 0xFFFFFFFFu); buf[off + 8] = 1u;
+    off += 12u;
+    /* Unknown future type 0x7F (6 B) -> must be safely skipped */
+    buf[off + 0] = 0x7Fu; buf[off + 1] = 6u;
+    off += 6u;
+    st_wr32(buf + 4, off);
+    st_fix_csum(buf, off, 9u);
+
+    memset(&parsed, 0, sizeof(parsed));
+    if (acpi_parse_madt(buf, off, &parsed) != ACPI_OK ||
+        parsed.lapic_phys != 0xFEE01000ULL || parsed.cpu_count != 2u ||
+        parsed.cpus[1].is_x2apic != 1u || parsed.cpus[1].apic_id != 0x102u ||
+        parsed.ioapic_count != 1u || parsed.iso_count != 1u || parsed.nmi_count != 2u ||
+        parsed.nmis[1].is_x2apic != 1u) {
+        selftest_fail("acpi_apic", "valid crafted MADT (with Type 5/9/10) rejected or misparsed");
+    }
+
+    /* Hostile MADT mutations: */
+    if (acpi_parse_madt(buf, 43u, &parsed) != ACPI_ERR_TRUNCATED)
+        selftest_fail("acpi_apic", "truncated MADT header not rejected");
+    neg_ok++;
+    buf[3] = 'X';
+    if (acpi_parse_madt(buf, off, &parsed) != ACPI_ERR_SIG)
+        selftest_fail("acpi_apic", "bad MADT signature not rejected");
+    neg_ok++;
+    buf[3] = 'C';
+    buf[9] ^= 1u;
+    if (acpi_parse_madt(buf, off, &parsed) != ACPI_ERR_CHECKSUM)
+        selftest_fail("acpi_apic", "bad MADT checksum not rejected");
+    neg_ok++;
+    st_wr32(buf + 4, off + 64u); /* length overflow > buf_len */
+    if (acpi_parse_madt(buf, off, &parsed) != ACPI_ERR_LENGTH)
+        selftest_fail("acpi_apic", "MADT length overflow not rejected");
+    neg_ok++;
+    st_wr32(buf + 4, 0xFFFFFFFFu); /* 32-bit length overflow */
+    if (acpi_parse_madt(buf, off, &parsed) != ACPI_ERR_LENGTH)
+        selftest_fail("acpi_apic", "MADT 0xFFFFFFFF length not rejected");
+    neg_ok++;
+
+    /* Zero-length MADT entry (must not infinite-loop!) */
+    memset(buf, 0, 96u);
+    memcpy(buf, "APIC", 4u);
+    st_wr32(buf + 4, 48u);
+    st_wr32(buf + 36, 0xFEE00000u);
+    buf[44] = 0u; buf[45] = 0u; /* rec_len == 0 */
+    st_fix_csum(buf, 48u, 9u);
+    if (acpi_parse_madt(buf, 48u, &parsed) != ACPI_ERR_TRUNCATED)
+        selftest_fail("acpi_apic", "MADT zero-length entry not rejected");
+    neg_ok++;
+
+    /* Truncated MADT entry (rec_len extends beyond tbl_len) */
+    buf[44] = 1u; buf[45] = 12u; /* claims 12 bytes, only 4 bytes left */
+    st_fix_csum(buf, 48u, 9u);
+    if (acpi_parse_madt(buf, 48u, &parsed) != ACPI_ERR_TRUNCATED)
+        selftest_fail("acpi_apic", "MADT truncated entry not rejected");
+    neg_ok++;
+
+    /* Wrong record length for known type (IOAPIC rec_len=10 != 12) */
+    st_wr32(buf + 4, 54u);
+    buf[44] = 1u; buf[45] = 10u;
+    st_fix_csum(buf, 54u, 9u);
+    if (acpi_parse_madt(buf, 54u, &parsed) != ACPI_ERR_LENGTH)
+        selftest_fail("acpi_apic", "MADT wrong IOAPIC record length not rejected");
+    neg_ok++;
+
+    /* Invalid IOAPIC address (unaligned) */
+    st_wr32(buf + 4, 56u);
+    buf[44] = 1u; buf[45] = 12u; st_wr32(buf + 48, 0xFEC00001u); st_wr32(buf + 52, 0u);
+    st_fix_csum(buf, 56u, 9u);
+    if (acpi_parse_madt(buf, 56u, &parsed) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "MADT unaligned IOAPIC address not rejected");
+    neg_ok++;
+
+    /* Duplicate IOAPIC MMIO/GSI overlap */
+    st_wr32(buf + 4, 68u);
+    buf[44] = 1u; buf[45] = 12u; st_wr32(buf + 48, 0xFEC00000u); st_wr32(buf + 52, 0u);
+    buf[56] = 1u; buf[57] = 12u; st_wr32(buf + 60, 0xFEC00000u); st_wr32(buf + 64, 24u);
+    st_fix_csum(buf, 68u, 9u);
+    if (acpi_parse_madt(buf, 68u, &parsed) != ACPI_ERR_OVERLAP)
+        selftest_fail("acpi_apic", "MADT duplicate IOAPIC MMIO not rejected");
+    neg_ok++;
+
+    /* Invalid ISO reserved flags (polarity=2) */
+    st_wr32(buf + 4, 66u);
+    buf[44] = 1u; buf[45] = 12u; st_wr32(buf + 48, 0xFEC00000u); st_wr32(buf + 52, 0u);
+    buf[56] = 2u; buf[57] = 10u; buf[58] = 0u; buf[59] = 1u; st_wr32(buf + 60, 1u); st_wr16(buf + 64, 2u);
+    st_fix_csum(buf, 66u, 9u);
+    if (acpi_parse_madt(buf, 66u, &parsed) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "MADT ISO reserved polarity flag not rejected");
+    neg_ok++;
+
+    /* Conflicting duplicate ISO */
+    st_wr32(buf + 4, 76u);
+    buf[56] = 2u; buf[57] = 10u; buf[58] = 0u; buf[59] = 0u; st_wr32(buf + 60, 2u); st_wr16(buf + 64, 0u);
+    buf[66] = 2u; buf[67] = 10u; buf[68] = 0u; buf[69] = 0u; st_wr32(buf + 70, 3u); st_wr16(buf + 74, 0u);
+    st_fix_csum(buf, 76u, 9u);
+    if (acpi_parse_madt(buf, 76u, &parsed) != ACPI_ERR_OVERLAP)
+        selftest_fail("acpi_apic", "MADT conflicting duplicate ISO not rejected");
+    neg_ok++;
+
+    /* Invalid LINT >= 2 on Type 4 */
+    st_wr32(buf + 4, 62u);
+    buf[56] = 4u; buf[57] = 6u; buf[58] = 0xFFu; st_wr16(buf + 59, 0u); buf[61] = 2u;
+    st_fix_csum(buf, 62u, 9u);
+    if (acpi_parse_madt(buf, 62u, &parsed) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "MADT invalid LINT=2 not rejected");
+    neg_ok++;
+
+    /* 5. Hostile crafted HPET tests. */
+    memset(buf, 0, 64u);
+    memcpy(buf, "HPET", 4u);
+    st_wr32(buf + 4, 56u);
+    buf[40] = 0u; /* System Memory GAS */
+    st_wr64(buf + 44, 0xFED00000ULL);
+    st_fix_csum(buf, 56u, 9u);
+    memset(&parsed, 0, sizeof(parsed));
+    if (acpi_parse_hpet(buf, 56u, &parsed) != ACPI_OK || !parsed.has_hpet || parsed.hpet_phys != 0xFED00000ULL)
+        selftest_fail("acpi_apic", "valid crafted HPET rejected");
+    if (acpi_parse_hpet(buf, 55u, &parsed) != ACPI_ERR_TRUNCATED)
+        selftest_fail("acpi_apic", "truncated HPET not rejected");
+    neg_ok++;
+    buf[9] ^= 1u;
+    if (acpi_parse_hpet(buf, 56u, &parsed) != ACPI_ERR_CHECKSUM)
+        selftest_fail("acpi_apic", "bad HPET checksum not rejected");
+    neg_ok++;
+    st_wr32(buf + 4, 128u);
+    if (acpi_parse_hpet(buf, 56u, &parsed) != ACPI_ERR_LENGTH)
+        selftest_fail("acpi_apic", "HPET length overflow not rejected");
+    neg_ok++;
+    st_wr32(buf + 4, 56u);
+    buf[40] = 1u; /* System I/O GAS -> rejected */
+    st_fix_csum(buf, 56u, 9u);
+    if (acpi_parse_hpet(buf, 56u, &parsed) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "HPET non-memory GAS not rejected");
+    neg_ok++;
+
+    /* 6. x2APIC MSR mapping helper + live APIC/PIC/LAPIC-timer/scheduler checks. */
+    if (apic_x2apic_msr_for_reg(LAPIC_REG_ID)        != 0x802u ||
+        apic_x2apic_msr_for_reg(LAPIC_REG_EOI)       != 0x80Bu ||
+        apic_x2apic_msr_for_reg(LAPIC_REG_SVR)       != 0x80Fu ||
+        apic_x2apic_msr_for_reg(LAPIC_REG_LVT_TIMER) != 0x832u ||
+        apic_x2apic_msr_for_reg(LAPIC_REG_TMR_ICR)   != 0x838u ||
+        apic_x2apic_msr_for_reg(LAPIC_REG_TMR_DCR)   != 0x83Eu) {
+        selftest_fail("acpi_apic", "x2APIC MSR index calculation mismatch");
+    }
+    if (!apic_is_active()) {
+        selftest_fail("acpi_apic", "APIC is not active");
+    }
+    uint8_t pic1_mask = inb(0x21);
+    uint8_t pic2_mask = inb(0xA1);
+    if (pic1_mask != 0xFFu || pic2_mask != 0xFFu) {
+        selftest_fail("acpi_apic", "8259 PICs are not completely masked (0xFF/0xFF)");
+    }
+    if (g_pit_irq0_ticks != 0ULL) {
+        selftest_fail("acpi_apic", "PIT IRQ0 unexpectedly fired in APIC mode");
+    }
+
+    /* Prove LAPIC timer drives preemptive scheduling without cooperative yield. */
+    uint64_t t0 = g_lapic_timer_ticks;
+    uint32_t w0 = g_threads[1].ticks;
+    for (uint64_t spin = 0; spin < 200000000ULL; spin++) {
+        if (g_lapic_timer_ticks >= t0 + 50ULL && g_threads[1].ticks > w0) break;
+        __asm__ volatile("pause");
+    }
+    uint64_t t_delta = g_lapic_timer_ticks - t0;
+    uint32_t w_delta = g_threads[1].ticks - w0;
+    if (t_delta < 50ULL) {
+        selftest_fail("acpi_apic", "LAPIC timer did not advance 50 ticks");
+    }
+    if (w_delta == 0u) {
+        selftest_fail("acpi_apic", "background worker was not preemptively scheduled by LAPIC timer");
+    }
+    if (g_pit_irq0_ticks != 0ULL) {
+        selftest_fail("acpi_apic", "PIT IRQ0 fired during LAPIC timer test");
+    }
+
+    serial_printf("[TEST] acpi_apic PASS: mmio_pat=OK acpi_neg=%u acpi_x2apic_madt=OK x2apic_msr=OK pic_masked=0xFF/0xFF lapic_mode=%s calib=%s ticks_ms=%u timer_delta=%llu pit_irq0=0 sched_worker_delta=%u\n",
+                  (unsigned)neg_ok,
+                  apic_is_x2apic() ? "x2APIC" : "xAPIC",
+                  apic_timer_calib_source(),
+                  (unsigned)apic_timer_ticks_per_ms(),
+                  (unsigned long long)t_delta,
+                  (unsigned)w_delta);
+}
 #endif
 
 /* --- Kernel Main --- */
@@ -4628,6 +5028,9 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     }
     if (cmdline_has_token("test=step0")) {
         selftest_step0(&vm);
+    }
+    if (cmdline_has_token("test=acpi_apic")) {
+        selftest_acpi_apic();
     }
     if (cmdline_has_token("test=napp")) {
         int nrc = desktop_selftest_napp(&vm, "/SNAKE.APP");
