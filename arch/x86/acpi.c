@@ -168,6 +168,7 @@ int acpi_parse_madt(const uint8_t *buf, size_t buf_len, AcpiInfo *out) {
     out->lapic_phys   = lapic_phys;
     out->madt_flags   = madt_flags;
     out->cpu_count    = 0;
+    out->cpu_ignored  = 0;
     out->ioapic_count = 0;
     out->iso_count    = 0;
     out->nmi_count    = 0;
@@ -191,6 +192,8 @@ int acpi_parse_madt(const uint8_t *buf, size_t buf_len, AcpiInfo *out) {
                 c->apic_id   = (uint32_t)rec[3];
                 c->flags     = acpi_rd32(rec + 4);
                 c->is_x2apic = 0u;
+            } else {
+                out->cpu_ignored++;
             }
             break;
         }
@@ -208,12 +211,16 @@ int acpi_parse_madt(const uint8_t *buf, size_t buf_len, AcpiInfo *out) {
                     return ACPI_ERR_OVERLAP;
                 }
             }
-            if (out->ioapic_count < ACPI_MAX_IOAPICS) {
-                AcpiIoapicEntry *io = &out->ioapics[out->ioapic_count++];
-                io->ioapic_id = id;
-                io->mmio_addr = addr;
-                io->gsi_base  = gsi;
+            /* S0.4: Never silently drop IOAPICs beyond ACPI_MAX_IOAPICS. */
+            if (out->ioapic_count >= ACPI_MAX_IOAPICS) {
+                serial_printf("[ACPI] MADT exceeds ACPI_MAX_IOAPICS (%u); rejecting MADT.\n",
+                              (unsigned)ACPI_MAX_IOAPICS);
+                return ACPI_ERR_OVERFLOW;
             }
+            AcpiIoapicEntry *io = &out->ioapics[out->ioapic_count++];
+            io->ioapic_id = id;
+            io->mmio_addr = addr;
+            io->gsi_base  = gsi;
             break;
         }
         case 2u: { /* Interrupt Source Override (ISO) */
@@ -225,20 +232,27 @@ int acpi_parse_madt(const uint8_t *buf, size_t buf_len, AcpiInfo *out) {
             if (bus != 0u || src >= 16u || !acpi_flags_valid(flags)) {
                 return ACPI_ERR_INVALID;
             }
+            int exact_dup = 0;
             for (uint32_t i = 0; i < out->iso_count; i++) {
                 if (out->isos[i].source == src) {
                     if (out->isos[i].gsi != gsi || out->isos[i].flags != flags) {
                         return ACPI_ERR_OVERLAP;
                     }
+                    exact_dup = 1;
                 }
             }
-            if (out->iso_count < ACPI_MAX_ISOS) {
-                AcpiIsoEntry *iso = &out->isos[out->iso_count++];
-                iso->bus    = bus;
-                iso->source = src;
-                iso->gsi    = gsi;
-                iso->flags  = flags;
+            if (exact_dup) break;
+            /* S0.4: Never silently drop ISOs beyond ACPI_MAX_ISOS. */
+            if (out->iso_count >= ACPI_MAX_ISOS) {
+                serial_printf("[ACPI] MADT exceeds ACPI_MAX_ISOS (%u); rejecting MADT.\n",
+                              (unsigned)ACPI_MAX_ISOS);
+                return ACPI_ERR_OVERFLOW;
             }
+            AcpiIsoEntry *iso = &out->isos[out->iso_count++];
+            iso->bus    = bus;
+            iso->source = src;
+            iso->gsi    = gsi;
+            iso->flags  = flags;
             break;
         }
         case 3u: { /* IOAPIC NMI Source */
@@ -280,6 +294,8 @@ int acpi_parse_madt(const uint8_t *buf, size_t buf_len, AcpiInfo *out) {
                 c->flags     = acpi_rd32(rec + 8);
                 c->acpi_uid  = acpi_rd32(rec + 12);
                 c->is_x2apic = 1u;
+            } else {
+                out->cpu_ignored++;
             }
             break;
         }
@@ -575,6 +591,10 @@ int acpi_init(const uint8_t *rsdp2, size_t rsdp2_len,
                   (unsigned)g_acpi_info.ioapic_count,
                   (unsigned)g_acpi_info.iso_count,
                   (unsigned)g_acpi_info.nmi_count);
+    if (g_acpi_info.cpu_ignored > 0u) {
+        serial_printf("[ACPI] Warning: MADT listed %u CPUs beyond ACPI_MAX_CPUS (%u); capped.\n",
+                      (unsigned)g_acpi_info.cpu_ignored, (unsigned)ACPI_MAX_CPUS);
+    }
     for (uint32_t i = 0; i < g_acpi_info.ioapic_count; i++) {
         serial_printf("[ACPI]   IOAPIC[%u]: id=%u mmio=0x%08X gsi_base=%u\n",
                       i, (unsigned)g_acpi_info.ioapics[i].ioapic_id,

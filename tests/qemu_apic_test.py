@@ -315,19 +315,36 @@ def shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label):
     return serial_text, qemu_text
 
 
-def check_x2apic_expectation(stats, qemu_text, requested_x2apic, label):
+def get_qemu_version():
+    r = subprocess.run(["qemu-system-x86_64", "--version"], capture_output=True, text=True, check=True)
+    m = re.search(r"version\s+(\d+)\.(\d+)", r.stdout)
+    assert m, f"Could not parse QEMU version: {r.stdout}"
+    return (int(m.group(1)), int(m.group(2)))
+
+
+def check_x2apic_expectation(stats, qemu_text, requested_x2apic, qemu_ver, require_x2apic, label):
     if not requested_x2apic:
         assert stats["mode"] == "xAPIC", f"[{label}] expected xAPIC, got {stats}"
-        return "xAPIC"
-    if "TCG doesn't support requested feature: CPUID.01H:ECX.x2apic" in qemu_text:
+        return "xAPIC", False
+    tcg_stripped = "TCG doesn't support requested feature: CPUID.01H:ECX.x2apic" in qemu_text
+    if tcg_stripped:
+        if require_x2apic or qemu_ver >= (9, 0):
+            raise AssertionError(
+                f"[{label}] x2APIC required (QEMU {qemu_ver[0]}.{qemu_ver[1]}, require={require_x2apic}) "
+                f"but QEMU TCG stripped CPUID.01H:ECX.x2apic"
+            )
         assert stats["mode"] == "xAPIC", f"[{label}] TCG stripped x2apic, expected xAPIC fallback: {stats}"
-        return "xAPIC (TCG lacks x2apic)"
-    assert stats["mode"] == "x2APIC", f"[{label}] CPU exposed x2apic, expected x2APIC mode: {stats}"
-    return "x2APIC"
+        return f"QEMU {qemu_ver[0]}.{qemu_ver[1]} TCG lacks x2apic", True
+    if stats["mode"] != "x2APIC":
+        raise AssertionError(
+            f"[{label}] QEMU {qemu_ver[0]}.{qemu_ver[1]} exposed x2APIC, but kernel stayed in {stats['mode']}!"
+        )
+    return "x2APIC", False
 
 
 def run_interactive_case(root, iso, out, label, machine="pc", cpu="qemu64,+smep,+smap",
-                         ovmf=False, expect_calib="HPET", expect_selftest=False):
+                         ovmf=False, expect_calib="HPET", expect_selftest=False,
+                         qemu_ver=(8, 2), require_x2apic=False):
     proc, log_f, serial, monitor, qemu_log = launch_qemu(root, iso, out, machine=machine, cpu=cpu, ovmf=ovmf)
     hmp = HMP(monitor)
     try:
@@ -365,11 +382,74 @@ def run_interactive_case(root, iso, out, label, machine="pc", cpu="qemu64,+smep,
         assert "pic_masked=0xFF/0xFF" in serial_text, serial_text
         assert "pit_irq0=0" in serial_text, serial_text
 
-    mode_note = check_x2apic_expectation(stats, qemu_text, "+x2apic" in cpu, label)
-    print(
-        f"PASS {label} (machine={machine} fw={'OVMF' if ovmf else 'BIOS'} mode={mode_note} "
-        f"calib={expect_calib} timer={stats['lapic_timer']} kbd={stats['kbd']} mouse={stats['mouse']} pit0=0)"
+    mode_note, skipped = check_x2apic_expectation(
+        stats, qemu_text, "+x2apic" in cpu, qemu_ver, require_x2apic, label
     )
+    if skipped:
+        print(
+            f"SKIP {label} (machine={machine} fw={'OVMF' if ovmf else 'BIOS'} reason={mode_note}; "
+            f"xAPIC fallback worked: timer={stats['lapic_timer']} kbd={stats['kbd']} mouse={stats['mouse']})"
+        )
+    else:
+        print(
+            f"PASS {label} (machine={machine} fw={'OVMF' if ovmf else 'BIOS'} mode={mode_note} "
+            f"calib={expect_calib} timer={stats['lapic_timer']} kbd={stats['kbd']} mouse={stats['mouse']} pit0=0)"
+        )
+
+
+def run_pic_fallback_case(root, kernel_elf, grub_cfg, out, fault_name):
+    label = f"pic_fallback_{fault_name}"
+    iso = make_test_iso(kernel_elf, grub_cfg, out / "iso_build", f"apic_fail={fault_name}")
+    proc, log_f, serial, monitor, qemu_log = launch_qemu(root, iso, out, machine="pc", cpu="qemu64,+smep,+smap")
+    hmp = HMP(monitor)
+    try:
+        time.sleep(0.5)
+        # Prove keyboard IRQ 1 works through restored LAPIC Virtual Wire LINT0 -> opens Calculator.
+        hmp.key("1", delay=0.5)
+        wait_for(
+            lambda: pixel(hmp.screenshot(out / "calc.ppm"), 245, 75) == TITLE,
+            5,
+            f"[{label}] Calculator window via PIC keyboard IRQ 1",
+        )
+    except Exception:
+        hmp.close()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+        log_f.close()
+        raise
+
+    serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
+    assert "Restored LAPIC virtual wire mode" in serial_text, serial_text
+    assert "Hardware initialized (PIC fallback, IDT, PIT 1000Hz" in serial_text, serial_text
+    assert f"[TEST] apic_fallback PASS: fault={fault_name}" in serial_text, serial_text
+    stats = parse_irq_summary(serial_text, label)
+    assert stats["active"] == 0 and stats["mode"] == "PIC", stats
+    assert stats["pit_irq0"] >= 1000, f"[{label}] expected >=1000 PIT ticks, got {stats}"
+    assert stats["lapic_timer"] == 0, stats
+    assert stats["kbd"] > 0, stats
+    print(
+        f"PASS {label} (virtual_wire=OK mode=PIC pit_irq0={stats['pit_irq0']} "
+        f"kbd={stats['kbd']} lapic_timer=0)"
+    )
+
+
+def run_release_ignores_fault_case(root, grub_cfg, out):
+    rel_elf = root / "dimon-kernel.elf"
+    assert rel_elf.exists(), f"missing release kernel {rel_elf}"
+    nm = subprocess.run(["nm", str(rel_elf)], capture_output=True, text=True, check=True)
+    for forbidden in ("apic_set_fault_inject", "selftest_acpi_apic", "acpi_test_map_window"):
+        assert forbidden not in nm.stdout, f"release ELF contains selftest symbol {forbidden}"
+
+    iso = make_test_iso(rel_elf, grub_cfg, out / "iso_build", "apic_fail=calib")
+    proc, log_f, serial, monitor, qemu_log = launch_qemu(root, iso, out, machine="pc", cpu="qemu64,+smep,+smap")
+    hmp = HMP(monitor)
+    time.sleep(0.5)
+    serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, "release_ignore_apic_fail")
+    stats = parse_irq_summary(serial_text, "release_ignore_apic_fail")
+    assert stats["active"] == 1 and stats["mode"] in ("xAPIC", "x2APIC"), stats
+    assert stats["pit_irq0"] == 0 and stats["lapic_timer"] > 0, stats
+    print("PASS release_ignore_apic_fail (release ELF has 0 APIC selftest symbols and ignores apic_fail=calib)")
 
 
 def run_ata_persistence_case(root, iso, out, machine):
@@ -457,7 +537,11 @@ def run_ata_persistence_case(root, iso, out, machine):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--build-dir", default="build/regression")
+    ap.add_argument("--require-x2apic", action="store_true")
     args = ap.parse_args()
+
+    qemu_ver = get_qemu_version()
+    require_x2apic = args.require_x2apic or (os.environ.get("DIMON_REQUIRE_X2APIC") == "1")
 
     root = Path(__file__).resolve().parents[1]
     build = (root / args.build_dir).resolve()
@@ -472,23 +556,31 @@ def main():
 
     selftest_iso = make_test_iso(kernel_elf, grub_cfg, out / "selftest_iso", "test=acpi_apic")
 
+    # 0. S0.1: Partial APIC init abort -> Virtual Wire Mode -> PIC/PIT fallback (3 fault paths) + release check
+    for fault in ("ioapic_map", "route", "calib"):
+        run_pic_fallback_case(root, kernel_elf, grub_cfg, out / f"fallback_{fault}", fault)
+    run_release_ignores_fault_case(root, grub_cfg, out / "release_ignore_fault")
+
     # 1. pc BIOS + hostile ACPI/MMIO/PAT/APIC/scheduler selftest + IOAPIC mouse/kbd
     run_interactive_case(
         root, selftest_iso, out / "pc_bios_selftest",
         label="pc_bios_selftest", machine="pc", cpu="qemu64,+smep,+smap",
         ovmf=False, expect_calib="HPET", expect_selftest=True,
+        qemu_ver=qemu_ver, require_x2apic=require_x2apic,
     )
     # 2. pc BIOS with +x2apic
     run_interactive_case(
         root, base_iso, out / "pc_bios_x2apic",
         label="pc_bios_x2apic", machine="pc", cpu="qemu64,+smep,+smap,+x2apic",
         ovmf=False, expect_calib="HPET",
+        qemu_ver=qemu_ver, require_x2apic=require_x2apic,
     )
     # 3. pc BIOS without HPET -> PIT Channel 2 LAPIC timer calibration fallback
     run_interactive_case(
         root, base_iso, out / "pc_bios_pit_calib",
         label="pc_bios_pit_calib", machine="pc,hpet=off", cpu="qemu64,+smep,+smap",
         ovmf=False, expect_calib="PIT",
+        qemu_ver=qemu_ver, require_x2apic=require_x2apic,
     )
     # 4. pc BIOS ATA persistence through IOAPIC IRQ 14
     run_ata_persistence_case(root, base_iso, out / "pc_ata", machine="pc")
@@ -499,23 +591,27 @@ def main():
         root, base_iso, out / "q35_bios_x2apic",
         label="q35_bios_x2apic", machine="q35", cpu="qemu64,+smep,+smap,+x2apic",
         ovmf=False, expect_calib="HPET",
+        qemu_ver=qemu_ver, require_x2apic=require_x2apic,
     )
     # 7. pc OVMF UEFI (ACPI 2.0 XSDT)
     run_interactive_case(
         root, base_iso, out / "pc_ovmf",
         label="pc_ovmf", machine="pc", cpu="qemu64,+smep,+smap",
         ovmf=True, expect_calib="HPET",
+        qemu_ver=qemu_ver, require_x2apic=require_x2apic,
     )
     # 8. q35 OVMF UEFI (without & with +x2apic)
     run_interactive_case(
         root, base_iso, out / "q35_ovmf",
         label="q35_ovmf", machine="q35", cpu="qemu64,+smep,+smap",
         ovmf=True, expect_calib="HPET",
+        qemu_ver=qemu_ver, require_x2apic=require_x2apic,
     )
     run_interactive_case(
         root, base_iso, out / "q35_ovmf_x2apic",
         label="q35_ovmf_x2apic", machine="q35", cpu="qemu64,+smep,+smap,+x2apic",
         ovmf=True, expect_calib="HPET",
+        qemu_ver=qemu_ver, require_x2apic=require_x2apic,
     )
 
     print(f"QEMU Phase 1E-1 ACPI/APIC/IOAPIC regressions: PASS ({out})")

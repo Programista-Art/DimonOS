@@ -21,6 +21,7 @@
 #define ACPI_ERR_OVERLAP    -6
 #define ACPI_ERR_UNMAPPED   -7
 #define ACPI_ERR_NOT_FOUND  -8
+#define ACPI_ERR_OVERFLOW   -9
 
 typedef struct {
     uint8_t  revision;
@@ -66,6 +67,7 @@ typedef struct {
     uint64_t          lapic_phys;
     uint32_t          madt_flags; /* bit 0 = PCAT_COMPAT (dual 8259 PICs present) */
     uint32_t          cpu_count;
+    uint32_t          cpu_ignored;
     AcpiCpuEntry      cpus[ACPI_MAX_CPUS];
     uint32_t          ioapic_count;
     AcpiIoapicEntry   ioapics[ACPI_MAX_IOAPICS];

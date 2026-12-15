@@ -44,5 +44,15 @@ void     lapic_eoi(void);
 uint32_t apic_x2apic_msr_for_reg(uint32_t reg_offset);
 uint32_t apic_timer_ticks_per_ms(void);
 const char *apic_timer_calib_source(void);
+int      apic_validate_ioapic_ranges(const uint32_t *gsi_bases, const uint32_t *pins, uint32_t count);
+int      apic_validate_ioapic_dest(uint32_t dest_apic_id);
+
+#ifdef DIMON_SELFTEST
+#define APIC_FAULT_NONE       0
+#define APIC_FAULT_IOAPIC_MAP 1
+#define APIC_FAULT_ROUTE      2
+#define APIC_FAULT_CALIB      3
+void     apic_set_fault_inject(int mode);
+#endif
 
 #endif /* DIMON_ARCH_X86_APIC_H */

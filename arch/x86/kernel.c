@@ -4859,6 +4859,76 @@ static void selftest_acpi_apic(void) {
         selftest_fail("acpi_apic", "HPET non-memory GAS not rejected");
     neg_ok++;
 
+    /* 5b. S0.4 & S0.5 hostile IOAPIC/MADT limit and destination width checks. */
+    {
+        static uint8_t big_madt[1024];
+        /* MADT with ACPI_MAX_IOAPICS + 1 IOAPICs must return ACPI_ERR_OVERFLOW (never silently drop). */
+        memset(big_madt, 0, sizeof(big_madt));
+        memcpy(big_madt, "APIC", 4u);
+        st_wr32(big_madt + 36, 0xFEE00000u);
+        uint32_t moff = 44u;
+        for (uint32_t i = 0; i < ACPI_MAX_IOAPICS + 1u; i++) {
+            big_madt[moff + 0] = 1u;
+            big_madt[moff + 1] = 12u;
+            big_madt[moff + 2] = (uint8_t)i;
+            st_wr32(big_madt + moff + 4, 0xFEC00000u + i * 0x1000u);
+            st_wr32(big_madt + moff + 8, i * 24u);
+            moff += 12u;
+        }
+        st_wr32(big_madt + 4, moff);
+        st_fix_csum(big_madt, moff, 9u);
+        if (acpi_parse_madt(big_madt, moff, &parsed) != ACPI_ERR_OVERFLOW)
+            selftest_fail("acpi_apic", "S0.4: MADT with >ACPI_MAX_IOAPICS did not return ACPI_ERR_OVERFLOW");
+        neg_ok++;
+
+        /* MADT with ACPI_MAX_CPUS + 2 CPUs must cap at ACPI_MAX_CPUS and record cpu_ignored == 2. */
+        memset(big_madt, 0, sizeof(big_madt));
+        memcpy(big_madt, "APIC", 4u);
+        st_wr32(big_madt + 36, 0xFEE00000u);
+        moff = 44u;
+        big_madt[moff + 0] = 1u; big_madt[moff + 1] = 12u;
+        st_wr32(big_madt + moff + 4, 0xFEC00000u); st_wr32(big_madt + moff + 8, 0u);
+        moff += 12u;
+        for (uint32_t i = 0; i < ACPI_MAX_CPUS + 2u; i++) {
+            big_madt[moff + 0] = 0u;
+            big_madt[moff + 1] = 8u;
+            big_madt[moff + 2] = (uint8_t)i;
+            big_madt[moff + 3] = (uint8_t)i;
+            st_wr32(big_madt + moff + 4, 1u);
+            moff += 8u;
+        }
+        st_wr32(big_madt + 4, moff);
+        st_fix_csum(big_madt, moff, 9u);
+        memset(&parsed, 0, sizeof(parsed));
+        if (acpi_parse_madt(big_madt, moff, &parsed) != ACPI_OK ||
+            parsed.cpu_count != ACPI_MAX_CPUS || parsed.cpu_ignored != 2u)
+            selftest_fail("acpi_apic", "S0.4: MADT CPU cap/cpu_ignored count wrong");
+        neg_ok++;
+
+        /* S0.4: IOAPIC pins > 240 and overlapping GSI ranges must be rejected. */
+        uint32_t b_bad[2] = { 0u, 16u };
+        uint32_t p_bad[2] = { 24u, 24u };
+        if (apic_validate_ioapic_ranges(b_bad, p_bad, 2u) == 0)
+            selftest_fail("acpi_apic", "S0.4: overlapping IOAPIC GSI ranges not rejected");
+        neg_ok++;
+        uint32_t b_hi[1] = { 0u };
+        uint32_t p_hi[1] = { 241u };
+        if (apic_validate_ioapic_ranges(b_hi, p_hi, 1u) == 0)
+            selftest_fail("acpi_apic", "S0.4: IOAPIC pins > 240 not rejected");
+        neg_ok++;
+        uint32_t b_ok[2] = { 0u, 24u };
+        uint32_t p_ok[2] = { 24u, 24u };
+        if (apic_validate_ioapic_ranges(b_ok, p_ok, 2u) != 0)
+            selftest_fail("acpi_apic", "S0.4: valid disjoint IOAPIC GSI ranges rejected");
+
+        /* S0.5: IOAPIC destination APIC ID > 255 must be rejected. */
+        if (apic_validate_ioapic_dest(256u) == 0 || apic_validate_ioapic_dest(0x102u) == 0)
+            selftest_fail("acpi_apic", "S0.5: IOAPIC dest APIC ID > 255 not rejected");
+        if (apic_validate_ioapic_dest(0u) != 0 || apic_validate_ioapic_dest(255u) != 0)
+            selftest_fail("acpi_apic", "S0.5: valid 8-bit IOAPIC dest rejected");
+        neg_ok++;
+    }
+
     /* 6. x2APIC MSR mapping helper + live APIC/PIC/LAPIC-timer/scheduler checks. */
     if (apic_x2apic_msr_for_reg(LAPIC_REG_ID)        != 0x802u ||
         apic_x2apic_msr_for_reg(LAPIC_REG_EOI)       != 0x80Bu ||
@@ -4960,6 +5030,19 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
      * 1000 Hz LAPIC timer when MADT is present (8259 PIC + PIT is fallback only). */
     pic_remap_masked();
     mouse_init();
+#ifdef DIMON_SELFTEST
+    const char *apic_fault_name = NULL;
+    if (cmdline_has_token("apic_fail=ioapic_map")) {
+        apic_set_fault_inject(APIC_FAULT_IOAPIC_MAP);
+        apic_fault_name = "ioapic_map";
+    } else if (cmdline_has_token("apic_fail=route")) {
+        apic_set_fault_inject(APIC_FAULT_ROUTE);
+        apic_fault_name = "route";
+    } else if (cmdline_has_token("apic_fail=calib")) {
+        apic_set_fault_inject(APIC_FAULT_CALIB);
+        apic_fault_name = "calib";
+    }
+#endif
     if (apic_init(acpi_get_info()) == 0) {
         sti();
         serial_printf("[DimonOS] Hardware initialized (%s + IOAPIC, IDT, LAPIC Timer 1000Hz [%s], PS/2 Kbd, PS/2 Mouse 800x600).\n",
@@ -5114,6 +5197,22 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     }
     if (cmdline_has_token("test=acpi_apic")) {
         selftest_acpi_apic();
+    }
+    if (apic_fault_name != NULL) {
+        if (apic_is_active()) {
+            selftest_fail("apic_fallback", "APIC remained active despite fault injection");
+        }
+        uint64_t p0 = g_pit_irq0_ticks;
+        for (uint32_t iter = 0; iter < 5000u; iter++) {
+            if (g_pit_irq0_ticks >= p0 + 1000ULL) break;
+            hlt();
+        }
+        uint64_t p_delta = g_pit_irq0_ticks - p0;
+        if (p_delta < 1000ULL || g_lapic_timer_ticks != 0ULL) {
+            selftest_fail("apic_fallback", "PIT fallback did not advance >= 1000 ticks");
+        }
+        serial_printf("[TEST] apic_fallback PASS: fault=%s pit_ticks=%llu lapic_timer=0\n",
+                      apic_fault_name, (unsigned long long)g_pit_irq0_ticks);
     }
     if (cmdline_has_token("test=napp")) {
         int nrc = desktop_selftest_napp(&vm, "/SNAKE.APP");
