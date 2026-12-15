@@ -125,7 +125,7 @@ def run_boot_and_shutdown(root, iso, out, mem_arg, label, timeout_s=60):
             p.unlink()
 
     cmd = [
-        "qemu-system-x86_64", "-accel", "tcg", "-cdrom", str(iso),
+        "qemu-system-x86_64", "-accel", "tcg", "-cpu", "qemu64,+smep,+smap", "-cdrom", str(iso),
         "-boot", "d", "-m", mem_arg, "-vga", "std", "-display", "none",
         "-serial", f"file:{serial}",
         "-monitor", f"unix:{monitor},server=on,wait=off",

@@ -391,6 +391,7 @@ gdt64_high_ptr:
 .global g_boot_efer_lo
 .global g_boot_nx_ok
 .global g_kernel_phys_delta
+.global g_syscall_iretq_fallbacks
 g_boot_long_mode_ok:
     .long 0
 g_boot_efer_lo:
@@ -399,6 +400,8 @@ g_boot_nx_ok:
     .long 0
 .align 8
 g_kernel_phys_delta:
+    .quad 0
+g_syscall_iretq_fallbacks:
     .quad 0
 
 .section .bss
@@ -703,6 +706,7 @@ syscall_entry:
     sysretq
 
 .Lsyscall_use_iretq:
+    incq g_syscall_iretq_fallbacks(%rip)
     popq %r15
     popq %r14
     popq %r13
@@ -899,5 +903,26 @@ IRQ_STUB default_isr_stub, default_isr_c_handler
 _dimon_iso_start:
     .incbin DISK_IMAGE_PATH
 _dimon_iso_end:
+
+#ifdef DIMON_SELFTEST
+.macro EMBED_USER_BIN sym, filename
+.align 8
+.global _user_bin_\sym\()_start
+.global _user_bin_\sym\()_end
+_user_bin_\sym\()_start:
+    .incbin "\filename"
+_user_bin_\sym\()_end:
+.endm
+
+EMBED_USER_BIN worker_a,         worker_a.bin
+EMBED_USER_BIN worker_b,         worker_b.bin
+EMBED_USER_BIN syscall_neg,      syscall_neg.bin
+EMBED_USER_BIN crash_null,       crash_null.bin
+EMBED_USER_BIN crash_code_write, crash_code_write.bin
+EMBED_USER_BIN crash_kern_read,  crash_kern_read.bin
+EMBED_USER_BIN crash_priv,       crash_priv.bin
+EMBED_USER_BIN crash_ud2,        crash_ud2.bin
+EMBED_USER_BIN crash_div0,       crash_div0.bin
+#endif
 
 .section .note.GNU-stack,"",@progbits

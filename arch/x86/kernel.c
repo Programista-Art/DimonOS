@@ -409,6 +409,7 @@ extern uint32_t g_boot_long_mode_ok;
 extern uint32_t g_boot_efer_lo;
 extern uint32_t g_boot_nx_ok;
 extern uint64_t g_kernel_phys_delta;
+extern volatile uint64_t g_syscall_iretq_fallbacks;
 extern uint8_t  _kernel_phys_start[];
 
 #ifdef DIMON_SELFTEST
@@ -2793,6 +2794,221 @@ static void selftest_vmm_as(void) {
     serial_printf("[TEST] vmm_as PASS: isolation=OK dyn_share=OK shared_own=OK neg_checks=%d leak=0 free_restored=%llu\n",
                   neg_ok, (unsigned long long)free_before);
 }
+
+static void selftest_smep(void) {
+    if (!g_cpu_smep) selftest_fail("smep", "SMEP is not enabled on this CPU");
+    VmmAddressSpace as;
+    if (vmm_as_create(&as) != 0) selftest_fail("smep", "vmm_as_create failed");
+    uint64_t pa = pmm_alloc_frame();
+    void *hh = pa ? vmm_phys_to_hhdm(pa) : NULL;
+    if (!pa || !hh) selftest_fail("smep", "alloc frame failed");
+    memset(hh, 0, PAGE_SIZE);
+    ((uint8_t *)hh)[0] = 0xC3; /* retq */
+    const uintptr_t uva = (uintptr_t)0x0000000040000000ULL;
+    if (vmm_as_map_user_page(&as, uva, pa, PTE_OWNED) != 0) selftest_fail("smep", "map user R-X failed");
+    if (vmm_as_switch(&as) != 0) selftest_fail("smep", "switch to user AS failed");
+    serial_puts("[TEST] Triggering deliberate SMEP violation (Ring 0 exec of user R-X page, ErrCode=0x11)...\n");
+    void (*ufn)(void) = (void (*)(void))uva;
+    ufn();
+    selftest_fail("smep", "SMEP violation did not fault");
+}
+
+static void selftest_smap(void) {
+    if (!g_cpu_smap) selftest_fail("smap", "SMAP is not enabled on this CPU");
+    VmmAddressSpace as;
+    if (vmm_as_create(&as) != 0) selftest_fail("smap", "vmm_as_create failed");
+    uint64_t pa = pmm_alloc_frame();
+    void *hh = pa ? vmm_phys_to_hhdm(pa) : NULL;
+    if (!pa || !hh) selftest_fail("smap", "alloc frame failed");
+    memset(hh, 0, PAGE_SIZE);
+    *(uint64_t *)hh = 0x1122334455667788ULL;
+    const uintptr_t uva = (uintptr_t)0x0000000040000000ULL;
+    if (vmm_as_map_user_page(&as, uva, pa, PTE_WRITABLE | PTE_NX | PTE_OWNED) != 0) {
+        selftest_fail("smap", "map user RW- failed");
+    }
+    if (vmm_as_switch(&as) != 0) selftest_fail("smap", "switch to user AS failed");
+    serial_puts("[TEST] Triggering deliberate SMAP violation (Ring 0 direct read of user page without stac, ErrCode=0x1)...\n");
+    volatile uint64_t val = *(const volatile uint64_t *)uva;
+    (void)val;
+    selftest_fail("smap", "SMAP violation did not fault");
+}
+
+extern const uint8_t _user_bin_worker_a_start[],         _user_bin_worker_a_end[];
+extern const uint8_t _user_bin_worker_b_start[],         _user_bin_worker_b_end[];
+extern const uint8_t _user_bin_syscall_neg_start[],      _user_bin_syscall_neg_end[];
+extern const uint8_t _user_bin_crash_null_start[],       _user_bin_crash_null_end[];
+extern const uint8_t _user_bin_crash_code_write_start[], _user_bin_crash_code_write_end[];
+extern const uint8_t _user_bin_crash_kern_read_start[],  _user_bin_crash_kern_read_end[];
+extern const uint8_t _user_bin_crash_priv_start[],       _user_bin_crash_priv_end[];
+extern const uint8_t _user_bin_crash_ud2_start[],        _user_bin_crash_ud2_end[];
+extern const uint8_t _user_bin_crash_div0_start[],       _user_bin_crash_div0_end[];
+
+static int selftest_user_count(void) {
+    uintptr_t flags = irq_save();
+    reap_zombies_locked();
+    int n = 0;
+    for (int i = 1; i < MAX_THREADS; i++) {
+        if (g_threads[i].is_user && g_threads[i].state != TH_FREE && g_threads[i].state != TH_ZOMBIE) {
+            n++;
+        }
+    }
+    irq_restore(flags);
+    return n;
+}
+
+static void selftest_wait_users(const char *phase) {
+    uint32_t start = g_ticks_ms;
+    while (selftest_user_count() > 0) {
+        if (g_ticks_ms - start > 10000u) {
+            selftest_fail("usermode", phase);
+        }
+        thread_yield();
+    }
+}
+
+/* Spawn a Ring 3 process whose 2-byte `syscall` sits at 0x00007FFFFFFFFFFE,
+ * so the CPU saves non-canonical RIP 0x0000800000000000 into RCX (CVE-2012-0217). */
+static int selftest_spawn_noncanon_sysret(void) {
+    uintptr_t flags = irq_save();
+    reap_zombies_locked();
+    int slot = -1;
+    for (int i = 1; i < MAX_THREADS; i++) {
+        if (g_threads[i].state == TH_FREE) { slot = i; break; }
+    }
+    if (slot < 0) { irq_restore(flags); return -1; }
+
+    Thread *t = &g_threads[slot];
+    uintptr_t *stk = (uintptr_t *)vmm_alloc_thread_stack(slot, TH_STACK_BYTES);
+    if (!stk) { irq_restore(flags); return -1; }
+    if (vmm_as_create(&t->as_storage) != 0) {
+        vmm_free_thread_stack(slot);
+        irq_restore(flags);
+        return -1;
+    }
+
+    uint64_t code_pa = pmm_alloc_frame();
+    uint8_t *hh = code_pa ? (uint8_t *)vmm_phys_to_hhdm(code_pa) : NULL;
+    if (!code_pa || !hh) {
+        if (code_pa) pmm_free_frame(code_pa);
+        goto fail;
+    }
+    memset(hh, 0x90, PAGE_SIZE);
+    /* 0x00007FFFFFFFFFF9: mov $3, %eax (DIMON_SYS_GET_PID); 0x00007FFFFFFFFFFE: syscall */
+    hh[0xFF9] = 0xB8; hh[0xFFA] = 0x03; hh[0xFFB] = 0x00; hh[0xFFC] = 0x00; hh[0xFFD] = 0x00;
+    hh[0xFFE] = 0x0F; hh[0xFFF] = 0x05;
+
+    if (vmm_as_map_user_page(&t->as_storage, (uintptr_t)0x00007FFFFFFFF000ULL, code_pa, PTE_OWNED) != 0) {
+        pmm_free_frame(code_pa);
+        goto fail;
+    }
+
+    uint64_t stk_pa = pmm_alloc_frame();
+    void *shh = stk_pa ? vmm_phys_to_hhdm(stk_pa) : NULL;
+    if (!stk_pa || !shh) {
+        if (stk_pa) pmm_free_frame(stk_pa);
+        goto fail;
+    }
+    memset(shh, 0, PAGE_SIZE);
+    if (vmm_as_map_user_page(&t->as_storage, (uintptr_t)USER_STACK_BASE, stk_pa,
+                             PTE_WRITABLE | PTE_NX | PTE_OWNED) != 0) {
+        pmm_free_frame(stk_pa);
+        goto fail;
+    }
+
+    t->pid = slot;
+    t->state = TH_READY;
+    t->is_user = 1;
+    t->exit_code = 0;
+    t->ticks = 0;
+    t->entry = NULL;
+    t->as = &t->as_storage;
+    t->stack = stk;
+    uintptr_t stack_top = (uintptr_t)(t->stack + TH_STACK_WORDS) & ~(uintptr_t)15u;
+    t->kstack_top = (uint64_t)stack_top;
+    t->user_entry = 0x00007FFFFFFFFFF9ULL;
+    t->user_rsp = USER_STACK_BASE + PAGE_SIZE - 16ULL;
+    t->mmap_next = USER_MMAP_BASE;
+    snprintf(t->name, sizeof(t->name), "crash_noncanon");
+
+    struct thread_ctx *ctx = (struct thread_ctx *)(stack_top - sizeof(struct thread_ctx));
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->rip = (uint64_t)(uintptr_t)user_thread_trampoline;
+    t->rsp = (uintptr_t *)ctx;
+
+    int pid = t->pid;
+    irq_restore(flags);
+    return pid;
+
+fail:
+    vmm_as_destroy(&t->as_storage);
+    vmm_free_thread_stack(slot);
+    memset(t, 0, sizeof(*t));
+    t->pid = -1;
+    t->state = TH_FREE;
+    irq_restore(flags);
+    return -1;
+}
+
+static void selftest_usermode(void) {
+    uint64_t free_before = pmm_free_frames();
+
+    /* Batch 1: two concurrent user processes interleaving debug_write, yield, and mem_map_anon. */
+    int pa = process_spawn_flat("worker_a", _user_bin_worker_a_start, PAGE_SIZE,
+                                (size_t)(_user_bin_worker_a_end - _user_bin_worker_a_start));
+    int pb = process_spawn_flat("worker_b", _user_bin_worker_b_start, PAGE_SIZE,
+                                (size_t)(_user_bin_worker_b_end - _user_bin_worker_b_start));
+    if (pa <= 0 || pb <= 0) selftest_fail("usermode", "failed to spawn worker_a/worker_b");
+    selftest_wait_users("timeout waiting for worker_a/worker_b");
+
+    /* Batch 2: hostile syscall argument negative test suite. */
+    int pn = process_spawn_flat("syscall_neg", _user_bin_syscall_neg_start, PAGE_SIZE,
+                                (size_t)(_user_bin_syscall_neg_end - _user_bin_syscall_neg_start));
+    if (pn <= 0) selftest_fail("usermode", "failed to spawn syscall_neg");
+    selftest_wait_users("timeout waiting for syscall_neg");
+
+    /* Batch 3: crash containment (null, code write, kernel read, privileged insn) with healthy survivor. */
+    if (process_spawn_flat("survivor_a", _user_bin_worker_a_start, PAGE_SIZE,
+                           (size_t)(_user_bin_worker_a_end - _user_bin_worker_a_start)) <= 0 ||
+        process_spawn_flat("crash_null", _user_bin_crash_null_start, PAGE_SIZE,
+                           (size_t)(_user_bin_crash_null_end - _user_bin_crash_null_start)) <= 0 ||
+        process_spawn_flat("crash_codewr", _user_bin_crash_code_write_start, PAGE_SIZE,
+                           (size_t)(_user_bin_crash_code_write_end - _user_bin_crash_code_write_start)) <= 0 ||
+        process_spawn_flat("crash_kread", _user_bin_crash_kern_read_start, PAGE_SIZE,
+                           (size_t)(_user_bin_crash_kern_read_end - _user_bin_crash_kern_read_start)) <= 0 ||
+        process_spawn_flat("crash_priv", _user_bin_crash_priv_start, PAGE_SIZE,
+                           (size_t)(_user_bin_crash_priv_end - _user_bin_crash_priv_start)) <= 0) {
+        selftest_fail("usermode", "failed to spawn batch 3 crashers");
+    }
+    selftest_wait_users("timeout waiting for batch 3 crashers + survivor_a");
+
+    /* Batch 4: crash containment (#UD, #DE, CVE-2012-0217 non-canonical sysret) with healthy survivor. */
+    uint64_t fb_before = g_syscall_iretq_fallbacks;
+    if (process_spawn_flat("survivor_b", _user_bin_worker_b_start, PAGE_SIZE,
+                           (size_t)(_user_bin_worker_b_end - _user_bin_worker_b_start)) <= 0 ||
+        process_spawn_flat("crash_ud2", _user_bin_crash_ud2_start, PAGE_SIZE,
+                           (size_t)(_user_bin_crash_ud2_end - _user_bin_crash_ud2_start)) <= 0 ||
+        process_spawn_flat("crash_div0", _user_bin_crash_div0_start, PAGE_SIZE,
+                           (size_t)(_user_bin_crash_div0_end - _user_bin_crash_div0_start)) <= 0 ||
+        selftest_spawn_noncanon_sysret() <= 0) {
+        selftest_fail("usermode", "failed to spawn batch 4 crashers");
+    }
+    selftest_wait_users("timeout waiting for batch 4 crashers + survivor_b");
+    uint64_t fb_delta = g_syscall_iretq_fallbacks - fb_before;
+    if (fb_delta != 1ULL) {
+        selftest_fail("usermode", "non-canonical return RIP did not trigger syscall iretq fallback");
+    }
+
+    /* Ensure final reap and verify exact 0 physical frame leaks across all 12 user processes. */
+    if (selftest_user_count() != 0) selftest_fail("usermode", "user processes still active");
+    if (pmm_free_frames() != free_before) {
+        serial_printf("[TEST] usermode FAIL: frame leak before=%llu after=%llu\n",
+                      (unsigned long long)free_before, (unsigned long long)pmm_free_frames());
+        serial_puts("System halted.\n");
+        for (;;) { cli(); hlt(); }
+    }
+    serial_printf("[TEST] usermode PASS: leak=0 iretq_fallback=%llu free_restored=%llu\n",
+                  (unsigned long long)fb_delta, (unsigned long long)free_before);
+}
 #endif
 
 /* --- Kernel Main --- */
@@ -2880,12 +3096,23 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     if (cmdline_has_token("test=vmm_as")) {
         selftest_vmm_as();
     }
+    if (cmdline_has_token("test=smep")) {
+        selftest_smep();
+    }
+    if (cmdline_has_token("test=smap")) {
+        selftest_smap();
+    }
 #endif
 
     /* Preemptive threads + background worker */
     thread_init();
     thread_start_workers();
     serial_puts("[DimonOS] Thread scheduler online (round-robin, 10ms quantum).\n");
+#ifdef DIMON_SELFTEST
+    if (cmdline_has_token("test=usermode")) {
+        selftest_usermode();
+    }
+#endif
 
     /* Initialize DimonSystem state and allocate paged VRAM back-buffer via kmalloc */
     static DimonSystem vm;
