@@ -5,7 +5,9 @@
 #include "ata.h"
 #include "mm.h"
 #include "syscall.h"
+#include "elf.h"
 #include "../../dimon64.h"
+#include "../../dimonfs.h"
 #include "../../kernel_runtime.h"
 #include "../../desktop.h"
 #include "../../font8x16.h"
@@ -1591,7 +1593,8 @@ void thread_yield(void) {
     irq_restore(flags);
 }
 
-/* --- User-Mode Process Lifecycle & Syscall ABI v1 --- */
+/* --- User-Mode Process Lifecycle & Syscall ABI v2 --- */
+static DimonDisk *g_root_disk = NULL;
 extern void enter_usermode_trampoline(uint64_t entry_rip, uint64_t user_rsp) __attribute__((noreturn));
 extern void syscall_entry(void);
 
@@ -1822,6 +1825,58 @@ static int64_t sys_mem_unmap(uint64_t addr, uint64_t len) {
     return 0;
 }
 
+static int copy_string_from_user(char *dst, size_t max_len, uint64_t user_src) {
+    if (!dst || max_len == 0) return -DIMON_EINVAL;
+    if (user_src < USER_VA_MIN || user_src >= USER_VA_MAX) return -DIMON_EFAULT;
+
+    size_t copied = 0;
+    while (copied < max_len) {
+        uint64_t cur = user_src + copied;
+        if (cur < user_src || cur >= USER_VA_MAX) return -DIMON_EFAULT;
+        size_t page_rem = (size_t)(PAGE_SIZE - (cur & (PAGE_SIZE - 1ULL)));
+        size_t want = max_len - copied;
+        if (want > page_rem) want = page_rem;
+        if (want > (size_t)(USER_VA_MAX - cur)) want = (size_t)(USER_VA_MAX - cur);
+        if (want == 0) return -DIMON_EFAULT;
+
+        if (copy_from_user(dst + copied, (const void *)(uintptr_t)cur, want) != 0) {
+            return -DIMON_EFAULT;
+        }
+        for (size_t i = 0; i < want; i++) {
+            if (dst[copied + i] == '\0') {
+                return 0;
+            }
+        }
+        copied += want;
+    }
+    return -DIMON_ENAMETOOLONG;
+}
+
+static int validate_spawn_path(const char *path) {
+    if (!path || path[0] != '/' || path[1] == '\0') return -DIMON_EINVAL;
+    for (size_t i = 0; path[i] != '\0'; i++) {
+        uint8_t c = (uint8_t)path[i];
+        if (c < 0x20u || c >= 0x7Fu) return -DIMON_EINVAL;
+        if (path[i] == '.' && path[i + 1] == '.') return -DIMON_EINVAL;
+    }
+    return 0;
+}
+
+static const char *path_basename(const char *path) {
+    const char *base = path;
+    for (const char *p = path; *p; p++) {
+        if (*p == '/' && p[1] != '\0') base = p + 1;
+    }
+    return base;
+}
+
+static int64_t sys_spawn(uint64_t user_path) {
+    char kpath[DIMON_SPAWN_PATH_MAX];
+    int crc = copy_string_from_user(kpath, sizeof(kpath), user_path);
+    if (crc != 0) return (int64_t)crc;
+    return (int64_t)process_spawn_elf_fs(kpath);
+}
+
 void syscall_c_dispatch(struct syscall_frame *f) {
     if (!f || !g_current || !g_current->is_user) {
         if (f) f->rax = (uint64_t)(int64_t)(-DIMON_EPERM);
@@ -1855,6 +1910,9 @@ void syscall_c_dispatch(struct syscall_frame *f) {
         break;
     case DIMON_SYS_MEM_UNMAP:
         ret = sys_mem_unmap(f->rdi, f->rsi);
+        break;
+    case DIMON_SYS_SPAWN:
+        ret = sys_spawn(f->rdi);
         break;
     default:
         ret = -DIMON_ENOSYS;
@@ -2002,6 +2060,147 @@ spawn_fail:
     t->state = TH_FREE;
     irq_restore(flags);
     return -1;
+}
+
+int process_spawn_elf_buf(const char *name, const char *argv0, const uint8_t *buf, size_t len) {
+    if (g_require_smep_smap && (!g_cpu_smep || !g_cpu_smap)) {
+        serial_printf("[SEC] Refusing to start user process '%s': require_smep_smap=1 set but SMEP=%s SMAP=%s\n",
+                      name ? name : "user",
+                      g_cpu_smep ? "ON" : "OFF",
+                      g_cpu_smap ? "ON" : "OFF");
+        return -DIMON_EPERM;
+    }
+    if (!buf || len < 64u || len > ELF_MAX_FILE_SIZE) {
+        return -DIMON_ENOEXEC;
+    }
+
+    uintptr_t flags = irq_save();
+    reap_zombies_locked();
+
+    int slot = -1;
+    for (int i = 1; i < MAX_THREADS; i++) {
+        if (g_threads[i].state == TH_FREE) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        irq_restore(flags);
+        return -DIMON_ENOMEM;
+    }
+
+    VmmAddressSpace as_tmp;
+    memset(&as_tmp, 0, sizeof(as_tmp));
+    if (vmm_as_create(&as_tmp) != 0) {
+        irq_restore(flags);
+        return -DIMON_ENOMEM;
+    }
+
+    uint64_t entry_va = 0;
+    uint64_t user_rsp = 0;
+    const char *a0 = (argv0 && argv0[0]) ? argv0 : (name ? name : "user");
+    int rc = elf64_load_image(&as_tmp, buf, len, a0, g_proc_max_pages, &entry_va, &user_rsp);
+    if (rc != 0) {
+        vmm_as_destroy(&as_tmp);
+        irq_restore(flags);
+        return rc;
+    }
+
+    uintptr_t *stk = (uintptr_t *)vmm_alloc_thread_stack(slot, TH_STACK_BYTES);
+    if (!stk) {
+        vmm_as_destroy(&as_tmp);
+        irq_restore(flags);
+        return -DIMON_ENOMEM;
+    }
+
+    Thread *t = &g_threads[slot];
+    t->as_storage = as_tmp;
+    t->pid = slot;
+    t->state = TH_READY;
+    t->is_user = 1;
+    t->kill_pending = 0;
+    t->kill_code = 0;
+    t->in_syscall = 0;
+    t->exit_code = 0;
+    t->ticks = 0;
+    t->entry = NULL;
+    t->as = &t->as_storage;
+    t->stack = stk;
+    uintptr_t stack_top = (uintptr_t)(t->stack + TH_STACK_WORDS) & ~(uintptr_t)15u;
+    t->kstack_top = (uint64_t)stack_top;
+    t->user_entry = entry_va;
+    t->user_rsp = user_rsp;
+    t->mmap_next = USER_MMAP_BASE;
+    snprintf(t->name, sizeof(t->name), "%s", name ? name : "user");
+
+    struct thread_ctx *ctx = (struct thread_ctx *)(stack_top - sizeof(struct thread_ctx));
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->rip = (uint64_t)(uintptr_t)user_thread_trampoline;
+    t->rsp = (uintptr_t *)ctx;
+
+    int pid = t->pid;
+    irq_restore(flags);
+    return pid;
+}
+
+int process_spawn_elf_fs(const char *path) {
+    if (g_require_smep_smap && (!g_cpu_smep || !g_cpu_smap)) {
+        serial_printf("[SEC] Refusing to start user process '%s': require_smep_smap=1 set but SMEP=%s SMAP=%s\n",
+                      path ? path : "user",
+                      g_cpu_smep ? "ON" : "OFF",
+                      g_cpu_smap ? "ON" : "OFF");
+        return -DIMON_EPERM;
+    }
+    int vrc = validate_spawn_path(path);
+    if (vrc != 0) return vrc;
+
+    uintptr_t flags = irq_save();
+    if (!g_root_disk || !g_root_disk->disk_data || g_root_disk->disk_sectors == 0) {
+        irq_restore(flags);
+        return -DIMON_ENOENT;
+    }
+
+    Dimon64DirEnt ent;
+    memset(&ent, 0, sizeof(ent));
+    int drc = dimonfs_stat(g_root_disk, path, &ent);
+    if (drc != DFS_OK) {
+        irq_restore(flags);
+        if (drc == DFS_ERR_NOT_FOUND) return -DIMON_ENOENT;
+        if (drc == DFS_ERR_IS_DIR) return -DIMON_EACCES;
+        return -DIMON_EINVAL;
+    }
+    if (ent.attributes & 0x10u) {
+        irq_restore(flags);
+        return -DIMON_EACCES;
+    }
+    if (ent.size < 64u || ent.size > ELF_MAX_FILE_SIZE) {
+        irq_restore(flags);
+        return -DIMON_ENOEXEC;
+    }
+
+    uint8_t *buf = (uint8_t *)kmalloc(ent.size);
+    if (!buf) {
+        irq_restore(flags);
+        return -DIMON_ENOMEM;
+    }
+
+    uint32_t actual_size = 0;
+    int rrc = dimonfs_read(g_root_disk, path, 0, buf, ent.size, &actual_size);
+    irq_restore(flags);
+
+    if (rrc < 0 || (uint32_t)rrc != ent.size || actual_size != ent.size) {
+        uintptr_t fl2 = irq_save();
+        kfree(buf);
+        irq_restore(fl2);
+        return -DIMON_ENOEXEC;
+    }
+
+    int pid_or_err = process_spawn_elf_buf(path_basename(path), path, buf, (size_t)actual_size);
+
+    uintptr_t fl2 = irq_save();
+    kfree(buf);
+    irq_restore(fl2);
+    return pid_or_err;
 }
 
 /* Test background worker: advances a 1 Hz uptime counter to prove preemption. */
@@ -3439,6 +3638,8 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
         serial_puts("[STORAGE] Mode=READ-ONLY embedded | Save reports no writable disk.\n");
     else
         serial_puts("[STORAGE] Mode=DISK UNAVAILABLE/ERROR | Open may fail.\n");
+
+    g_root_disk = (DimonDisk *)&vm;
 
     /* Launch the native C desktop (Window Manager + 7 apps).
      * No os.bin / vm_step: all guest logic lives in desktop.c. */
