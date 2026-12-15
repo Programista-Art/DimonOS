@@ -4,6 +4,7 @@
 #include "io.h"
 #include "ata.h"
 #include "mm.h"
+#include "syscall.h"
 #include "../../dimon64.h"
 #include "../../kernel_runtime.h"
 #include "../../desktop.h"
@@ -725,6 +726,139 @@ static void pic_remap(void) {
     outb(0xA1, 0xEF); io_wait();
 }
 
+/* --- MSR & Per-CPU Local State (GS Base / Kernel GS Base) --- */
+#define MSR_IA32_EFER           0xC0000080u
+#define MSR_IA32_STAR           0xC0000081u
+#define MSR_IA32_LSTAR          0xC0000082u
+#define MSR_IA32_FMASK          0xC0000084u
+#define MSR_IA32_GS_BASE        0xC0000101u
+#define MSR_IA32_KERNEL_GS_BASE 0xC0000102u
+
+static inline uint64_t rdmsr(uint32_t msr) {
+    uint32_t lo = 0, hi = 0;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static inline void wrmsr(uint32_t msr, uint64_t val) {
+    uint32_t lo = (uint32_t)(val & 0xFFFFFFFFULL);
+    uint32_t hi = (uint32_t)(val >> 32);
+    __asm__ volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi) : "memory");
+}
+
+typedef struct {
+    uint64_t kernel_rsp;  /* offset 0: current thread's kernel stack top */
+    uint64_t user_rsp;    /* offset 8: scratch user RSP saved on syscall entry */
+} CpuLocal;
+
+_Static_assert(offsetof(CpuLocal, kernel_rsp) == 0, "CpuLocal.kernel_rsp must be at offset 0");
+_Static_assert(offsetof(CpuLocal, user_rsp) == 8, "CpuLocal.user_rsp must be at offset 8");
+
+static CpuLocal g_cpu0 __attribute__((aligned(64)));
+
+struct ex_table_entry {
+    uint64_t fault_rip;
+    uint64_t fixup_rip;
+};
+
+extern const struct ex_table_entry _ex_table_start[];
+extern const struct ex_table_entry _ex_table_end[];
+extern const uint64_t _smap_patch_start[];
+extern const uint64_t _smap_patch_end[];
+extern int copy_user_raw_asm(void *dst, const void *src, size_t len);
+
+static int g_cpu_smep = 0;
+static int g_cpu_smap = 0;
+
+static void cpu_security_init(void) {
+    uint32_t max_leaf = 0, ebx = 0, ecx = 0, edx = 0;
+    __asm__ volatile("cpuid" : "=a"(max_leaf), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0u));
+
+    int has_smep = 0;
+    int has_smap = 0;
+    if (max_leaf >= 7u) {
+        uint32_t eax7 = 7u, ebx7 = 0, ecx7 = 0, edx7 = 0;
+        __asm__ volatile("cpuid"
+                         : "+a"(eax7), "=b"(ebx7), "+c"(ecx7), "=d"(edx7)
+                         : );
+        has_smep = (ebx7 & (1u << 7)) != 0;
+        has_smap = (ebx7 & (1u << 20)) != 0;
+    }
+
+    uint64_t cr4 = 0;
+    __asm__ volatile("movq %%cr4, %0" : "=r"(cr4));
+
+    if (has_smep) {
+        cr4 |= (1ULL << 20); /* CR4.SMEP */
+        g_cpu_smep = 1;
+    } else {
+        serial_puts("[WARN] CPU lacks SMEP (CPUID 7.0 EBX bit 7); supervisor user-exec protection disabled.\n");
+    }
+
+    if (has_smap) {
+        cr4 |= (1ULL << 21); /* CR4.SMAP */
+        g_cpu_smap = 1;
+    } else {
+        /* Single boot-time patch loop: replace every stac/clac site with 3-byte NOPs
+         * before vmm_init() locks kernel .text to R-X. */
+        size_t patched = 0;
+        for (const uint64_t *p = _smap_patch_start; p < _smap_patch_end; p++) {
+            uint8_t *site = (uint8_t *)(uintptr_t)(*p);
+            if (site[0] == 0x0F && site[1] == 0x01 && (site[2] == 0xCA || site[2] == 0xCB)) {
+                site[0] = 0x90;
+                site[1] = 0x90;
+                site[2] = 0x90;
+                patched++;
+            } else {
+                serial_printf("[PANIC] Invalid SMAP patch site at %p (%02X %02X %02X)!\n",
+                              site, site[0], site[1], site[2]);
+                serial_puts("System halted.\n");
+                for (;;) { cli(); hlt(); }
+            }
+        }
+        uint32_t sa = 0, sb = 0, sc = 0, sd = 0;
+        __asm__ volatile("cpuid" : "+a"(sa), "=b"(sb), "=c"(sc), "=d"(sd) : : "memory");
+        serial_printf("[WARN] CPU lacks SMAP (CPUID 7.0 EBX bit 20); patched %llu stac/clac site(s) to NOPs.\n",
+                      (unsigned long long)patched);
+    }
+
+    __asm__ volatile("movq %0, %%cr4" : : "r"(cr4) : "memory");
+    serial_printf("[DimonOS] CPU protections: SMEP=%s SMAP=%s\n",
+                  g_cpu_smep ? "ON" : "OFF",
+                  g_cpu_smap ? "ON" : "OFF");
+}
+
+static int user_range_valid(uintptr_t uaddr, size_t len) {
+    if (len == 0) return 1;
+    uint64_t a = (uint64_t)uaddr;
+    if (a < USER_VA_MIN || a >= USER_VA_MAX) return 0;
+    if ((uint64_t)len > USER_VA_MAX - a) return 0;
+    return 1;
+}
+
+int copy_from_user(void *dst, const void *user_src, size_t len) {
+    if (len == 0) return 0;
+    if (!dst || !user_range_valid((uintptr_t)user_src, len)) {
+        if (dst) memset(dst, 0, len);
+        return -DIMON_EFAULT;
+    }
+    int rc = copy_user_raw_asm(dst, user_src, len);
+    if (rc != 0) {
+        memset(dst, 0, len);
+        return -DIMON_EFAULT;
+    }
+    return 0;
+}
+
+int copy_to_user(void *user_dst, const void *src, size_t len) {
+    if (len == 0) return 0;
+    if (!src || !user_range_valid((uintptr_t)user_dst, len)) {
+        return -DIMON_EFAULT;
+    }
+    int rc = copy_user_raw_asm(user_dst, src, len);
+    return (rc == 0) ? 0 : -DIMON_EFAULT;
+}
+
 /* --- 64-bit TSS + IST Stacks (IST1 = #DF, IST2 = NMI) --- */
 struct tss64 {
     uint32_t reserved0;
@@ -755,7 +889,7 @@ struct gdt_ptr {
     uint64_t base;
 } __attribute__((packed));
 
-extern uint64_t gdt64_high[5];
+extern uint64_t gdt64_high[7];
 extern struct gdt_ptr gdt64_high_ptr;
 extern uint8_t kernel_stack_guard[];
 extern uint8_t kernel_stack_top[];
@@ -767,6 +901,11 @@ static void tss_init(void) {
     g_tss.ist[1]     = (uint64_t)(uintptr_t)(g_ist2_nmi.stack + sizeof(g_ist2_nmi.stack)); /* IST2: NMI */
     g_tss.iomap_base = (uint16_t)sizeof(struct tss64);
 
+    g_cpu0.kernel_rsp = g_tss.rsp0;
+    g_cpu0.user_rsp   = 0;
+    wrmsr(MSR_IA32_GS_BASE, (uint64_t)(uintptr_t)&g_cpu0);
+    wrmsr(MSR_IA32_KERNEL_GS_BASE, 0ULL);
+
     uint64_t base  = (uint64_t)(uintptr_t)&g_tss;
     uint64_t limit = (uint64_t)(sizeof(struct tss64) - 1);
     uint64_t desc_lo = (limit & 0xFFFFULL)
@@ -776,14 +915,14 @@ static void tss_init(void) {
                      | (((base >> 24) & 0xFFULL) << 56);
     uint64_t desc_hi = (base >> 32) & 0xFFFFFFFFULL;
 
-    gdt64_high[3] = desc_lo;
-    gdt64_high[4] = desc_hi;
+    gdt64_high[5] = desc_lo;
+    gdt64_high[6] = desc_hi;
 
-    /* Reload higher-half GDTR so GDT + TSS descriptor are active before ltr. */
+    /* Reload higher-half GDTR so GDT (KCODE/KDATA/UDATA/UCODE/TSS) is active before ltr. */
     __asm__ volatile("lgdt %0" : : "m"(gdt64_high_ptr) : "memory");
-    uint16_t tr_sel = 0x18;
+    uint16_t tr_sel = 0x28;
     __asm__ volatile("ltr %0" : : "r"(tr_sel) : "memory");
-    serial_printf("[DimonOS] 64-bit GDT & TSS loaded (TR=0x18, IST1=#DF@%p, IST2=NMI@%p)\n",
+    serial_printf("[DimonOS] 64-bit GDT & TSS loaded (TR=0x28, UDATA=0x1B, UCODE=0x23, IST1=#DF@%p, IST2=NMI@%p)\n",
                   (void *)(uintptr_t)g_tss.ist[0], (void *)(uintptr_t)g_tss.ist[1]);
 }
 
@@ -960,7 +1099,24 @@ void thread_tick(void);   /* defined below */
 static const char *thread_current_name(void);
 static int thread_current_pid(void);
 
+static uint64_t ex_table_lookup(uint64_t fault_rip) {
+    for (const struct ex_table_entry *e = _ex_table_start; e < _ex_table_end; e++) {
+        if (e->fault_rip == fault_rip) return e->fixup_rip;
+    }
+    return 0;
+}
+
 void exception_c_handler(struct isr_frame *f) {
+    /* Recoverable Ring 0 fault (copy_from_user / copy_to_user / syscall iretq fixup). */
+    if ((f->cs & 3ULL) == 0ULL) {
+        uint64_t fixup = ex_table_lookup(f->rip);
+        if (fixup != 0) {
+            f->rip = fixup;
+            f->rflags &= ~(1ULL << 18); /* Always clear EFLAGS.AC on fixup return */
+            return;
+        }
+    }
+
     cli();
     speaker_stop();
 
@@ -1076,11 +1232,19 @@ enum { TH_FREE = 0, TH_RUNNING = 1, TH_READY = 2, TH_SLEEPING = 3, TH_ZOMBIE = 4
 typedef struct {
     int       pid;
     int       state;
+    int       is_user;
+    int64_t   exit_code;
     char      name[16];
-    uintptr_t *stack;     /* base of the stack array (NULL = main/kernel stack) */
-    uintptr_t *rsp;       /* saved stack pointer */
+    uintptr_t *stack;     /* base of the kernel stack array (NULL = main/kernel stack) */
+    uint64_t  kstack_top; /* top of kernel stack loaded into TSS.rsp0 & CpuLocal.kernel_rsp */
+    uintptr_t *rsp;       /* saved kernel stack pointer */
     uint64_t  ticks;      /* cumulative CPU ticks consumed */
     void    (*entry)(void);
+    VmmAddressSpace *as;  /* active address space (kernel AS for kernel threads, private for user) */
+    VmmAddressSpace as_storage;
+    uint64_t  user_entry;
+    uint64_t  user_rsp;
+    uint64_t  mmap_next;
 } Thread;
 
 static Thread g_threads[MAX_THREADS];
@@ -1098,12 +1262,32 @@ static int thread_current_pid(void) {
 
 static void reap_zombies_locked(void) {
     for (int i = 1; i < MAX_THREADS; i++) {
-        if (&g_threads[i] != g_current && g_threads[i].state == TH_ZOMBIE) {
-            g_threads[i].state = TH_FREE;
-            g_threads[i].pid = -1;
-            g_threads[i].rsp = NULL;
-            g_threads[i].entry = NULL;
-            g_threads[i].name[0] = 0;
+        Thread *t = &g_threads[i];
+        if (t != g_current && t->state == TH_ZOMBIE) {
+            if (t->as && !t->as->is_kernel && t->as->pml4_phys != 0) {
+                if (vmm_current_cr3() == t->as->pml4_phys) {
+                    vmm_as_switch(vmm_kernel_as());
+                }
+                vmm_as_destroy(t->as);
+            }
+            if (t->stack) {
+                vmm_free_thread_stack(i);
+                t->stack = NULL;
+            }
+            t->state = TH_FREE;
+            t->pid = -1;
+            t->is_user = 0;
+            t->exit_code = 0;
+            t->kstack_top = 0;
+            t->rsp = NULL;
+            t->entry = NULL;
+            t->as = NULL;
+            t->as_storage.pml4_phys = 0;
+            t->as_storage.is_kernel = 0;
+            t->user_entry = 0;
+            t->user_rsp = 0;
+            t->mmap_next = 0;
+            t->name[0] = 0;
         }
     }
 }
@@ -1111,19 +1295,20 @@ static void reap_zombies_locked(void) {
 void thread_init(void) {
     uintptr_t flags = irq_save();
     for (int i = 0; i < MAX_THREADS; i++) {
+        memset(&g_threads[i], 0, sizeof(g_threads[i]));
         g_threads[i].pid = -1;
         g_threads[i].state = TH_FREE;
-        g_threads[i].stack = NULL;
-        g_threads[i].rsp = NULL;
-        g_threads[i].ticks = 0;
-        g_threads[i].entry = NULL;
-        g_threads[i].name[0] = 0;
     }
     /* Slot 0 is the main desktop thread (runs on the kernel stack). */
     g_threads[0].pid = 0;
     g_threads[0].state = TH_RUNNING;
+    g_threads[0].is_user = 0;
+    g_threads[0].kstack_top = (uint64_t)(uintptr_t)kernel_stack_top;
+    g_threads[0].as = vmm_kernel_as();
     snprintf(g_threads[0].name, sizeof(g_threads[0].name), "desktop");
     g_current = &g_threads[0];
+    g_tss.rsp0 = g_threads[0].kstack_top;
+    g_cpu0.kernel_rsp = g_threads[0].kstack_top;
     g_slice = 0;
     irq_restore(flags);
 }
@@ -1171,11 +1356,8 @@ int thread_kill(int pid) {
                 schedule_locked();
                 for (;;) { cli(); hlt(); }
             }
-            g_threads[i].state = TH_FREE;
-            g_threads[i].pid = -1;
-            g_threads[i].rsp = NULL;
-            g_threads[i].entry = NULL;
-            g_threads[i].name[0] = 0;
+            g_threads[i].state = TH_ZOMBIE;
+            reap_zombies_locked();
             irq_restore(flags);
             return 0;
         }
@@ -1215,12 +1397,16 @@ int thread_create(const char *name, void (*entry)(void)) {
         }
         t->pid = i;  /* pid == slot for simplicity */
         t->state = TH_READY;
+        t->is_user = 0;
+        t->exit_code = 0;
         t->ticks = 0;
         t->entry = entry;
+        t->as = vmm_kernel_as();
         snprintf(t->name, sizeof(t->name), "%s", name ? name : "worker");
         t->stack = stk;
         /* Build the initial SysV x86_64 context_switch frame at stack top. */
         uintptr_t stack_top = (uintptr_t)(t->stack + TH_STACK_WORDS) & ~(uintptr_t)15u;
+        t->kstack_top = (uint64_t)stack_top;
         struct thread_ctx *ctx = (struct thread_ctx *)(stack_top - sizeof(struct thread_ctx));
         memset(ctx, 0, sizeof(*ctx));
         ctx->rip = (uint64_t)(uintptr_t)thread_trampoline;
@@ -1268,6 +1454,15 @@ static void schedule_locked(void) {
     g_current = next;
     g_slice = 0;
     prev->ticks++;
+
+    VmmAddressSpace *next_as = next->as ? next->as : vmm_kernel_as();
+    uint64_t next_kstack = next->kstack_top ? next->kstack_top : (uint64_t)(uintptr_t)kernel_stack_top;
+    g_tss.rsp0 = next_kstack;
+    g_cpu0.kernel_rsp = next_kstack;
+    if (next_as && next_as->pml4_phys && vmm_current_cr3() != next_as->pml4_phys) {
+        vmm_as_switch(next_as);
+    }
+
     context_switch(&prev->rsp, next->rsp);
     reap_zombies_locked();
 }
@@ -2039,14 +2234,19 @@ static void selftest_vmm_as(void) {
         selftest_fail("vmm_as", "one or more negative map checks unexpectedly succeeded");
     }
 
-    /* Switch CR3 between asA, asB, and kernel; prove hardware isolation at identical VA. */
+    /* Switch CR3 between asA, asB, and kernel; prove hardware isolation via SMAP-safe user copies. */
     if (vmm_as_switch(&asA) != 0 || vmm_current_cr3() != asA.pml4_phys) {
         selftest_fail("vmm_as", "switch to asA failed");
     }
-    volatile uint64_t *uptr = (volatile uint64_t *)va_rw;
-    *uptr = 0xAAAAAAAAAAAAAAAAULL;
-    if (*uptr != 0xAAAAAAAAAAAAAAAAULL) {
-        selftest_fail("vmm_as", "readback in asA failed");
+    uint64_t val_a = 0xAAAAAAAAAAAAAAAAULL, val_b = 0xBBBBBBBBBBBBBBBBULL, rd = 0;
+    if (copy_to_user((void *)va_rw, &val_a, sizeof(val_a)) != 0 ||
+        copy_from_user(&rd, (const void *)va_rw, sizeof(rd)) != 0 || rd != val_a) {
+        selftest_fail("vmm_as", "copy_to_user/copy_from_user in asA failed");
+    }
+    /* Verify .ex_table recovery: copy_from_user on unmapped user VA must return -EFAULT cleanly. */
+    rd = 0x1111222233334444ULL;
+    if (copy_from_user(&rd, (const void *)(uintptr_t)0x0000000040099000ULL, sizeof(rd)) != -DIMON_EFAULT || rd != 0) {
+        selftest_fail("vmm_as", "copy_from_user fault recovery failed");
     }
 
     /* Negative destroy check #12: destroying currently active CR3 must fail. */
@@ -2069,12 +2269,12 @@ static void selftest_vmm_as(void) {
     if (vmm_as_switch(&asB) != 0 || vmm_current_cr3() != asB.pml4_phys) {
         selftest_fail("vmm_as", "switch to asB failed");
     }
-    *uptr = 0xBBBBBBBBBBBBBBBBULL;
-    if (*uptr != 0xBBBBBBBBBBBBBBBBULL) {
-        selftest_fail("vmm_as", "readback in asB failed");
+    if (copy_to_user((void *)va_rw, &val_b, sizeof(val_b)) != 0 ||
+        copy_from_user(&rd, (const void *)va_rw, sizeof(rd)) != 0 || rd != val_b) {
+        selftest_fail("vmm_as", "copy_to_user/copy_from_user in asB failed");
     }
 
-    if (vmm_as_switch(&asA) != 0 || *uptr != 0xAAAAAAAAAAAAAAAAULL) {
+    if (vmm_as_switch(&asA) != 0 || copy_from_user(&rd, (const void *)va_rw, sizeof(rd)) != 0 || rd != val_a) {
         selftest_fail("vmm_as", "asA user memory corrupted by write in asB");
     }
 
@@ -2146,8 +2346,10 @@ static void selftest_vmm_as(void) {
         selftest_fail("vmm_as", "shared unowned PTE unexpectedly has PTE_OWNED set");
     }
     if (vmm_as_switch(&asS1) != 0) selftest_fail("vmm_as", "switch to asS1 failed");
-    *(volatile uint64_t *)va_sh = 0x5A5A12345678A5A5ULL;
-    if (vmm_as_switch(&asS2) != 0 || *(volatile uint64_t *)va_sh != 0x5A5A12345678A5A5ULL) {
+    uint64_t sh_val = 0x5A5A12345678A5A5ULL, sh_rd = 0;
+    if (copy_to_user((void *)va_sh, &sh_val, sizeof(sh_val)) != 0 ||
+        vmm_as_switch(&asS2) != 0 ||
+        copy_from_user(&sh_rd, (const void *)va_sh, sizeof(sh_rd)) != 0 || sh_rd != sh_val) {
         selftest_fail("vmm_as", "shared frame data mismatch between asS1 and asS2");
     }
     if (vmm_as_switch(kas) != 0) selftest_fail("vmm_as", "switch to kas failed after shared test");
@@ -2175,10 +2377,14 @@ static void selftest_vmm_as(void) {
         selftest_fail("vmm_as", "map mixed-ownership frame failed");
     }
     if (vmm_as_switch(&asM1) != 0) selftest_fail("vmm_as", "switch to asM1 failed");
-    *(volatile uint64_t *)va_sh = 0xCAFEBABE11223344ULL;
+    uint64_t mix_val = 0xCAFEBABE11223344ULL, mix_rd = 0;
+    if (copy_to_user((void *)va_sh, &mix_val, sizeof(mix_val)) != 0) {
+        selftest_fail("vmm_as", "copy_to_user mix_val in asM1 failed");
+    }
     if (vmm_as_switch(kas) != 0) selftest_fail("vmm_as", "switch to kas failed");
     if (vmm_as_destroy(&asM2) != 0) selftest_fail("vmm_as", "destroy unowned alias asM2 failed");
-    if (vmm_as_switch(&asM1) != 0 || *(volatile uint64_t *)va_sh != 0xCAFEBABE11223344ULL) {
+    if (vmm_as_switch(&asM1) != 0 || copy_from_user(&mix_rd, (const void *)va_sh, sizeof(mix_rd)) != 0 ||
+        mix_rd != mix_val) {
         selftest_fail("vmm_as", "owned frame corrupted after destroying unowned alias");
     }
     if (vmm_as_switch(kas) != 0 || vmm_as_destroy(&asM1) != 0) {
@@ -2207,6 +2413,7 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
      * prints a COM1 panic dump instead of causing a silent triple fault.
      * Hardware IRQs remain masked (cli) until PIC/PIT/PS2 setup finishes. */
     idt_init();
+    cpu_security_init();
 
     if (!g_boot_nx_ok || !(g_boot_efer_lo & (1u << 11))) {
         serial_puts("[PANIC] CPU lacks NX/XD support (CPUID 0x80000001 EDX bit 20 missing); W^X cannot be enforced.\n");

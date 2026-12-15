@@ -47,12 +47,12 @@ Errors are returned in `rax` as negative 64-bit integers (`-ERRNO`):
 
 | # | Constant | Signature | Summary |
 |---:|---|---|---|
-| `0` | `SYS_EXIT` | `void exit(int64_t code)` | Terminate the calling user process |
-| `1` | `SYS_DEBUG_WRITE` | `int64_t debug_write(const char *buf, size_t len)` | Write UTF-8/ASCII debug text to COM1 |
-| `2` | `SYS_YIELD` | `int64_t yield(void)` | Voluntarily yield the remainder of the time slice |
-| `3` | `SYS_GET_PID` | `int64_t get_pid(void)` | Return the calling process's PID |
-| `4` | `SYS_MEM_MAP_ANON` | `int64_t mem_map_anon(uint64_t addr_hint, size_t len, uint64_t prot)` | Map zero-filled anonymous pages |
-| `5` | `SYS_MEM_UNMAP` | `int64_t mem_unmap(uint64_t addr, size_t len)` | Unmap and free anonymous pages |
+| `0` | `DIMON_SYS_EXIT` | `void exit(int64_t code)` | Terminate the calling user process |
+| `1` | `DIMON_SYS_DEBUG_WRITE` | `int64_t debug_write(const char *buf, size_t len)` | Write UTF-8/ASCII debug text to COM1 |
+| `2` | `DIMON_SYS_YIELD` | `int64_t yield(void)` | Voluntarily yield the remainder of the time slice |
+| `3` | `DIMON_SYS_GET_PID` | `int64_t get_pid(void)` | Return the calling process's PID |
+| `4` | `DIMON_SYS_MEM_MAP_ANON` | `int64_t mem_map_anon(uint64_t addr_hint, size_t len, uint64_t prot)` | Map zero-filled anonymous pages |
+| `5` | `DIMON_SYS_MEM_UNMAP` | `int64_t mem_unmap(uint64_t addr, size_t len)` | Unmap and free anonymous pages |
 
 Any syscall number `>= 6` returns `-DIMON_ENOSYS` (`-38`).
 
@@ -60,11 +60,11 @@ Any syscall number `>= 6` returns `-DIMON_ENOSYS` (`-38`).
 
 ## 4. Per-Syscall Specification & Validation Rules
 
-### `0` — `SYS_EXIT(int64_t code)`
+### `0` — `DIMON_SYS_EXIT(int64_t code)`
 - Marks the calling user process `TH_ZOMBIE` with exit status `code`, logs `[USER] Process pid=<id> (<name>) exited (code=<code>)` on COM1, switches away to another runnable thread, and never returns.
 - All `PTE_OWNED` user pages, user page tables, and the process's kernel stack are freed when the zombie is reaped.
 
-### `1` — `SYS_DEBUG_WRITE(const char *buf, size_t len)`
+### `1` — `DIMON_SYS_DEBUG_WRITE(const char *buf, size_t len)`
 - Writes up to `DIMON_DEBUG_WRITE_MAX = 256` bytes from user buffer `buf` to the kernel debug serial console (COM1).
 - **Validation:**
   - `len == 0`: returns `0` without reading `buf`.
@@ -73,14 +73,14 @@ Any syscall number `>= 6` returns `-DIMON_ENOSYS` (`-38`).
 - **Output sanitization:** Non-printable control bytes (other than `\n`, `\r`, `\t`) are replaced with `.` before emission to COM1.
 - **Return:** Number of bytes written (`(int64_t)len`) on success, or negative errno.
 
-### `2` — `SYS_YIELD(void)`
+### `2` — `DIMON_SYS_YIELD(void)`
 - Voluntarily triggers the scheduler (`thread_yield()`) so other ready threads/processes can run.
 - **Return:** `0`.
 
-### `3` — `SYS_GET_PID(void)`
+### `3` — `DIMON_SYS_GET_PID(void)`
 - **Return:** Positive process identifier (`pid >= 1`) of the calling user process.
 
-### `4` — `SYS_MEM_MAP_ANON(uint64_t addr_hint, size_t len, uint64_t prot)`
+### `4` — `DIMON_SYS_MEM_MAP_ANON(uint64_t addr_hint, size_t len, uint64_t prot)`
 - Allocates zero-filled physical frames and maps them into the calling process's private anonymous mmap arena `[USER_MMAP_BASE, USER_MMAP_END)` (`[0x0000001000000000, 0x0000002000000000)`), marked `PTE_OWNED | PTE_USER`.
 - **Protection flags (`prot`):**
   - `DIMON_PROT_READ  = 1 << 0` (`0x1`)
@@ -97,7 +97,7 @@ Any syscall number `>= 6` returns `-DIMON_ENOSYS` (`-38`).
   - If `addr_hint == 0`: kernel selects the next free aligned region inside `[USER_MMAP_BASE, USER_MMAP_END)`. If none fits or physical memory is exhausted, any partial mappings are rolled back and `-DIMON_ENOMEM` is returned with zero leaked frames.
 - **Return:** Starting user virtual address (`>= USER_MMAP_BASE`) on success, or negative errno.
 
-### `5` — `SYS_MEM_UNMAP(uint64_t addr, size_t len)`
+### `5` — `DIMON_SYS_MEM_UNMAP(uint64_t addr, size_t len)`
 - Unmaps and frees owned anonymous pages previously mapped inside `[USER_MMAP_BASE, USER_MMAP_END)`.
 - **Validation:**
   - `len == 0`, `(addr & 0xFFF) != 0`, `(len & 0xFFF) != 0`, `len > DIMON_MMAP_MAX_BYTES`, or overflow: returns `-DIMON_EINVAL`.

@@ -47,6 +47,14 @@ SECTIONS {
     .rodata ALIGN(4K) : AT(ADDR(.rodata) - KERNEL_VMA) {
         _rodata_start = .;
         *(.rodata*)
+        . = ALIGN(8);
+        _ex_table_start = .;
+        KEEP(*(.ex_table))
+        _ex_table_end = .;
+        . = ALIGN(8);
+        _smap_patch_start = .;
+        KEEP(*(.smap_patch))
+        _smap_patch_end = .;
         . = ALIGN(4K);
         _rodata_end = .;
     } :rodata

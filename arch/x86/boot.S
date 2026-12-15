@@ -374,10 +374,12 @@ long_mode_low:
 .global gdt64_high
 gdt64_high:
     .quad 0                    # 0x00: Null
-    .quad 0x00AF9A000000FFFF   # 0x08: 64-bit Kernel Code
-    .quad 0x00CF92000000FFFF   # 0x10: 64-bit Kernel Data
-    .quad 0                    # 0x18: 64-bit TSS low qword (filled by tss_init)
-    .quad 0                    # 0x20: 64-bit TSS high qword (filled by tss_init)
+    .quad 0x00AF9A000000FFFF   # 0x08: 64-bit Kernel Code (DPL=0, L=1)
+    .quad 0x00CF92000000FFFF   # 0x10: 64-bit Kernel Data (DPL=0)
+    .quad 0x00CFF2000000FFFF   # 0x18: User Data (DPL=3 -> sel 0x1B, STAR+8)
+    .quad 0x00AFFA000000FFFF   # 0x20: 64-bit User Code (DPL=3, L=1 -> sel 0x23, STAR+16)
+    .quad 0                    # 0x28: 64-bit TSS low qword (filled by tss_init)
+    .quad 0                    # 0x30: 64-bit TSS high qword (filled by tss_init)
 gdt64_high_end:
 
 .global gdt64_high_ptr
@@ -539,6 +541,57 @@ sysv_abi_check_yield:
     retq
 #endif /* DIMON_SELFTEST */
 
+# --- SMAP Boot-Patching Macros & Exception Fixup Table ---
+# Every stac/clac site in the kernel is emitted through these macros and registered
+# in .smap_patch (in .rodata). When CPUID lacks SMAP, cpu_security_init() patches
+# all sites to 3-byte NOPs (0x90 0x90 0x90) once at boot before W^X locks .text.
+.macro STAC_SITE
+900:
+    .byte 0x0F, 0x01, 0xCB     # stac
+.pushsection .smap_patch, "a"
+    .quad 900b
+.popsection
+.endm
+
+.macro CLAC_SITE
+901:
+    .byte 0x0F, 0x01, 0xCA     # clac
+.pushsection .smap_patch, "a"
+    .quad 901b
+.popsection
+.endm
+
+.macro EX_TABLE_ENTRY fault_label, fixup_label
+.pushsection .ex_table, "a"
+    .quad \fault_label
+    .quad \fixup_label
+.popsection
+.endm
+
+# int copy_user_raw_asm(void *dst, const void *src, size_t len);
+# Single SMAP-bracketed user memory copy path with exception fixup recovery.
+# Caller validates user address range/overflow before invoking.
+# Returns 0 on success, -14 (-DIMON_EFAULT) on page/protection fault.
+.global copy_user_raw_asm
+.type copy_user_raw_asm, @function
+copy_user_raw_asm:
+    movq %rdx, %rcx
+    testq %rcx, %rcx
+    jz .Lcur_ok
+    cld
+    STAC_SITE
+.Lcur_copy:
+    rep movsb
+    CLAC_SITE
+.Lcur_ok:
+    xorl %eax, %eax
+    retq
+.Lcur_fault:
+    CLAC_SITE
+    movq $-14, %rax
+    retq
+EX_TABLE_ENTRY .Lcur_copy, .Lcur_fault
+
 # --- 64-bit Interrupt / Exception Stubs ---
 .extern irq0_c_handler
 .extern irq1_c_handler
@@ -635,11 +688,20 @@ ISR_ERR   30
 ISR_NOERR 31
 
 isr_common_stub:
+    testb $3, 24(%rsp)         # Did exception arrive from Ring 3?
+    jz 1f
+    swapgs
+1:
     PUSH_ALL_GPRS
-    movq %rsp, %rdi
     cld
+    CLAC_SITE
+    movq %rsp, %rdi
     call exception_c_handler
     POP_ALL_GPRS
+    testb $3, 24(%rsp)         # Returning to Ring 3?
+    jz 2f
+    swapgs
+2:
     addq $16, %rsp
     iretq
 
@@ -657,59 +719,32 @@ isr_stub_table:
     .quad isr28_stub, isr29_stub, isr30_stub, isr31_stub
 
 .section .text
-.global irq0_stub
-.type irq0_stub, @function
-irq0_stub:
+.macro IRQ_STUB name, handler
+.global \name
+.type \name, @function
+\name:
+    testb $3, 8(%rsp)          # Did IRQ interrupt Ring 3?
+    jz 1f
+    swapgs
+1:
     PUSH_ALL_GPRS
     cld
-    call irq0_c_handler
+    CLAC_SITE
+    call \handler
     POP_ALL_GPRS
+    testb $3, 8(%rsp)          # Returning to Ring 3?
+    jz 2f
+    swapgs
+2:
     iretq
+.endm
 
-.global irq1_stub
-.type irq1_stub, @function
-irq1_stub:
-    PUSH_ALL_GPRS
-    cld
-    call irq1_c_handler
-    POP_ALL_GPRS
-    iretq
-
-.global irq12_stub
-.type irq12_stub, @function
-irq12_stub:
-    PUSH_ALL_GPRS
-    cld
-    call irq12_c_handler
-    POP_ALL_GPRS
-    iretq
-
-.global default_pic_master_stub
-.type default_pic_master_stub, @function
-default_pic_master_stub:
-    PUSH_ALL_GPRS
-    cld
-    call default_pic_master_c_handler
-    POP_ALL_GPRS
-    iretq
-
-.global default_pic_slave_stub
-.type default_pic_slave_stub, @function
-default_pic_slave_stub:
-    PUSH_ALL_GPRS
-    cld
-    call default_pic_slave_c_handler
-    POP_ALL_GPRS
-    iretq
-
-.global default_isr_stub
-.type default_isr_stub, @function
-default_isr_stub:
-    PUSH_ALL_GPRS
-    cld
-    call default_isr_c_handler
-    POP_ALL_GPRS
-    iretq
+IRQ_STUB irq0_stub, irq0_c_handler
+IRQ_STUB irq1_stub, irq1_c_handler
+IRQ_STUB irq12_stub, irq12_c_handler
+IRQ_STUB default_pic_master_stub, default_pic_master_c_handler
+IRQ_STUB default_pic_slave_stub, default_pic_slave_c_handler
+IRQ_STUB default_isr_stub, default_isr_c_handler
 
 # --- Embedded Assets ---
 #ifndef DISK_IMAGE_PATH

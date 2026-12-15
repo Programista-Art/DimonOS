@@ -57,10 +57,12 @@ void     vmm_unmap_page(uintptr_t virt);
 uint64_t vmm_virt_to_phys(uintptr_t virt);
 uint64_t vmm_query_pte(uintptr_t virt);
 uint64_t vmm_hhdm_size(void);
+void    *vmm_phys_to_hhdm(uint64_t phys_addr);
 void     vmm_print_region_summary(void);
 
 /* Guarded thread stack allocator (16 KiB RW+NX stack with unmapped 4 KiB guard page below). */
 void    *vmm_alloc_thread_stack(int slot, size_t stack_bytes);
+void     vmm_free_thread_stack(int slot);
 
 /* Paged kernel heap backend for kmalloc/kfree (RW+NX). */
 void    *vmm_heap_base(void);
@@ -92,5 +94,9 @@ int      vmm_as_switch(const VmmAddressSpace *as);
 int      vmm_as_map_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t phys, uint64_t flags);
 int      vmm_as_unmap_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t *out_phys);
 uint64_t vmm_as_query_pte(const VmmAddressSpace *as, uintptr_t virt);
+
+/* SMAP-safe user/kernel memory copies with range checks and .ex_table fault recovery. */
+int      copy_from_user(void *dst, const void *user_src, size_t len);
+int      copy_to_user(void *user_dst, const void *src, size_t len);
 
 #endif /* ARCH_X86_MM_H */
