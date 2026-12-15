@@ -412,6 +412,26 @@ extern uint64_t g_kernel_phys_delta;
 extern volatile uint64_t g_syscall_iretq_fallbacks;
 extern uint8_t  _kernel_phys_start[];
 
+#ifdef DIMON_REQUIRE_SMEP_SMAP
+static int g_require_smep_smap = 1;
+#else
+static int g_require_smep_smap = 0;
+#endif
+
+static int boot_cmdline_has(const char *tok) {
+    size_t tlen = strlen(tok);
+    if (tlen == 0) return 0;
+    const char *p = g_cmdline;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        const char *start = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        size_t len = (size_t)(p - start);
+        if (len == tlen && memcmp(start, tok, tlen) == 0) return 1;
+    }
+    return 0;
+}
+
 #ifdef DIMON_SELFTEST
 static int cmdline_has_token(const char *tok) {
     size_t tlen = strlen(tok);
@@ -477,6 +497,10 @@ static void parse_multiboot(uint32_t magic, uintptr_t mb_addr) {
             }
             g_cmdline[i] = '\0';
             if (g_cmdline[0]) serial_printf("[DimonOS] Cmdline: %s\n", g_cmdline);
+            if (boot_cmdline_has("require_smep_smap=1")) {
+                g_require_smep_smap = 1;
+                serial_puts("[DimonOS] Boot option: require_smep_smap=1 (refusing user processes without SMEP+SMAP)\n");
+            }
         } else if (tag->type == MB2_TAG_BOOT_LOADER_NAME && tag->size > sizeof(struct mb2_tag)) {
             const struct mb2_tag_string *s = (const struct mb2_tag_string *)tag;
             serial_printf("[DimonOS] Bootloader: %s\n", s->string);
@@ -770,6 +794,7 @@ extern int copy_user_raw_asm(void *dst, const void *src, size_t len);
 
 static int g_cpu_smep = 0;
 static int g_cpu_smap = 0;
+static uint64_t g_proc_max_pages = DIMON_PROC_MAX_PAGES;
 
 static void cpu_security_init(void) {
     uint32_t max_leaf = 0, ebx = 0, ecx = 0, edx = 0;
@@ -1287,6 +1312,9 @@ typedef struct {
     int       pid;
     int       state;
     int       is_user;
+    volatile int kill_pending;
+    int64_t   kill_code;
+    volatile int in_syscall;
     int64_t   exit_code;
     char      name[16];
     uintptr_t *stack;     /* base of the kernel stack array (NULL = main/kernel stack) */
@@ -1335,6 +1363,9 @@ static void reap_zombies_locked(void) {
             t->state = TH_FREE;
             t->pid = -1;
             t->is_user = 0;
+            t->kill_pending = 0;
+            t->kill_code = 0;
+            t->in_syscall = 0;
             t->exit_code = 0;
             t->kstack_top = 0;
             t->rsp = NULL;
@@ -1342,6 +1373,7 @@ static void reap_zombies_locked(void) {
             t->as = NULL;
             t->as_storage.pml4_phys = 0;
             t->as_storage.is_kernel = 0;
+            t->as_storage.mapped_pages = 0;
             t->user_entry = 0;
             t->user_rsp = 0;
             t->mmap_next = 0;
@@ -1403,12 +1435,26 @@ int thread_info(int idx, int *pid, const char **name, int *state, uint64_t *tick
 
 static void schedule_locked(void);
 
-/* Terminate a thread by pid (never the main/idle thread). */
+/* Terminate a thread/process by pid (never the main/idle thread).
+ * For user processes, never reap immediately (the process may be suspended
+ * mid-syscall on its kernel stack): set kill_pending so termination happens
+ * safely at the next return-to-user boundary (syscall exit or Ring 3 iret). */
 int thread_kill(int pid) {
     if (pid <= 0) return -1;
     uintptr_t flags = irq_save();
     for (int i = 1; i < MAX_THREADS; i++) {
         if (g_threads[i].pid == pid && g_threads[i].state != TH_FREE && g_threads[i].state != TH_ZOMBIE) {
+            if (g_threads[i].is_user) {
+                g_threads[i].kill_pending = 1;
+                g_threads[i].kill_code = -9;
+                int in_sys = g_threads[i].in_syscall;
+                char nm[16];
+                memcpy(nm, g_threads[i].name, sizeof(nm));
+                irq_restore(flags);
+                serial_printf("[USER] Deferred kill queued for pid=%d (%s, in_syscall=%d)\n",
+                              pid, nm, in_sys);
+                return 0;
+            }
             if (&g_threads[i] == g_current) {
                 g_threads[i].state = TH_ZOMBIE;
                 schedule_locked();
@@ -1612,6 +1658,17 @@ void user_iretq_fault_c_handler(void) {
     user_kill_current_locked(-13);
 }
 
+/* Called from boot.S IRQ/exception exit paths right before returning to Ring 3.
+ * Must never touch %gs (pre-SMP invariant). */
+void user_check_pending_kill_on_iret(void) {
+    if (g_current && g_current->is_user && g_current->kill_pending) {
+        cli();
+        serial_printf("[USER] Process pid=%d (%s) terminated on interrupt return (deferred kill, code=%lld)\n",
+                      g_current->pid, g_current->name, (long long)g_current->kill_code);
+        user_kill_current_locked(g_current->kill_code);
+    }
+}
+
 static int find_free_user_va_range(VmmAddressSpace *as, uint64_t start_hint,
                                    uint64_t len, uint64_t *out_base) {
     uint64_t start = start_hint;
@@ -1676,6 +1733,10 @@ static int64_t sys_mem_map_anon(uint64_t hint, uint64_t len, uint64_t prot) {
 
     VmmAddressSpace *as = g_current->as;
     uint64_t pages = len / PAGE_SIZE;
+    /* Enforce configurable per-process total mapped page limit (image + stack + anon). */
+    if (pages > g_proc_max_pages || as->mapped_pages > g_proc_max_pages - pages) {
+        return -DIMON_ENOMEM;
+    }
     uint64_t base = 0;
 
     if (hint != 0) {
@@ -1767,10 +1828,12 @@ void syscall_c_dispatch(struct syscall_frame *f) {
         return;
     }
 
+    g_current->in_syscall = 1;
     int64_t ret = -DIMON_ENOSYS;
     switch (f->rax) {
     case DIMON_SYS_EXIT: {
         int64_t code = (int64_t)f->rdi;
+        g_current->in_syscall = 0;
         serial_printf("[USER] Process pid=%d (%s) exited (code=%lld)\n",
                       g_current->pid, g_current->name, (long long)code);
         cli();
@@ -1799,6 +1862,14 @@ void syscall_c_dispatch(struct syscall_frame *f) {
     }
 
     f->rax = (uint64_t)ret;
+    g_current->in_syscall = 0;
+    /* Deferred kill boundary: execute pending kill safely before returning to Ring 3. */
+    if (g_current->kill_pending) {
+        cli();
+        serial_printf("[USER] Process pid=%d (%s) terminated on syscall exit (deferred kill, code=%lld)\n",
+                      g_current->pid, g_current->name, (long long)g_current->kill_code);
+        user_kill_current_locked(g_current->kill_code);
+    }
 }
 
 static void user_thread_trampoline(void) {
@@ -1809,9 +1880,21 @@ static void user_thread_trampoline(void) {
 }
 
 int process_spawn_flat(const char *name, const uint8_t *image, size_t code_bytes, size_t total_bytes) {
+    if (g_require_smep_smap && (!g_cpu_smep || !g_cpu_smap)) {
+        serial_printf("[SEC] Refusing to start user process '%s': require_smep_smap=1 set but SMEP=%s SMAP=%s\n",
+                      name ? name : "user",
+                      g_cpu_smep ? "ON" : "OFF",
+                      g_cpu_smap ? "ON" : "OFF");
+        return -DIMON_EPERM;
+    }
     if (!image || code_bytes == 0 || (code_bytes & (PAGE_SIZE - 1ULL)) != 0 ||
         total_bytes < code_bytes || total_bytes > 256u * 1024u) {
-        return -1;
+        return -DIMON_EINVAL;
+    }
+    size_t total_pages = (total_bytes + PAGE_SIZE - 1ULL) / PAGE_SIZE;
+    size_t stack_pages = USER_STACK_SIZE / PAGE_SIZE;
+    if ((uint64_t)(total_pages + stack_pages) > g_proc_max_pages) {
+        return -DIMON_ENOMEM;
     }
 
     uintptr_t flags = irq_save();
@@ -1843,7 +1926,6 @@ int process_spawn_flat(const char *name, const uint8_t *image, size_t code_bytes
 
     /* Map flat position-independent image at USER_IMAGE_BASE with exact W^X permissions:
      * code pages R-X | PTE_OWNED, trailing data/BSS pages RW- | PTE_OWNED. */
-    size_t total_pages = (total_bytes + PAGE_SIZE - 1ULL) / PAGE_SIZE;
     size_t code_pages  = code_bytes / PAGE_SIZE;
     for (size_t p = 0; p < total_pages; p++) {
         uint64_t pa = pmm_alloc_frame();
@@ -1869,7 +1951,6 @@ int process_spawn_flat(const char *name, const uint8_t *image, size_t code_bytes
 
     /* Map 16 KiB user stack [USER_STACK_BASE..USER_STACK_TOP) RW- | PTE_OWNED,
      * leaving USER_STACK_GUARD below and USER_STACK_TOP above unmapped. */
-    size_t stack_pages = USER_STACK_SIZE / PAGE_SIZE;
     for (size_t p = 0; p < stack_pages; p++) {
         uint64_t pa = pmm_alloc_frame();
         void *hh = pa ? vmm_phys_to_hhdm(pa) : NULL;
@@ -1889,6 +1970,9 @@ int process_spawn_flat(const char *name, const uint8_t *image, size_t code_bytes
     t->pid = slot;
     t->state = TH_READY;
     t->is_user = 1;
+    t->kill_pending = 0;
+    t->kill_code = 0;
+    t->in_syscall = 0;
     t->exit_code = 0;
     t->ticks = 0;
     t->entry = NULL;
@@ -2879,6 +2963,8 @@ extern const uint8_t _user_bin_crash_priv_start[],       _user_bin_crash_priv_en
 extern const uint8_t _user_bin_crash_ud2_start[],        _user_bin_crash_ud2_end[];
 extern const uint8_t _user_bin_crash_div0_start[],       _user_bin_crash_div0_end[];
 extern const uint8_t _user_bin_nmi_spin_start[],         _user_bin_nmi_spin_end[];
+extern const uint8_t _user_bin_mem_hog_start[],          _user_bin_mem_hog_end[];
+extern const uint8_t _user_bin_kill_victim_start[],      _user_bin_kill_victim_end[];
 
 static int selftest_user_count(void) {
     uintptr_t flags = irq_save();
@@ -2955,6 +3041,9 @@ static int selftest_spawn_noncanon_sysret(void) {
     t->pid = slot;
     t->state = TH_READY;
     t->is_user = 1;
+    t->kill_pending = 0;
+    t->kill_code = 0;
+    t->in_syscall = 0;
     t->exit_code = 0;
     t->ticks = 0;
     t->entry = NULL;
@@ -3035,7 +3124,32 @@ static void selftest_usermode(void) {
         selftest_fail("usermode", "non-canonical return RIP did not trigger syscall iretq fallback");
     }
 
-    /* Ensure final reap and verify exact 0 physical frame leaks across all 12 user processes. */
+    /* Batch 5: Per-process memory limit (mem_hog + healthy sibling worker_a). */
+    if (process_spawn_flat("mem_hog", _user_bin_mem_hog_start, PAGE_SIZE,
+                           (size_t)(_user_bin_mem_hog_end - _user_bin_mem_hog_start)) <= 0 ||
+        process_spawn_flat("hog_sibling", _user_bin_worker_a_start, PAGE_SIZE,
+                           (size_t)(_user_bin_worker_a_end - _user_bin_worker_a_start)) <= 0) {
+        selftest_fail("usermode", "failed to spawn batch 5 mem_hog + sibling");
+    }
+    selftest_wait_users("timeout waiting for mem_hog + sibling");
+
+    /* Batch 6: Deferred kill while victim is suspended inside SYS_YIELD (in_syscall == 1). */
+    int vpid = process_spawn_flat("kill_victim", _user_bin_kill_victim_start, PAGE_SIZE,
+                                  (size_t)(_user_bin_kill_victim_end - _user_bin_kill_victim_start));
+    if (vpid <= 0) selftest_fail("usermode", "failed to spawn kill_victim");
+    uint32_t tk0 = g_ticks_ms;
+    while (!g_threads[vpid].in_syscall) {
+        if (g_ticks_ms - tk0 > 5000u) selftest_fail("usermode", "kill_victim never entered syscall");
+        thread_yield();
+    }
+    if (thread_kill(vpid) != 0) selftest_fail("usermode", "thread_kill(kill_victim) failed");
+    if (g_threads[vpid].state == TH_FREE || g_threads[vpid].state == TH_ZOMBIE ||
+        !g_threads[vpid].kill_pending) {
+        selftest_fail("usermode", "deferred kill reaped mid-syscall instead of deferring");
+    }
+    selftest_wait_users("timeout waiting for deferred kill of kill_victim");
+
+    /* Ensure final reap and verify exact 0 physical frame leaks across all user processes. */
     if (selftest_user_count() != 0) selftest_fail("usermode", "user processes still active");
     if (pmm_free_frames() != free_before) {
         serial_printf("[TEST] usermode FAIL: frame leak before=%llu after=%llu\n",
@@ -3045,6 +3159,19 @@ static void selftest_usermode(void) {
     }
     serial_printf("[TEST] usermode PASS: leak=0 iretq_fallback=%llu free_restored=%llu\n",
                   (unsigned long long)fb_delta, (unsigned long long)free_before);
+}
+
+static void selftest_strict_smep(void) {
+    uint64_t free_before = pmm_free_frames();
+    int rc = process_spawn_flat("blocked_user", _user_bin_worker_a_start, PAGE_SIZE,
+                                (size_t)(_user_bin_worker_a_end - _user_bin_worker_a_start));
+    if (rc != -DIMON_EPERM) {
+        selftest_fail("strict_smep", "expected -DIMON_EPERM when SMEP/SMAP missing with require_smep_smap=1");
+    }
+    if (selftest_user_count() != 0 || pmm_free_frames() != free_before) {
+        selftest_fail("strict_smep", "unexpected active process or frame leak");
+    }
+    serial_printf("[TEST] strict_smep PASS (refused user process rc=%d leak=0)\n", rc);
 }
 
 static void selftest_nmi(void) {
@@ -3243,6 +3370,9 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     }
     if (cmdline_has_token("test=nmi")) {
         selftest_nmi();
+    }
+    if (cmdline_has_token("test=strict_smep")) {
+        selftest_strict_smep();
     }
 #endif
 

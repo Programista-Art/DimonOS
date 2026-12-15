@@ -84,6 +84,7 @@ void     vmm_napp_unload(void);
 typedef struct {
     uint64_t pml4_phys;
     int      is_kernel;
+    uint64_t mapped_pages; /* count of currently mapped user leaf pages (image + stack + anon) */
 } VmmAddressSpace;
 
 VmmAddressSpace *vmm_kernel_as(void);

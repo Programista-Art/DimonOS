@@ -24,10 +24,12 @@ Phase 1B extends the existing preemptive round-robin `Thread` table (`MAX_THREAD
   2. Update `g_cpu0.kernel_rsp = next->kstack_top` (software `syscall` entry stack via `GS`).
   3. Switch `CR3` via `vmm_as_switch(next->as)` whenever `next->as->pml4_phys != vmm_current_cr3()`.
   4. Switch kernel stacks via `context_switch(&prev->rsp, next->rsp)`.
-- **Full zero-leak reaping (`reap_zombies_locked()`):** Once `schedule_locked()` has switched away from a `TH_ZOMBIE` user process (guaranteeing neither its `CR3` nor its kernel stack is active), reaping:
-  1. Calls `vmm_as_destroy(&t->as_storage)` — frees all `PTE_OWNED` user leaf frames (code, data, stack, anonymous mmap) and all user `PT`/`PD`/`PDPT`/`PML4` frames while leaving shared kernel `PML4[256..511]` intact.
+- **Zero-leak reaping (`reap_zombies_locked()`):** Once `schedule_locked()` has switched away from a `TH_ZOMBIE` user process (guaranteeing neither its `CR3` nor its kernel stack is active), reaping:
+  1. Calls `vmm_as_destroy(&t->as_storage)` — frees all `PTE_OWNED` user leaf frames (code, data, stack, anonymous mmap), resets `mapped_pages = 0`, and frees all user `PT`/`PD`/`PDPT`/`PML4` frames while leaving shared kernel `PML4[256..511]` intact.
   2. Calls `vmm_free_thread_stack(slot)` — unmaps and frees the 4 physical frames backing the process's kernel stack.
   3. Resets the slot to `TH_FREE`.
+- **Per-process memory limit:** `VmmAddressSpace.mapped_pages` tracks every mapped user leaf page (image + stack + anonymous `mem_map_anon` mappings, decremented by `mem_unmap` and reset on `vmm_as_destroy`). Both process creation and `DIMON_SYS_MEM_MAP_ANON` enforce a configurable limit (`DIMON_PROC_MAX_PAGES`, default `512` pages = `2 MiB`), returning `-DIMON_ENOMEM` when exceeded.
+- **Deferred kill (`kill_pending`):** Calling `thread_kill(pid)` on a user process never reaps it immediately (the process may be suspended mid-syscall on its kernel stack). Instead, it sets `t->kill_pending = 1` and performs termination cleanly at the next return-to-user boundary: end of `syscall_c_dispatch()` or Ring 3 return in `IRQ_STUB` / `isr_common_stub` (explicitly skipped for NMI vector 2).
 
 ---
 
@@ -105,6 +107,7 @@ Right after `idt_init()` and **before** `vmm_init()` locks kernel `.text` to `R-
    - **SMAP** (`EBX` bit 20): if present, set `CR4.SMAP` (bit 21); otherwise log a clear COM1 `[WARN]` that SMAP is missing and patch all `stac`/`clac` instructions to NOPs.
 2. **Single boot-patched path (no scattered runtime checks):** All `stac` (`0F 01 CB`) and `clac` (`0F 01 CA`) instructions exist only via `STAC_SITE` / `CLAC_SITE` macros in `arch/x86/boot.S`, which emit their code addresses into the `.smap_patch` section (placed in `.rodata`). When SMAP is absent, `cpu_security_init()` walks `[_smap_patch_start, _smap_patch_end)` once before `vmm_init()` and overwrites each 3-byte site with `0x90 0x90 0x90` (NOPs), followed by a serializing `cpuid`. Once `vmm_init()` activates W^X, `.text` and `.smap_patch` are permanently non-writable.
 3. On interrupt/exception entry (`isr_common_stub` and `irq*_stub`), `CLAC_SITE` ensures C handlers always execute with `AC=0` even if an interrupt or page fault fires while `copy_from_user`/`copy_to_user` has `AC=1`.
+4. **Opt-in strict SMEP/SMAP enforcement (off by default):** Passing `require_smep_smap=1` on the Multiboot2 kernel command line (or compiling with `-DDIMON_REQUIRE_SMEP_SMAP`) refuses to start any Ring 3 user process when either SMEP or SMAP is unavailable, logging `[SEC] Refusing to start user process ...` and returning `-DIMON_EPERM` while allowing the kernel/desktop itself to remain operational.
 
 ### `copy_from_user` and `copy_to_user` + Exception Fixup Table (`.ex_table`)
 

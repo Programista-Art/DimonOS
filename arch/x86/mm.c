@@ -408,7 +408,7 @@ uint64_t pmm_max_phys(void)     { return g_pmm_max_phys; }
 
 /* ---------------- 4-Level Paging (VMM) with NX & W^X ---------------- */
 static uint64_t        g_pml4_phys = 0;
-static VmmAddressSpace g_kernel_as = { 0, 1 };
+static VmmAddressSpace g_kernel_as = { 0, 1, 0 };
 static uint64_t        g_hhdm_mapped_size = 0;
 static uintptr_t       g_guard_saved[8];
 static size_t          g_guard_saved_count = 0;
@@ -809,6 +809,7 @@ int vmm_as_create(VmmAddressSpace *out_as) {
     if (!out_as) return -1;
     out_as->pml4_phys = 0;
     out_as->is_kernel = 0;
+    out_as->mapped_pages = 0;
     if (!g_pml4_phys || g_phys_map_offset == 0) return -1;
     uint64_t pml4_pa = alloc_zero_user_table();
     if (!pml4_pa) return -1;
@@ -823,6 +824,7 @@ int vmm_as_create(VmmAddressSpace *out_as) {
 
     out_as->pml4_phys = pml4_pa;
     out_as->is_kernel = 0;
+    out_as->mapped_pages = 0;
     return 0;
 }
 
@@ -890,6 +892,7 @@ int vmm_as_map_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t phys, uin
     }
 
     pt[idx1] = (phys & PTE_ADDR_MASK) | leaf_flags;
+    as->mapped_pages++;
     if (vmm_current_cr3() == as->pml4_phys) invlpg(virt);
     irq_restore(irq);
     return 0;
@@ -941,6 +944,7 @@ int vmm_as_unmap_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t *out_ph
 
     uint64_t pa = pt[idx1] & PTE_ADDR_MASK;
     pt[idx1] = 0;
+    if (as->mapped_pages > 0) as->mapped_pages--;
     if (vmm_current_cr3() == as->pml4_phys) invlpg(virt);
     irq_restore(irq);
 
@@ -997,6 +1001,7 @@ int vmm_as_destroy(VmmAddressSpace *as) {
 
     memset(pml4, 0, PAGE_SIZE);
     as->pml4_phys = 0;
+    as->mapped_pages = 0;
     pmm_free_frame(pml4_pa);
     irq_restore(irq);
     return 0;

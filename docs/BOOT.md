@@ -1,6 +1,6 @@
 # Booting Dimon OS (x86_64)
 
-Dimon OS is an `x86_64` long-mode higher-half kernel booted via GRUB and Multiboot2. It requires a 64-bit x86 virtual machine with NX/XD (`CPUID 0x80000001` EDX bit 20) enabled.
+Dimon OS is an `x86_64` long-mode higher-half kernel booted via GRUB and Multiboot2. It requires a 64-bit x86 virtual machine with NX/XD (`CPUID 0x80000001` EDX bit 20) enabled. When SMEP and SMAP are advertised by the CPU (for example with QEMU `-cpu qemu64,+smep,+smap`), the kernel enables both protections; if either is missing, the kernel logs a COM1 warning and patches `stac`/`clac` to NOPs at boot. To refuse starting Ring 3 user processes when SMEP or SMAP is missing (off by default), pass `require_smep_smap=1` on the Multiboot2 command line or compile with `-DDIMON_REQUIRE_SMEP_SMAP`.
 
 Build the bootable ISO first:
 

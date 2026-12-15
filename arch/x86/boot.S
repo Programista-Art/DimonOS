@@ -746,6 +746,7 @@ EX_TABLE_ENTRY .Lsyscall_iretq, .Lsyscall_iretq_fault
 .extern default_pic_slave_c_handler
 .extern default_isr_c_handler
 .extern exception_c_handler
+.extern user_check_pending_kill_on_iret
 
 .macro PUSH_ALL_GPRS
     pushq %rax
@@ -843,6 +844,13 @@ isr_common_stub:
     CLAC_SITE
     movq %rsp, %rdi
     call exception_c_handler
+    # Deferred kill check on return to Ring 3 (never on NMI vector 2).
+    cmpq $2, 120(%rsp)
+    je 3f
+    testb $3, 144(%rsp)
+    jz 3f
+    call user_check_pending_kill_on_iret
+3:
     POP_ALL_GPRS
     testb $3, 24(%rsp)         # Returning to Ring 3?
     jz 2f
@@ -877,6 +885,11 @@ isr_stub_table:
     cld
     CLAC_SITE
     call \handler
+    # Deferred kill check on interrupt return to Ring 3.
+    testb $3, 128(%rsp)
+    jz 3f
+    call user_check_pending_kill_on_iret
+3:
     POP_ALL_GPRS
     testb $3, 8(%rsp)          # Returning to Ring 3?
     jz 2f
@@ -924,6 +937,8 @@ EMBED_USER_BIN crash_priv,       crash_priv.bin
 EMBED_USER_BIN crash_ud2,        crash_ud2.bin
 EMBED_USER_BIN crash_div0,       crash_div0.bin
 EMBED_USER_BIN nmi_spin,         nmi_spin.bin
+EMBED_USER_BIN mem_hog,          mem_hog.bin
+EMBED_USER_BIN kill_victim,      kill_victim.bin
 #endif
 
 .section .note.GNU-stack,"",@progbits

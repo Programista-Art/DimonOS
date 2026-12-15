@@ -141,7 +141,9 @@ REG_USER_BINS = \
 	$(REG_BUILD)/user/crash_priv.bin \
 	$(REG_BUILD)/user/crash_ud2.bin \
 	$(REG_BUILD)/user/crash_div0.bin \
-	$(REG_BUILD)/user/nmi_spin.bin
+	$(REG_BUILD)/user/nmi_spin.bin \
+	$(REG_BUILD)/user/mem_hog.bin \
+	$(REG_BUILD)/user/kill_victim.bin
 
 $(REG_BUILD)/user: | $(REG_BUILD)
 	mkdir -p $(REG_BUILD)/user
@@ -195,6 +197,16 @@ $(REG_BUILD)/user/nmi_spin.bin: user/nmi_spin.c user/user_syscall.h user/uapp.ld
 	$(APP_CC) $(APP_CFLAGS) -c user/nmi_spin.c -o $(REG_BUILD)/user/nmi_spin.o
 	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/nmi_spin.elf $(REG_BUILD)/user/nmi_spin.o
 	objcopy -O binary $(REG_BUILD)/user/nmi_spin.elf $@
+
+$(REG_BUILD)/user/mem_hog.bin: user/mem_hog.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
+	$(APP_CC) $(APP_CFLAGS) -c user/mem_hog.c -o $(REG_BUILD)/user/mem_hog.o
+	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/mem_hog.elf $(REG_BUILD)/user/mem_hog.o
+	objcopy -O binary $(REG_BUILD)/user/mem_hog.elf $@
+
+$(REG_BUILD)/user/kill_victim.bin: user/kill_victim.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
+	$(APP_CC) $(APP_CFLAGS) -c user/kill_victim.c -o $(REG_BUILD)/user/kill_victim.o
+	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/kill_victim.elf $(REG_BUILD)/user/kill_victim.o
+	objcopy -O binary $(REG_BUILD)/user/kill_victim.elf $@
 
 $(REG_BUILD)/boot.o: arch/x86/boot.S $(REG_DISK) $(REG_USER_BINS) | $(REG_BUILD)
 	$(BM_CC) -DDIMON_SELFTEST -DDISK_IMAGE_PATH='"$(abspath $(REG_DISK))"' -Wa,-I,$(abspath $(REG_BUILD)/user) -c -o $@ arch/x86/boot.S

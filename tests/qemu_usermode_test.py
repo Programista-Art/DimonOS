@@ -145,6 +145,11 @@ def verify_usermode_log(text, label):
         r"\[USER\] Process pid=\d+ \(crash_noncanon\) killed(: non-canonical syscall return RIP \(CVE-2012-0217 iretq #GP\)| by exception (13|14) .*RIP=0x800000000000)",
         r"\[USER\] Process pid=\d+ \(survivor_a\) exited \(code=0\)",
         r"\[USER\] Process pid=\d+ \(survivor_b\) exited \(code=0\)",
+        r"\[USER\] mem_hog PASS \(limited cleanly, unmap accounted\)",
+        r"\[USER\] Process pid=\d+ \(mem_hog\) exited \(code=0\)",
+        r"\[USER\] Process pid=\d+ \(hog_sibling\) exited \(code=0\)",
+        r"\[USER\] Deferred kill queued for pid=\d+ \(kill_victim, in_syscall=1\)",
+        r"\[USER\] Process pid=\d+ \(kill_victim\) terminated on syscall exit \(deferred kill, code=-9\)",
     ]
     for pat in expected_kills:
         assert re.search(pat, text), f"[{label}] missing expected log {pat!r}:\n{text}"
@@ -237,7 +242,71 @@ def run_usermode_suite(root, kernel_elf, grub_cfg, base_out, name, cpu_arg, expe
         assert "[DimonOS] CPU protections: SMEP=OFF SMAP=OFF" in text, text
 
     verify_usermode_log(text, name)
-    print(f"PASS usermode {name} (-cpu {cpu_arg}: concurrent processes, 30 neg syscalls, 7 crashers isolated, 0 leaks)")
+    print(f"PASS usermode {name} (-cpu {cpu_arg}: concurrent, 30 neg syscalls, 7 crashers, mem_hog cap, deferred kill, 0 leaks)")
+
+
+def run_strict_smep_test(root, kernel_elf, grub_cfg, base_out):
+    out = base_out / "strict_smep_refusal"
+    out.mkdir(parents=True, exist_ok=True)
+    iso = make_test_iso(kernel_elf, grub_cfg, out, "require_smep_smap=1 test=strict_smep")
+    serial = out / "serial.log"
+    monitor = out / "mon.sock"
+    qemu_log = out / "qemu.log"
+    for p in (serial, monitor):
+        if p.exists():
+            p.unlink()
+
+    cmd = [
+        "qemu-system-x86_64", "-accel", "tcg", "-cpu", "qemu64",
+        "-cdrom", str(iso), "-boot", "d", "-m", "256M",
+        "-vga", "std", "-display", "none",
+        "-serial", f"file:{serial}",
+        "-monitor", f"unix:{monitor},server=on,wait=off",
+        "-no-reboot",
+    ] + qemu_debug_args(out)
+
+    log = qemu_log.open("w")
+    proc = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    hmp = None
+    try:
+        end = time.monotonic() + 10
+        while time.monotonic() < end and not monitor.exists():
+            time.sleep(0.05)
+        assert monitor.exists(), "[strict_smep] monitor socket missing"
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
+            if serial.exists() and "Starting native C desktop" in serial.read_text(errors="replace"):
+                break
+            if proc.poll() is not None:
+                ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+                raise AssertionError(f"[strict_smep] QEMU exited prematurely:\n{ser}")
+            time.sleep(0.1)
+        hmp = HMP(monitor)
+        time.sleep(0.5)
+        hmp.key("f1")
+        hmp.key("x")
+        hmp.close()
+        hmp = None
+        proc.wait(timeout=15)
+    finally:
+        if hmp is not None:
+            hmp.close()
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        log.close()
+
+    assert proc.returncode == 0, f"[strict_smep] QEMU exit status {proc.returncode}"
+    text = serial.read_text(errors="replace")
+    assert "Boot option: require_smep_smap=1" in text, text
+    assert "[SEC] Refusing to start user process 'blocked_user': require_smep_smap=1 set but SMEP=OFF SMAP=OFF" in text, text
+    assert "[TEST] strict_smep PASS (refused user process rc=-1 leak=0)" in text, text
+    assert "Shutdown requested; final frame flushed." in text, text
+    print("PASS strict_smep_refusal (-cpu qemu64 + require_smep_smap=1 refused Ring 3 process cleanly, 0 leaks)")
 
 
 def run_kernel_protection_panic(root, kernel_elf, grub_cfg, base_out, name, cmdline, expected_markers):
@@ -417,6 +486,7 @@ def main():
         ],
     )
     run_usermode_suite(root, kernel_elf, grub_cfg, out, "nosmap_fallback", "qemu64", False)
+    run_strict_smep_test(root, kernel_elf, grub_cfg, out)
     print(f"QEMU Phase 1B user-mode & SMEP/SMAP regressions: PASS ({out})")
     return 0
 
