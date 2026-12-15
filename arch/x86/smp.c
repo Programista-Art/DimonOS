@@ -3,6 +3,7 @@
 #include "mm.h"
 #include "io.h"
 #include "fpu.h"
+#include "../../lock.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -883,6 +884,7 @@ void smp_set_ipi_pong_enabled(int enabled) {
 }
 
 void ipi_ping_c_handler(void) {
+    irq_enter();
     CpuLocal *cpu = this_cpu();
     int reply_to_bsp = 0;
     if (cpu && cpu->self == cpu) {
@@ -913,24 +915,29 @@ void ipi_ping_c_handler(void) {
     if (reply_to_bsp) {
         (void)apic_send_ipi(g_bsp_apic_id, APIC_VEC_IPI_PING);
     }
+    irq_exit();
 }
 
 void ipi_tlb_c_handler(void) {
-    /* Reserved for Milestone 1E-3 TLB shootdown: count and EOI only in 1E-2. */
+    irq_enter();
+    /* Reserved for Milestone 1E-3 TLB shootdown: count and EOI only until Part F. */
     CpuLocal *cpu = this_cpu();
     if (cpu && cpu->self == cpu) {
         __atomic_add_fetch(&cpu->ipi_tlb_count, 1ULL, __ATOMIC_RELEASE);
     }
     lapic_eoi();
+    irq_exit();
 }
 
 void ipi_resched_c_handler(void) {
-    /* Reserved for Milestone 1E-3 SMP reschedule: count and EOI only in 1E-2. */
+    irq_enter();
+    /* Reserved for Milestone 1E-3 SMP reschedule: count and EOI only in 1E-3a. */
     CpuLocal *cpu = this_cpu();
     if (cpu && cpu->self == cpu) {
         __atomic_add_fetch(&cpu->ipi_resched_count, 1ULL, __ATOMIC_RELEASE);
     }
     lapic_eoi();
+    irq_exit();
 }
 
 #ifdef DIMON_SELFTEST

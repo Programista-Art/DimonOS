@@ -61,9 +61,9 @@ static int dirty_get(uint32_t lba) {
     return (g_dirty[lba >> 3] >> (lba & 7u)) & 1;
 }
 #ifdef DIMON_SELFTEST
-static volatile int g_dimonfs_write_yield_hook = 0;
+static int g_dimonfs_write_yield_hook = 0;
 void dimonfs_set_write_yield_hook(int enable) {
-    g_dimonfs_write_yield_hook = enable ? 1 : 0;
+    __atomic_store_n(&g_dimonfs_write_yield_hook, enable ? 1 : 0, __ATOMIC_RELEASE);
 }
 #endif
 #endif
@@ -409,7 +409,7 @@ static int dimonfs_write_locked(DimonDisk *dk, const char *path, const void *buf
 #if defined(BAREMETAL) && defined(DIMON_SELFTEST)
     /* S0.8: Hold dimonfs_lock across a deliberate thread_yield() mid-write so concurrent
      * Ring 3 ELF spawns deterministically contend on the lock without corrupting FAT/g_dirty. */
-    if (g_dimonfs_write_yield_hook) {
+    if (__atomic_load_n(&g_dimonfs_write_yield_hook, __ATOMIC_ACQUIRE)) {
         dimonfs_selftest_yield_hook();
     }
 #endif

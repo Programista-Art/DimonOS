@@ -52,8 +52,10 @@ const char *apic_timer_calib_source(void);
 int      apic_validate_ioapic_ranges(const uint32_t *gsi_bases, const uint32_t *pins, uint32_t count);
 int      apic_validate_ioapic_dest(uint32_t dest_apic_id);
 
-/* Calibrated busy-wait delay using HPET (preferred) or PIT-calibrated TSC (no raw loops). */
+/* Calibrated busy-wait delay and lock-free monotonic elapsed time (HPET or TSC). */
 void     apic_delay_us(uint64_t us);
+uint64_t apic_time_stamp(void);
+uint64_t apic_elapsed_us(uint64_t start_ts);
 
 /* Initialize an Application Processor's Local APIC (matching BSP xAPIC/x2APIC mode,
  * SVR enabled, TPR=0, timer/error/perf/thermal/LINT0 masked, LINT1 NMI per MADT). */

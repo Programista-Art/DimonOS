@@ -20,7 +20,7 @@
 #define AT_ENTRY             9ULL
 
 /* Counter of ELF loads executed with hardware interrupts enabled (IF=1). */
-extern volatile uint64_t g_elf_loads_with_if_enabled;
+extern uint64_t g_elf_loads_with_if_enabled;
 
 /* Validate and load a static PIE (ET_DYN) or static (ET_EXEC) x86_64 ELF64
  * binary into an empty user VmmAddressSpace, apply R_X86_64_RELATIVE

@@ -298,7 +298,8 @@ int snprintf(char *str, size_t size, const char *format, ...) {
  * cannot interleave with BSP output. Never acquired in NMI context; fatal panic
  * paths break the lock so crash diagnostics always print. */
 static int g_serial_init = 0;
-static SpinLock g_serial_lock = SPINLOCK_INIT;
+static SpinLock g_serial_lock = SPINLOCK_INIT_RANK(LOCK_RANK_SERIAL, "serial");
+static int g_serial_bypass_lock = 0;
 
 static void serial_init(void) {
     outb(0x3F9, 0x00);
@@ -320,19 +321,28 @@ static void baremetal_putchar_unlocked(char c) {
 }
 
 void baremetal_putchar(char c) {
+    if (atomic_load_acquire(&g_serial_bypass_lock)) {
+        baremetal_putchar_unlocked(c);
+        return;
+    }
     uintptr_t flags = spin_lock_irqsave(&g_serial_lock);
     baremetal_putchar_unlocked(c);
     spin_unlock_irqrestore(&g_serial_lock, flags);
 }
 
 static void serial_puts(const char *s) {
+    if (atomic_load_acquire(&g_serial_bypass_lock)) {
+        while (*s) baremetal_putchar_unlocked(*s++);
+        return;
+    }
     uintptr_t flags = spin_lock_irqsave(&g_serial_lock);
     while (*s) baremetal_putchar_unlocked(*s++);
     spin_unlock_irqrestore(&g_serial_lock, flags);
 }
 
 static void serial_force_unlock_for_panic(void) {
-    __atomic_store_n(&g_serial_lock.locked, 0u, __ATOMIC_RELEASE);
+    spin_force_unlock_for_panic(&g_serial_lock);
+    atomic_store_release(&g_serial_bypass_lock, 1);
 }
 
 void serial_printf(const char *fmt, ...) __attribute__((used));
@@ -440,7 +450,7 @@ extern uint32_t g_boot_long_mode_ok;
 extern uint32_t g_boot_efer_lo;
 extern uint32_t g_boot_nx_ok;
 extern uint64_t g_kernel_phys_delta;
-extern volatile uint64_t g_syscall_iretq_fallbacks;
+extern uint64_t g_syscall_iretq_fallbacks;
 extern uint8_t  _kernel_phys_start[];
 
 #ifdef DIMON_REQUIRE_SMEP_SMAP
@@ -631,10 +641,10 @@ static void parse_multiboot(uint32_t magic, uintptr_t mb_addr) {
 }
 
 /* --- PIT Timer (Channel 0 at 1000 Hz) --- */
-static volatile uint32_t g_ticks_ms = 0;
+static uint32_t g_ticks_ms = 0;
 
 uint32_t kernel_get_ticks_ms(void) {
-    return g_ticks_ms;
+    return atomic_load_acquire(&g_ticks_ms);
 }
 
 static void pit_init(void) {
@@ -1310,6 +1320,7 @@ void idt_load_shared(void) {
 
 static void idt_init(void) {
     tss_init();
+    lock_mark_percpu_ready();
 
     for (int i = 0; i < 32; i++) {
         uint8_t ist = 0;
@@ -1348,12 +1359,12 @@ static void idt_init(void) {
     serial_puts("[DimonOS] 64-bit IDT loaded (256 gates, IST1=#DF, IST2=NMI, IST3=#DB, IST4=#MC).\n");
 }
 
-static volatile uint64_t g_lapic_timer_ticks  = 0;
-static volatile uint64_t g_pit_irq0_ticks     = 0;
-static volatile uint64_t g_kbd_irq_count      = 0;
-static volatile uint64_t g_mouse_irq_count    = 0;
-static volatile uint64_t g_ata_irq_count      = 0;
-static volatile uint64_t g_spurious_irq_count = 0;
+static uint64_t g_lapic_timer_ticks  = 0;
+static uint64_t g_pit_irq0_ticks     = 0;
+static uint64_t g_kbd_irq_count      = 0;
+static uint64_t g_mouse_irq_count    = 0;
+static uint64_t g_ata_irq_count      = 0;
+static uint64_t g_spurious_irq_count = 0;
 
 static inline void irq_eoi(uint8_t isa_irq) {
     if (apic_is_active()) {
@@ -1383,7 +1394,7 @@ void default_isr_c_handler(void) {
 
 void lapic_spurious_c_handler(void) {
     /* Intel SDM Vol 3A §10.9: never send EOI on a spurious APIC interrupt. */
-    g_spurious_irq_count++;
+    atomic_fetch_add_relaxed(&g_spurious_irq_count, 1ULL);
 }
 
 void thread_tick(void);   /* defined below */
@@ -1405,6 +1416,10 @@ static uint32_t g_nmi_nest_logged_pending = 0u;
 static int      g_panic_claimed        = 0;
 static int      g_panic_stop_requested = 0;
 static uint32_t g_panic_owner_cpu      = 0xFFFFFFFFu;
+
+int kernel_panic_is_active(void) {
+    return atomic_load_acquire(&g_panic_claimed) != 0;
+}
 
 static CpuLocal *panic_safe_this_cpu(void) {
     uint64_t gs = rdmsr(MSR_IA32_GS_BASE);
@@ -1493,6 +1508,7 @@ void kernel_panic(const char *fmt, ...) {
                   (unsigned)stopped, (unsigned)expected);
     serial_printf("Reason : %s\n", msg);
     serial_printf("Thread : pid=%d name=%s\n", tpid, tname);
+    lock_dump_held_for_panic();
     serial_puts("System halted.\n");
 
     const uint32_t bg = 0xFF7F1D1Du;
@@ -1676,6 +1692,7 @@ void exception_c_handler(struct isr_frame *f) {
                   (unsigned long long)f->r14, (unsigned long long)f->r15);
     serial_printf("CR2    : 0x%llX  CR3: 0x%llX\n", (unsigned long long)cr2, (unsigned long long)cr3);
     serial_printf("Thread : pid=%d name=%s\n", tpid, tname);
+    lock_dump_held_for_panic();
     serial_puts("System halted.\n");
 
     const uint32_t bg = 0xFF7F1D1Du;
@@ -1718,45 +1735,54 @@ void exception_c_handler(struct isr_frame *f) {
 }
 
 void irq0_c_handler(void) {
-    g_pit_irq0_ticks++;
+    irq_enter();
+    atomic_fetch_add_relaxed(&g_pit_irq0_ticks, 1ULL);
     if (apic_is_active()) {
         /* PIT IRQ0 is masked in APIC mode; acknowledge and ignore. */
         lapic_eoi();
+        irq_exit();
         return;
     }
-    g_ticks_ms++;
+    uint32_t now = atomic_add_fetch_acq_rel(&g_ticks_ms, 1u);
     /* Mute the PC speaker once its tone duration has elapsed. */
-    if (g_speaker_on && (int32_t)(g_ticks_ms - g_speaker_end_ms) >= 0) {
+    if (g_speaker_on && (int32_t)(now - g_speaker_end_ms) >= 0) {
         speaker_stop();
     }
     outb(0x20, 0x20);
+    irq_exit();
     /* Round-robin preemption after EOI so the next thread can take IRQs. */
     thread_tick();
 }
 
 void lapic_timer_c_handler(void) {
-    g_lapic_timer_ticks++;
-    g_ticks_ms++;
+    irq_enter();
+    atomic_fetch_add_relaxed(&g_lapic_timer_ticks, 1ULL);
+    uint32_t now = atomic_add_fetch_acq_rel(&g_ticks_ms, 1u);
     /* Mute the PC speaker once its tone duration has elapsed. */
-    if (g_speaker_on && (int32_t)(g_ticks_ms - g_speaker_end_ms) >= 0) {
+    if (g_speaker_on && (int32_t)(now - g_speaker_end_ms) >= 0) {
         speaker_stop();
     }
     lapic_eoi();
+    irq_exit();
     /* Round-robin preemption after EOI so the next thread can take IRQs. */
     thread_tick();
 }
 
 void irq14_c_handler(void) {
-    g_ata_irq_count++;
+    irq_enter();
+    atomic_fetch_add_relaxed(&g_ata_irq_count, 1ULL);
     /* Reading Primary ATA status (0x1F7) acknowledges the drive INTRQ line. */
     (void)inb(0x1F7);
     irq_eoi(14u);
+    irq_exit();
 }
 
 void irq15_c_handler(void) {
+    irq_enter();
     /* Reading Secondary ATA status (0x177) acknowledges the drive INTRQ line. */
     (void)inb(0x177);
     irq_eoi(15u);
+    irq_exit();
 }
 
 /* --- Preemptive threads (round-robin on the PIT timer) --- */
@@ -1789,7 +1815,7 @@ _Static_assert(sizeof(struct thread_ctx) == 64, "thread_ctx must be 64 bytes");
 
 enum { TH_FREE = 0, TH_RUNNING = 1, TH_READY = 2, TH_SLEEPING = 3, TH_ZOMBIE = 4, TH_SPAWNING = 5 };
 
-typedef struct {
+typedef struct Thread {
     int       pid;
     int       state;
     int       is_user;
@@ -1797,9 +1823,9 @@ typedef struct {
     int       parent_pid;    /* parent slot (-1 if kernel-spawned) */
     uint64_t  parent_gen;    /* parent generation at spawn time */
     uint32_t  live_children; /* count of live children spawned by this process */
-    volatile int kill_pending;
+    int       kill_pending;
     int64_t   kill_code;
-    volatile int in_syscall;
+    int       in_syscall;
     int64_t   exit_code;
     char      name[16];
     uintptr_t *stack;        /* base of the kernel stack array (NULL = main/kernel stack) */
@@ -1807,6 +1833,7 @@ typedef struct {
     uintptr_t *rsp;          /* saved kernel stack pointer */
     uint64_t  ticks;         /* cumulative CPU ticks consumed */
     void    (*entry)(void);
+    struct Thread *wait_next; /* FIFO wait queue link for sleeping Mutex */
     VmmAddressSpace *as;     /* active address space (kernel AS for kernel threads, private for user) */
     VmmAddressSpace as_storage;
     uint64_t  user_entry;
@@ -1816,6 +1843,10 @@ typedef struct {
     uint64_t  budget_pages;  /* pages currently reserved in the global user budget */
     uint64_t  fpu_phys;      /* physical frame of 64-byte-aligned FPU/SSE/AVX save area (user only) */
     void     *fpu_state;     /* HHDM pointer to per-process FPU save area (NULL for kernel threads) */
+#ifdef DIMON_SELFTEST
+    HeldLockEntry held_mutexes[8];
+    uint32_t      held_mutex_depth;
+#endif
 } Thread;
 
 static Thread g_threads[MAX_THREADS];
@@ -1824,66 +1855,111 @@ static int    g_slice = 0;
 static uint32_t g_uptime_secs = 0;   /* advanced by the test worker */
 static uint64_t g_next_proc_gen = 0;
 static uint32_t g_user_proc_count = 0;
-/* Uniprocessor-only sleeping yield-lock for dimonfs serialization.
- * Uses irq_save() as its atomicity primitive and MUST become a real SMP
- * sleeping mutex backed by a spinlock in Milestone 1E-3 (APs never touch
- * dimonfs in 1E-2). Tracks owner PID and checks for recursive acquire and
- * non-owner unlock (panics in DIMON_SELFTEST builds, logs error in release). */
-static volatile int      g_fs_lock             = 0;
-static volatile int      g_fs_lock_owner       = -1;
-static volatile uint64_t g_fs_lock_acquires    = 0;
-static volatile uint64_t g_fs_lock_contentions = 0;
+
+/* Coarse legacy subsystem sleeping mutex (dimonfs + ATA + desktop FS serialization).
+ * Built on a fair ticket SpinLock wait queue with FIFO wakeups, recursion detection,
+ * and non-owner unlock checks (Milestone 1E-3 Item B.4). */
+static Mutex g_legacy_mutex = MUTEX_INIT_RANK(LOCK_RANK_LEGACY, "legacy_fs");
 
 void dimonfs_lock(void) {
-    int cur_pid = g_current ? g_current->pid : 0;
-    for (;;) {
-        uintptr_t fl = irq_save();
-        if (!g_fs_lock) {
-            g_fs_lock       = 1;
-            g_fs_lock_owner = cur_pid;
-            g_fs_lock_acquires++;
-            irq_restore(fl);
-            return;
-        }
-        if (g_fs_lock_owner == cur_pid) {
-            irq_restore(fl);
-#ifdef DIMON_SELFTEST
-            serial_printf("[PANIC] dimonfs_lock: recursive acquire detected by pid=%d\n", cur_pid);
-            serial_puts("System halted.\n");
-            for (;;) { cli(); hlt(); }
-#else
-            serial_printf("[ERROR] dimonfs_lock: recursive acquire by pid=%d\n", cur_pid);
-            return;
-#endif
-        }
-        g_fs_lock_contentions++;
-        irq_restore(fl);
-        thread_yield();
-    }
+    mutex_lock(&g_legacy_mutex);
 }
 
 void dimonfs_unlock(void) {
-    int cur_pid = g_current ? g_current->pid : 0;
-    uintptr_t fl = irq_save();
-    if (!g_fs_lock || g_fs_lock_owner != cur_pid) {
-        int owner = g_fs_lock_owner;
-        int locked = g_fs_lock;
-        irq_restore(fl);
-#ifdef DIMON_SELFTEST
-        serial_printf("[PANIC] dimonfs_unlock: non-owner unlock (locked=%d owner=%d cur=%d)\n",
-                      locked, owner, cur_pid);
-        serial_puts("System halted.\n");
-        for (;;) { cli(); hlt(); }
-#else
-        serial_printf("[ERROR] dimonfs_unlock: non-owner unlock (locked=%d owner=%d cur=%d)\n",
-                      locked, owner, cur_pid);
-        return;
-#endif
+    mutex_unlock(&g_legacy_mutex);
+}
+
+static void schedule_locked(void);
+
+void *sched_current_thread_opaque(void) {
+    return (void *)g_current;
+}
+
+void sched_thread_set_wait_next(void *th, void *next) {
+    if (th) ((Thread *)th)->wait_next = (Thread *)next;
+}
+
+void *sched_thread_get_wait_next(void *th) {
+    return th ? (void *)((Thread *)th)->wait_next : NULL;
+}
+
+void sched_sleep_unlock_waitq(SpinLock *waitq_lock, uintptr_t irq_flags) {
+    if (g_current) {
+        atomic_store_release(&g_current->state, TH_SLEEPING);
     }
-    g_fs_lock_owner = -1;
-    g_fs_lock       = 0;
+    /* Release waitq_lock while keeping IF=0, then schedule away. */
+    spin_unlock(waitq_lock);
+    schedule_locked();
+    irq_restore(irq_flags);
+}
+
+void sched_wakeup_thread(void *th) {
+    if (!th) return;
+    Thread *t = (Thread *)th;
+    uintptr_t fl = irq_save();
+    if (atomic_load_acquire(&t->state) == TH_SLEEPING) {
+        atomic_store_release(&t->state, TH_READY);
+    }
     irq_restore(fl);
 }
+
+#ifdef DIMON_SELFTEST
+void sched_thread_mutex_check_rank(void *th, uint16_t rank, const char *name, uint64_t rip) {
+    if (!th || th == (void *)(uintptr_t)1 || kernel_panic_is_active()) return;
+    Thread *t = (Thread *)th;
+    if (t->held_mutex_depth > 0u) {
+        const HeldLockEntry *top = &t->held_mutexes[t->held_mutex_depth - 1u];
+        if (rank <= top->rank) {
+            extern void lockdep_mutex_rank_violation(const char *held_name, uint16_t held_rank,
+                                                     const char *acq_name, uint16_t acq_rank,
+                                                     uint64_t acq_rip);
+            lockdep_mutex_rank_violation(top->name, top->rank, name, rank, rip);
+        }
+    }
+}
+
+void sched_thread_mutex_push(void *th, const void *m, uint16_t rank, const char *name, uint64_t rip) {
+    if (!th || th == (void *)(uintptr_t)1 || kernel_panic_is_active()) return;
+    Thread *t = (Thread *)th;
+    if (t->held_mutex_depth < 8u) {
+        uint32_t d = t->held_mutex_depth++;
+        t->held_mutexes[d].lock_ptr    = m;
+        t->held_mutexes[d].name        = name ? name : "?";
+        t->held_mutexes[d].rank        = rank;
+        t->held_mutexes[d].sub_rank    = 0u;
+        t->held_mutexes[d].pad         = 0u;
+        t->held_mutexes[d].acquire_rip = rip;
+    }
+}
+
+void sched_thread_mutex_pop(void *th, const void *m) {
+    if (!th || th == (void *)(uintptr_t)1 || kernel_panic_is_active()) return;
+    Thread *t = (Thread *)th;
+    for (uint32_t i = t->held_mutex_depth; i > 0u; i--) {
+        if (t->held_mutexes[i - 1u].lock_ptr == m) {
+            for (uint32_t j = i; j < t->held_mutex_depth; j++) {
+                t->held_mutexes[j - 1u] = t->held_mutexes[j];
+            }
+            t->held_mutex_depth--;
+            return;
+        }
+    }
+}
+
+void sched_thread_mutex_dump_for_panic(void *th) {
+    if (!th || th == (void *)(uintptr_t)1) return;
+    Thread *t = (Thread *)th;
+    uint32_t d = t->held_mutex_depth;
+    if (d > 8u) d = 8u;
+    for (uint32_t i = 0; i < d; i++) {
+        serial_printf("  mutex[%u]: %s (rank=%u rip=0x%llX)\n",
+                      (unsigned)i,
+                      t->held_mutexes[i].name ? t->held_mutexes[i].name : "?",
+                      (unsigned)t->held_mutexes[i].rank,
+                      (unsigned long long)t->held_mutexes[i].acquire_rip);
+    }
+}
+#endif
 
 #ifdef DIMON_SELFTEST
 void dimonfs_selftest_yield_hook(void) {
@@ -2220,9 +2296,10 @@ static void schedule_locked(void) {
     reap_zombies_locked();
 }
 
-/* Called from irq0 after EOI (interrupts are disabled by the interrupt gate). */
+/* Called from timer IRQ after EOI and irq_exit (interrupts are disabled). */
 void thread_tick(void) {
     if (!g_current) return;
+    if (preempt_count_get() != 0 || irq_depth_get() != 0) return;
     g_current->ticks++;
     g_slice++;
     if (g_slice >= TH_TICK_SLICE) schedule_locked();
@@ -2230,6 +2307,7 @@ void thread_tick(void) {
 
 /* Cooperative yield (used by workers and the idle loop). */
 void thread_yield(void) {
+    assert_can_sleep("thread_yield");
     nmi_flush_log();
     uintptr_t flags = irq_save();
     if (!g_current) {
@@ -2642,8 +2720,9 @@ static void user_thread_trampoline(void) {
     enter_usermode_trampoline(entry, ursp);
 }
 
-int process_spawn_elf_buf(const char *name, const char *argv0,
-                          const uint8_t *buf, size_t len, uint64_t req_max_pages) {
+static int process_spawn_elf_buf_internal(const char *name, const char *argv0,
+                                          const uint8_t *buf, size_t len, uint64_t req_max_pages,
+                                          uintptr_t extra_uva, uint64_t extra_pa, uint64_t extra_flags) {
     if (g_require_smep_smap && (!g_cpu_smep || !g_cpu_smap)) {
         serial_printf("[SEC] Refusing to start user process '%s': require_smep_smap=1 set but SMEP=%s SMAP=%s\n",
                       name ? name : "user",
@@ -2730,6 +2809,12 @@ int process_spawn_elf_buf(const char *name, const char *argv0,
     if (rc != 0) {
         goto fail;
     }
+    if (extra_uva != 0 && extra_pa != 0) {
+        if (vmm_as_map_user_page(&as_tmp, extra_uva, extra_pa, extra_flags) != 0) {
+            rc = -DIMON_ENOMEM;
+            goto fail;
+        }
+    }
 
     /* Allocate and initialize per-process FPU/SSE/AVX save buffer (1 frame, counted in budgets). */
     if (mm_user_budget_reserve(1ULL) != 0) {
@@ -2804,7 +2889,13 @@ fail:
     return rc;
 }
 
-static int process_spawn_elf_fs_internal(const char *path, uint64_t req_max_pages, int enforce_allowlist) {
+int process_spawn_elf_buf(const char *name, const char *argv0,
+                          const uint8_t *buf, size_t len, uint64_t req_max_pages) {
+    return process_spawn_elf_buf_internal(name, argv0, buf, len, req_max_pages, 0, 0, 0);
+}
+
+static int process_spawn_elf_fs_ex(const char *path, uint64_t req_max_pages, int enforce_allowlist,
+                                   uintptr_t extra_uva, uint64_t extra_pa, uint64_t extra_flags) {
     if (g_require_smep_smap && (!g_cpu_smep || !g_cpu_smap)) {
         serial_printf("[SEC] Refusing to start user process '%s': require_smep_smap=1 set but SMEP=%s SMAP=%s\n",
                       path ? path : "user",
@@ -2857,9 +2948,14 @@ static int process_spawn_elf_fs_internal(const char *path, uint64_t req_max_page
         return -DIMON_ENOEXEC;
     }
 
-    int pid_or_err = process_spawn_elf_buf(path_basename(path), path, buf, (size_t)actual_size, eff_max_pages);
+    int pid_or_err = process_spawn_elf_buf_internal(path_basename(path), path, buf, (size_t)actual_size,
+                                                    eff_max_pages, extra_uva, extra_pa, extra_flags);
     kfree_irqsafe(buf);
     return pid_or_err;
+}
+
+static int process_spawn_elf_fs_internal(const char *path, uint64_t req_max_pages, int enforce_allowlist) {
+    return process_spawn_elf_fs_ex(path, req_max_pages, enforce_allowlist, 0, 0, 0);
 }
 
 int process_spawn_elf_fs(const char *path, uint64_t max_pages) {
@@ -2870,25 +2966,26 @@ int process_spawn_elf_fs(const char *path, uint64_t max_pages) {
 static void worker_uptime_fn(void) {
     uint32_t last = 0;
     for (;;) {
-        uint32_t now = g_ticks_ms;
+        uint32_t now = kernel_get_ticks_ms();
         if (now - last >= 1000u) {
             last = now;
-            g_uptime_secs++;
+            atomic_fetch_add_relaxed(&g_uptime_secs, 1u);
         }
         /* Tiny busy burst then yield; the timer also preempts us. */
-        for (volatile int i = 0; i < 2000; i++) { }
+        for (int i = 0; i < 2000; i++) { cpu_relax(); }
         thread_yield();
     }
 }
 
 #ifdef DIMON_SELFTEST
-static volatile int g_test_oneshot_ran = 0;
-static volatile int g_test_abi_ok = 0;
+static int g_test_oneshot_ran = 0;
+static int g_test_abi_ok = 0;
 static void test_oneshot_thread_fn(void) {
     serial_puts("[TEST] oneshot thread running, verifying SysV ABI...\n");
-    g_test_abi_ok = sysv_abi_check_yield();
-    serial_printf("[TEST] SysV ABI check: ok=%d\n", g_test_abi_ok);
-    g_test_oneshot_ran = 1;
+    int ok = sysv_abi_check_yield();
+    atomic_store_release(&g_test_abi_ok, ok);
+    serial_printf("[TEST] SysV ABI check: ok=%d\n", ok);
+    atomic_store_release(&g_test_oneshot_ran, 1);
 }
 #endif
 
@@ -2897,20 +2994,20 @@ void thread_start_workers(void) {
     if (cmdline_has_token("test=thread_exit")) {
         /* Test returning from a thread when ONLY desktop + oneshot exist
          * (drops to 1 runnable thread on exit, exercising bug #4). */
-        g_test_oneshot_ran = 0;
+        atomic_store_release(&g_test_oneshot_ran, 0);
         int pid = thread_create("oneshot", test_oneshot_thread_fn);
         serial_printf("[TEST] thread_exit spawned pid=%d (count=%d)\n", pid, thread_count());
-        uint32_t start = g_ticks_ms;
-        while (!g_test_oneshot_ran && (g_ticks_ms - start) < 2000u) {
+        uint32_t start = kernel_get_ticks_ms();
+        while (!atomic_load_acquire(&g_test_oneshot_ran) && (kernel_get_ticks_ms() - start) < 2000u) {
             thread_yield();
         }
         /* Yield once more to guarantee zombie reaping completes. */
         thread_yield();
         int cnt_after = thread_count();
         int pid2 = thread_create("oneshot2", test_oneshot_thread_fn);
-        g_test_oneshot_ran = 0;
-        start = g_ticks_ms;
-        while (!g_test_oneshot_ran && (g_ticks_ms - start) < 2000u) {
+        atomic_store_release(&g_test_oneshot_ran, 0);
+        start = kernel_get_ticks_ms();
+        while (!atomic_load_acquire(&g_test_oneshot_ran) && (kernel_get_ticks_ms() - start) < 2000u) {
             thread_yield();
         }
         thread_yield();
@@ -2926,8 +3023,8 @@ void thread_start_workers(void) {
 #define KBD_QUEUE_SIZE 128
 static uint16_t g_kbd_queue[KBD_QUEUE_SIZE];
 static uint8_t g_kbd_mod_queue[KBD_QUEUE_SIZE];
-static volatile int g_kbd_head = 0;
-static volatile int g_kbd_tail = 0;
+static int g_kbd_head = 0;
+static int g_kbd_tail = 0;
 
 static int g_shift_down = 0;
 static int g_ctrl_down = 0;
@@ -2968,9 +3065,11 @@ static const uint8_t kbd_map_shift[128] = {
 static int g_extended_prefix = 0;
 
 void irq1_c_handler(void) {
-    g_kbd_irq_count++;
+    irq_enter();
+    atomic_fetch_add_relaxed(&g_kbd_irq_count, 1ULL);
     if ((inb(0x64) & 0x01u) == 0u) {
         irq_eoi(1u);
+        irq_exit();
         return;
     }
     uint8_t sc = inb(0x60);
@@ -2978,6 +3077,7 @@ void irq1_c_handler(void) {
     if (sc == 0xE0) {
         g_extended_prefix = 1;
         irq_eoi(1u);
+        irq_exit();
         return;
     }
 
@@ -2999,6 +3099,7 @@ void irq1_c_handler(void) {
             else if (sc == 0x35) kbd_push('/'); /* Keypad Slash */
         }
         irq_eoi(1u);
+        irq_exit();
         return;
     }
 
@@ -3022,6 +3123,7 @@ void irq1_c_handler(void) {
     }
 
     irq_eoi(1u);
+    irq_exit();
 }
 
 /* --- PS/2 Mouse Driver (800x600 Scaled with Buttons + Wheel) --- */
@@ -3034,8 +3136,8 @@ struct mouse_event {
 };
 
 static struct mouse_event g_mouse_queue[MOUSE_QUEUE_SIZE];
-static volatile int g_mouse_head = 0;
-static volatile int g_mouse_tail = 0;
+static int g_mouse_head = 0;
+static int g_mouse_tail = 0;
 
 static int g_mouse_x = DIMON64_LFB_WIDTH / 2;
 static int g_mouse_y = DIMON64_LFB_HEIGHT / 2;
@@ -3117,10 +3219,12 @@ static void mouse_init(void) {
 }
 
 void irq12_c_handler(void) {
-    g_mouse_irq_count++;
+    irq_enter();
+    atomic_fetch_add_relaxed(&g_mouse_irq_count, 1ULL);
     uint8_t status = inb(0x64);
     if ((status & 0x21u) != 0x21u) {
         irq_eoi(12u);
+        irq_exit();
         return;
     }
 
@@ -3128,6 +3232,7 @@ void irq12_c_handler(void) {
     g_mouse_bytes[g_mouse_cycle++] = b;
     if (g_mouse_cycle < g_mouse_packet_len) {
         irq_eoi(12u);
+        irq_exit();
         return;
     }
     g_mouse_cycle = 0;
@@ -3135,6 +3240,7 @@ void irq12_c_handler(void) {
     /* Byte 0 bit 3 is the sync bit; drop unsynchronized packets. */
     if ((g_mouse_bytes[0] & 0x08) == 0 || (g_mouse_bytes[0] & 0xC0) != 0) {
         irq_eoi(12u);
+        irq_exit();
         return;
     }
 
@@ -3193,6 +3299,7 @@ void irq12_c_handler(void) {
     g_mouse_last_btn = cur_btn;
 
     irq_eoi(12u);
+    irq_exit();
 }
 
 /* --- 12x19 Arrow Cursor Overlay --- */
@@ -4364,14 +4471,13 @@ static void selftest_nmi(void) {
     if (!flag_pa || !flag_hh) selftest_fail("nmi", "alloc flag_pa failed");
     memset((void *)(uintptr_t)flag_hh, 0, PAGE_SIZE);
 
-    uintptr_t fl = irq_save();
-    int pid = process_spawn_elf_fs("/BIN/NMISPIN.ELF", 0);
-    if (pid <= 0 || vmm_as_map_user_page(g_threads[pid].as, (uintptr_t)0x0000000080000000ULL,
-                                         flag_pa, PTE_NX | PTE_OWNED) != 0) {
-        irq_restore(fl);
+    int pid = process_spawn_elf_fs_ex("/BIN/NMISPIN.ELF", 0, 1,
+                                      (uintptr_t)0x0000000080000000ULL,
+                                      flag_pa, PTE_NX | PTE_OWNED);
+    if (pid <= 0) {
+        pmm_free_frame(flag_pa);
         selftest_fail("nmi", "failed to spawn/map /BIN/NMISPIN.ELF");
     }
-    irq_restore(fl);
 
     uint32_t t1 = g_ticks_ms;
     while (g_nmi_count == nmi1) {
@@ -4640,8 +4746,8 @@ static void selftest_step0(DimonSystem *vm) {
     }
 
     uint64_t free_before = pmm_free_frames();
-    uint64_t acq_before  = g_fs_lock_acquires;
-    uint64_t cont_before = g_fs_lock_contentions;
+    uint64_t acq_before  = atomic_load_relaxed(&g_legacy_mutex.acquires);
+    uint64_t cont_before = atomic_load_relaxed(&g_legacy_mutex.contentions);
     DimonDisk *dk = (DimonDisk *)vm;
 
     static uint8_t tx0[700];
@@ -4746,8 +4852,8 @@ static void selftest_step0(DimonSystem *vm) {
                       (unsigned long long)free_before, (unsigned long long)pmm_free_frames());
         selftest_fail("step0", "frame leak after step0");
     }
-    uint64_t acq_delta  = g_fs_lock_acquires - acq_before;
-    uint64_t cont_delta = g_fs_lock_contentions - cont_before;
+    uint64_t acq_delta  = atomic_load_relaxed(&g_legacy_mutex.acquires) - acq_before;
+    uint64_t cont_delta = atomic_load_relaxed(&g_legacy_mutex.contentions) - cont_before;
     if (acq_delta < 100ULL) {
         selftest_fail("step0", "dimonfs_lock acquisition count unexpectedly low");
     }
@@ -5678,15 +5784,13 @@ static void selftest_smp_nmi(void) {
     if (!flag_pa || !flag_hh) selftest_fail("smp_nmi", "alloc flag_pa failed");
     memset((void *)(uintptr_t)flag_hh, 0, PAGE_SIZE);
 
-    uintptr_t fl = irq_save();
-    int spin_pid = process_spawn_elf_fs("/BIN/NMISPIN.ELF", 0);
-    if (spin_pid <= 0 || vmm_as_map_user_page(g_threads[spin_pid].as,
-                                              (uintptr_t)0x0000000080000000ULL,
-                                              flag_pa, PTE_NX | PTE_OWNED) != 0) {
-        irq_restore(fl);
+    int spin_pid = process_spawn_elf_fs_ex("/BIN/NMISPIN.ELF", 0, 1,
+                                           (uintptr_t)0x0000000080000000ULL,
+                                           flag_pa, PTE_NX | PTE_OWNED);
+    if (spin_pid <= 0) {
+        pmm_free_frame(flag_pa);
         selftest_fail("smp_nmi", "failed to spawn/map /BIN/NMISPIN.ELF");
     }
-    irq_restore(fl);
 
     int work_pid = process_spawn_elf_fs("/BIN/WORKERA.ELF", 0);
     if (work_pid <= 0) {

@@ -698,6 +698,39 @@ void apic_delay_us(uint64_t us) {
     pit_ch2_delay_us_chunk(us);
 }
 
+uint64_t apic_time_stamp(void) {
+    if (g_hpet_ready && g_hpet_mmio && g_hpet_period_fs != 0u) {
+        return *(const volatile uint64_t *)(g_hpet_mmio + HPET_REG_MAIN_CNT);
+    }
+    if (g_tsc_per_10ms >= 10000ULL) {
+        return apic_rdtsc_serialized();
+    }
+    return 0ULL;
+}
+
+uint64_t apic_elapsed_us(uint64_t start_ts) {
+    if (g_hpet_ready && g_hpet_mmio && g_hpet_period_fs != 0u) {
+        uint64_t now = *(const volatile uint64_t *)(g_hpet_mmio + HPET_REG_MAIN_CNT);
+        uint64_t delta = g_hpet_is_64bit
+                         ? (now - start_ts)
+                         : (uint64_t)(uint32_t)((uint32_t)now - (uint32_t)start_ts);
+        if (delta <= 0xFFFFFFFFULL && g_hpet_period_fs <= 100000000u) {
+            return (delta * (uint64_t)g_hpet_period_fs) / 1000000000ULL;
+        }
+        uint64_t ticks_per_us = 1000000000ULL / (uint64_t)g_hpet_period_fs;
+        if (ticks_per_us > 0ULL) return delta / ticks_per_us;
+        return delta * ((uint64_t)g_hpet_period_fs / 1000000000ULL);
+    }
+    if (g_tsc_per_10ms >= 10000ULL) {
+        uint64_t now = apic_rdtsc_serialized();
+        uint64_t delta = now - start_ts;
+        uint64_t tsc_per_us = g_tsc_per_10ms / 10000ULL;
+        if (tsc_per_us == 0ULL) tsc_per_us = 1ULL;
+        return delta / tsc_per_us;
+    }
+    return 0ULL;
+}
+
 int apic_init_ap(const AcpiInfo *acpi, uint32_t acpi_uid, uint32_t *out_apic_id) {
     uint32_t a1 = 1u, b1 = 0, c1 = 0, d1 = 0;
     __asm__ volatile("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));

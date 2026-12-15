@@ -471,7 +471,11 @@ typedef struct {
     uint8_t  in_use;
 } MmioAlloc;
 static MmioAlloc       g_mmio_allocs[MMIO_MAX_ALLOCS];
-static SpinLock        g_mmio_lock         = SPINLOCK_INIT;
+static SpinLock        g_mmio_lock         = SPINLOCK_INIT_RANK(LOCK_RANK_MMIO, "mmio");
+
+/* Placeholder until 1E-3a Commit 7 implements cross-CPU TLB shootdown mailboxes. */
+void vmm_tlb_poll_local(void) {
+}
 static int             g_pat_supported     = 0;
 static uint64_t        g_pat_msr_val       = 0;
 static uintptr_t       g_guard_saved[8];
@@ -1640,7 +1644,7 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
               uintptr_t *out_lfb_virt) {
     g_phys_map_offset = 0; /* identity map from boot.S is active */
     memset(g_mmio_bmp, 0, sizeof(g_mmio_bmp));
-    g_mmio_lock.locked = 0u;
+    spin_lock_init(&g_mmio_lock, LOCK_RANK_MMIO, 0u, "mmio");
 
     /* Program IA32_PAT explicitly before building MMIO WC/UC mappings and switching CR3. */
     vmm_program_pat();

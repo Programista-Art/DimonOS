@@ -7,6 +7,17 @@
 #define SMP_MAX_CPUS      64u
 #define IST_STACK_SIZE    16384u
 #define AP_KSTACK_SIZE    16384u
+#ifdef DIMON_SELFTEST
+#define LOCKDEP_MAX_DEPTH 16u
+typedef struct {
+    const void *lock_ptr;
+    const char *name;
+    uint16_t    rank;
+    uint16_t    sub_rank;
+    uint32_t    pad;
+    uint64_t    acquire_rip;
+} HeldLockEntry;
+#endif
 
 /* 64-bit Task State Segment (104 bytes). */
 struct tss64 {
@@ -72,6 +83,13 @@ typedef struct CpuLocal {
     uint64_t         nmi_nest_violations; /* S0.5: non-zero if NMI ever nested on IST2 */
     uint64_t         nmi_last_rip;
     uint64_t         nmi_last_cs;
+
+#ifdef DIMON_SELFTEST
+    /* Per-CPU held spinlock stack for lock-rank validation and panic reports. */
+    HeldLockEntry    held_locks[LOCKDEP_MAX_DEPTH];
+    uint32_t         held_lock_depth;
+    uint32_t         pad_lockdep;
+#endif
 
     /* Control-register / MSR snapshots captured after CPU bringup for parity tests. */
     uint64_t         snap_cr0;

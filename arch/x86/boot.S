@@ -706,7 +706,7 @@ syscall_entry:
     sysretq
 
 .Lsyscall_use_iretq:
-    incq g_syscall_iretq_fallbacks(%rip)
+    lock incq g_syscall_iretq_fallbacks(%rip)
     popq %r15
     popq %r14
     popq %r13
