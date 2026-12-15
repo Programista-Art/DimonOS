@@ -64,17 +64,16 @@ Therefore **User Data must immediately precede 64-bit User Code** in `gdt64_high
 
 ### Per-CPU `GS` Invariant
 
-A per-CPU `CpuLocal` structure (`g_cpu0`) holds `{ uint64_t kernel_rsp; uint64_t user_rsp; }`:
+A per-CPU `CpuLocal` structure (`g_cpus[cpu_index]`, defined in `arch/x86/percpu.h`) holds `self` at offset `0`, `kernel_rsp` at offset `8`, and `user_rsp` at offset `16`:
 
-- **In Ring 0:** `IA32_GS_BASE == &g_cpu0` and `IA32_KERNEL_GS_BASE == user_gs (0)`.
-- **In Ring 3:** `IA32_GS_BASE == user_gs (0)` and `IA32_KERNEL_GS_BASE == &g_cpu0`.
+- **In Ring 0:** `IA32_GS_BASE == &g_cpus[cpu_index]` and `IA32_KERNEL_GS_BASE == user_gs (0)`.
+- **In Ring 3:** `IA32_GS_BASE == user_gs (0)` and `IA32_KERNEL_GS_BASE == &g_cpus[cpu_index]`.
 
 Every Ring 3 <-> Ring 0 boundary preserves this invariant:
 - `enter_usermode_trampoline`: executes `swapgs` immediately before initial `iretq` to Ring 3.
-- `syscall_entry`: executes `swapgs` on entry (with `IF=0` via `FMASK`), saves `%rsp` to `%gs:CPU_USER_RSP`, switches `%rsp` to `%gs:CPU_KERNEL_RSP`, and executes `swapgs` immediately before returning to Ring 3.
-- `isr_common_stub` and all `irq*_stub` / `default_*_stub`: inspect `CS & 3` on the hardware interrupt frame; if `== 3` (arrived from Ring 3), execute `swapgs` on entry and `swapgs` again right before `iretq` when returning to Ring 3.
-
-> **Pre-SMP Invariant — No `%gs` in Exception or Interrupt C Code:** C handlers called on exception and interrupt paths (`exception_c_handler`, `irq*_c_handler`, `default_*_c_handler`) **must never access `%gs`**. IST-based exceptions (`IST1=#DF`, `IST2=NMI`, `IST3=#DB`, `IST4=#MC`) can preempt Ring 0 during the narrow `syscall`/`sysret` `swapgs` window where `CS & 3 == 0` while `GS_BASE` still holds user `GS`. Keeping exception/interrupt C code completely independent of `%gs` guarantees safe NMI resumption on single-core today and documents the exact point where SMP (Milestone 1E) must validate `MSR_IA32_GS_BASE` before reading per-CPU `%gs`.
+- `syscall_entry`: executes `swapgs` on entry (with `IF=0` via `FMASK`), saves `%rsp` to `%gs:16` (`user_rsp`), switches `%rsp` to `%gs:8` (`kernel_rsp`), and executes `swapgs` immediately before returning to Ring 3.
+- Standard `isr_common_stub` and all `irq*_stub` / `default_*_stub` / IPI stubs: inspect `CS & 3` on the hardware interrupt frame; if `== 3` (arrived from Ring 3), execute `swapgs` on entry and `swapgs` again right before `iretq` when returning to Ring 3.
+- **Paranoid IST Entry (Milestone 1E-2):** IST-based vectors (`IST1=#DF` vector 8, `IST2=NMI` vector 2, `IST3=#DB` vector 1, `IST4=#MC` vector 18) can arrive on any CPU at any instruction, including inside the `syscall`/`sysret` `swapgs` window where `CS & 3 == 0` while `GS_BASE` still holds user `GS`. Those four vectors use `isr_paranoid_common_stub`, which reads `MSR_IA32_GS_BASE`, compares it against the expected `CpuLocal *` stored at the top of the CPU's IST stack (`176(%rsp)`), establishes kernel `GS` safely if needed, and restores the exact prior `GS` state on exit (see [PHASE1E_SMP_BRINGUP_DESIGN.md](PHASE1E_SMP_BRINGUP_DESIGN.md)).
 
 ### MSR Configuration (`syscall_init()`)
 
