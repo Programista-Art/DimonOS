@@ -6,6 +6,7 @@
 #include "mm.h"
 #include "syscall.h"
 #include "elf.h"
+#include "fpu.h"
 #include "../../dimon64.h"
 #include "../../dimonfs.h"
 #include "../../kernel_runtime.h"
@@ -1410,6 +1411,8 @@ typedef struct {
     uint64_t  mmap_next;
     uint64_t  max_pages;     /* per-process total page limit (image + stack + anon + FPU) */
     uint64_t  budget_pages;  /* pages currently reserved in the global user budget */
+    uint64_t  fpu_phys;      /* physical frame of 64-byte-aligned FPU/SSE/AVX save area (user only) */
+    void     *fpu_state;     /* HHDM pointer to per-process FPU save area (NULL for kernel threads) */
 } Thread;
 
 static Thread g_threads[MAX_THREADS];
@@ -1506,6 +1509,12 @@ static void reap_zombies_locked(void) {
             if (t->stack) {
                 vmm_free_thread_stack(i);
                 t->stack = NULL;
+            }
+            if (t->fpu_phys != 0) {
+                if (t->fpu_state) memset(t->fpu_state, 0, PAGE_SIZE);
+                pmm_free_frame(t->fpu_phys);
+                t->fpu_phys = 0;
+                t->fpu_state = NULL;
             }
             if (t->budget_pages > 0) {
                 mm_user_budget_release(t->budget_pages);
@@ -1671,6 +1680,8 @@ int thread_create(const char *name, void (*entry)(void)) {
         t->ticks = 0;
         t->entry = entry;
         t->as = vmm_kernel_as();
+        t->fpu_phys = 0;
+        t->fpu_state = NULL;
         snprintf(t->name, sizeof(t->name), "%s", name ? name : "worker");
         t->stack = stk;
         /* Build the initial SysV x86_64 context_switch frame at stack top. */
@@ -1730,6 +1741,26 @@ static void schedule_locked(void) {
     g_cpu0.kernel_rsp = next_kstack;
     if (next_as && next_as->pml4_phys && vmm_current_cr3() != next_as->pml4_phys) {
         vmm_as_switch(next_as);
+    }
+
+    /* Eager per-process FPU/SSE/AVX context switch + hardware scrub + CR0.TS kernel guard. */
+    if (prev->is_user && prev->fpu_state && prev->state != TH_ZOMBIE) {
+        fpu_enable();
+        fpu_save(prev->fpu_state);
+    }
+    if (next->is_user) {
+        fpu_enable();
+        if (next->fpu_state) {
+            fpu_restore(next->fpu_state);
+        } else {
+            fpu_restore_clean();
+        }
+    } else {
+        if (prev->is_user) {
+            fpu_enable();
+            fpu_restore_clean();
+        }
+        fpu_disable_for_kernel();
     }
 
     context_switch(&prev->rsp, next->rsp);
@@ -2217,14 +2248,24 @@ int process_spawn_elf_buf(const char *name, const char *argv0,
     irq_restore(flags);
 
     /* Heavy work runs with interrupts ENABLED: address space creation, ELF parsing,
-     * validation, frame allocation, copying, relocations, stack setup, kernel stack. */
+     * validation, frame allocation, copying, relocations, stack setup, FPU save area,
+     * and kernel stack. */
     VmmAddressSpace as_tmp;
     memset(&as_tmp, 0, sizeof(as_tmp));
     uint64_t entry_va = 0;
     uint64_t user_rsp = 0;
     uint64_t mapped_pages = 0;
+    uint64_t fpu_phys = 0;
+    void    *fpu_state = NULL;
+    int      fpu_budget_reserved = 0;
     uintptr_t *stk = NULL;
     int rc = 0;
+
+    /* Reserve 1 page of eff_max_pages for the per-process 64-byte-aligned FPU save buffer. */
+    if (eff_max_pages < 2ULL) {
+        rc = -DIMON_ENOMEM;
+        goto fail;
+    }
 
     if (vmm_as_create(&as_tmp) != 0) {
         rc = -DIMON_ENOMEM;
@@ -2232,10 +2273,24 @@ int process_spawn_elf_buf(const char *name, const char *argv0,
     }
 
     const char *a0 = (argv0 && argv0[0]) ? argv0 : (name ? name : "user");
-    rc = elf64_load_image(&as_tmp, buf, len, a0, eff_max_pages, &entry_va, &user_rsp, &mapped_pages);
+    rc = elf64_load_image(&as_tmp, buf, len, a0, eff_max_pages - 1ULL, &entry_va, &user_rsp, &mapped_pages);
     if (rc != 0) {
         goto fail;
     }
+
+    /* Allocate and initialize per-process FPU/SSE/AVX save buffer (1 frame, counted in budgets). */
+    if (mm_user_budget_reserve(1ULL) != 0) {
+        rc = -DIMON_ENOMEM;
+        goto fail;
+    }
+    fpu_budget_reserved = 1;
+    fpu_phys = pmm_alloc_frame();
+    fpu_state = fpu_phys ? vmm_phys_to_hhdm(fpu_phys) : NULL;
+    if (!fpu_phys || !fpu_state) {
+        rc = -DIMON_ENOMEM;
+        goto fail;
+    }
+    fpu_init_buffer(fpu_state);
 
     stk = (uintptr_t *)vmm_alloc_thread_stack(slot, TH_STACK_BYTES);
     if (!stk) {
@@ -2261,7 +2316,9 @@ int process_spawn_elf_buf(const char *name, const char *argv0,
     t->user_entry = entry_va;
     t->user_rsp = user_rsp;
     t->mmap_next = mmap_init;
-    t->budget_pages = mapped_pages;
+    t->fpu_phys = fpu_phys;
+    t->fpu_state = fpu_state;
+    t->budget_pages = mapped_pages + 1ULL;
     t->rsp = (uintptr_t *)ctx;
     snprintf(t->name, sizeof(t->name), "%s", name ? name : "user");
     t->state = TH_READY;
@@ -2270,6 +2327,11 @@ int process_spawn_elf_buf(const char *name, const char *argv0,
     return pid;
 
 fail:
+    if (fpu_phys != 0) {
+        if (fpu_state) memset(fpu_state, 0, PAGE_SIZE);
+        pmm_free_frame(fpu_phys);
+    }
+    if (fpu_budget_reserved) mm_user_budget_release(1ULL);
     if (mapped_pages > 0) mm_user_budget_release(mapped_pages);
     if (as_tmp.pml4_phys != 0) vmm_as_destroy(&as_tmp);
     if (stk) vmm_free_thread_stack(slot);
@@ -3402,6 +3464,8 @@ static int selftest_spawn_noncanon_sysret(void) {
     t->live_children = 0;
     t->max_pages = g_proc_max_pages;
     t->budget_pages = 0;
+    t->fpu_phys = 0;
+    t->fpu_state = NULL;
     g_user_proc_count++;
     snprintf(t->name, sizeof(t->name), "crash_noncanon");
 
@@ -3892,6 +3956,7 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
      * Hardware IRQs remain masked (cli) until PIC/PIT/PS2 setup finishes. */
     idt_init();
     cpu_security_init();
+    fpu_init();
 
     if (!g_boot_nx_ok || !(g_boot_efer_lo & (1u << 11))) {
         serial_puts("[PANIC] CPU lacks NX/XD support (CPUID 0x80000001 EDX bit 20 missing); W^X cannot be enforced.\n");
