@@ -7,6 +7,7 @@
 #include "syscall.h"
 #include "elf.h"
 #include "fpu.h"
+#include "acpi.h"
 #include "../../dimon64.h"
 #include "../../dimonfs.h"
 #include "../../kernel_runtime.h"
@@ -334,6 +335,8 @@ void serial_printf(const char *fmt, ...) {
 #define MB2_TAG_BASIC_MEMINFO    4u
 #define MB2_TAG_MMAP             6u
 #define MB2_TAG_FRAMEBUFFER      8u
+#define MB2_TAG_ACPI_OLD         14u
+#define MB2_TAG_ACPI_NEW         15u
 #define MB2_TAG_LOAD_BASE_ADDR   21u
 
 struct mb2_info_header {
@@ -407,6 +410,10 @@ static uint32_t      g_mb2_region_count = 0;
 static uint64_t      g_mb2_phys         = 0;
 static uint32_t      g_mb2_total_size   = 0;
 static uint32_t      g_mb2_load_base    = 0;
+static uint8_t       g_mb2_acpi1_rsdp[64];
+static size_t        g_mb2_acpi1_len    = 0;
+static uint8_t       g_mb2_acpi2_rsdp[64];
+static size_t        g_mb2_acpi2_len    = 0;
 
 extern uint32_t g_boot_long_mode_ok;
 extern uint32_t g_boot_efer_lo;
@@ -481,6 +488,8 @@ static void parse_multiboot(uint32_t magic, uintptr_t mb_addr) {
     g_mb2_phys = (uint64_t)mb_addr;
     g_mb2_total_size = total_size;
     g_mb2_region_count = 0;
+    g_mb2_acpi1_len = 0;
+    g_mb2_acpi2_len = 0;
     serial_printf("[DimonOS] Multiboot2 info at %p (total_size=%u B)\n", (const void *)base, total_size);
 
     uint32_t off = sizeof(*hdr);
@@ -535,6 +544,16 @@ static void parse_multiboot(uint32_t magic, uintptr_t mb_addr) {
         } else if (tag->type == MB2_TAG_LOAD_BASE_ADDR && tag->size >= sizeof(struct mb2_tag_load_base_addr)) {
             const struct mb2_tag_load_base_addr *lb = (const struct mb2_tag_load_base_addr *)tag;
             g_mb2_load_base = lb->load_base_addr;
+        } else if (tag->type == MB2_TAG_ACPI_OLD && tag->size > sizeof(struct mb2_tag)) {
+            size_t plen = (size_t)(tag->size - sizeof(struct mb2_tag));
+            if (plen > sizeof(g_mb2_acpi1_rsdp)) plen = sizeof(g_mb2_acpi1_rsdp);
+            memcpy(g_mb2_acpi1_rsdp, (const uint8_t *)tag + sizeof(struct mb2_tag), plen);
+            g_mb2_acpi1_len = plen;
+        } else if (tag->type == MB2_TAG_ACPI_NEW && tag->size > sizeof(struct mb2_tag)) {
+            size_t plen = (size_t)(tag->size - sizeof(struct mb2_tag));
+            if (plen > sizeof(g_mb2_acpi2_rsdp)) plen = sizeof(g_mb2_acpi2_rsdp);
+            memcpy(g_mb2_acpi2_rsdp, (const uint8_t *)tag + sizeof(struct mb2_tag), plen);
+            g_mb2_acpi2_len = plen;
         } else if (tag->type == MB2_TAG_FRAMEBUFFER && tag->size >= sizeof(struct mb2_tag_framebuffer)) {
             const struct mb2_tag_framebuffer *fb = (const struct mb2_tag_framebuffer *)tag;
             if (fb->framebuffer_addr != 0) {
@@ -4376,6 +4395,8 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
         (uintptr_t)g_ist4_mc.guard
     };
     vmm_init(g_lfb_base, lfb_bytes, guard_pages, 5, &g_lfb_virt);
+    acpi_init(g_mb2_acpi2_len ? g_mb2_acpi2_rsdp : NULL, g_mb2_acpi2_len,
+              g_mb2_acpi1_len ? g_mb2_acpi1_rsdp : NULL, g_mb2_acpi1_len);
     syscall_init();
 
     /* Initialize Hardware IRQs (IDT/TSS already loaded above) */

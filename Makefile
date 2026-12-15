@@ -47,16 +47,19 @@ arch/x86/elf.o: arch/x86/elf.c arch/x86/elf.h arch/x86/mm.h arch/x86/syscall.h d
 arch/x86/fpu.o: arch/x86/fpu.c arch/x86/fpu.h arch/x86/io.h arch/x86/syscall.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/fpu.c
 
-arch/x86/kernel.o: arch/x86/kernel.c arch/x86/io.h arch/x86/ata.h arch/x86/mm.h arch/x86/syscall.h arch/x86/elf.h arch/x86/fpu.h dimon64.h dimonfs.h desktop.h kernel_runtime.h
+arch/x86/acpi.o: arch/x86/acpi.c arch/x86/acpi.h arch/x86/mm.h
+	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/acpi.c
+
+arch/x86/kernel.o: arch/x86/kernel.c arch/x86/io.h arch/x86/ata.h arch/x86/mm.h arch/x86/syscall.h arch/x86/elf.h arch/x86/fpu.h arch/x86/acpi.h dimon64.h dimonfs.h desktop.h kernel_runtime.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/kernel.c
 
 arch/x86/boot.o: arch/x86/boot.S dimon-disk.img
 	$(BM_CC) -DDISK_IMAGE_PATH='"dimon-disk.img"' -c -o arch/x86/boot.o arch/x86/boot.S
 
-dimon-kernel.elf: arch/x86/boot.o arch/x86/kernel.o arch/x86/ata.o arch/x86/mm.o arch/x86/elf.o arch/x86/fpu.o \
+dimon-kernel.elf: arch/x86/boot.o arch/x86/kernel.o arch/x86/ata.o arch/x86/mm.o arch/x86/elf.o arch/x86/fpu.o arch/x86/acpi.o \
                   desktop_baremetal.o kernel_runtime_baremetal.o dimonfs_baremetal.o arch/x86/linker.ld
 	$(BM_LD) -T arch/x86/linker.ld -nostdlib -o dimon-kernel.elf \
-	  arch/x86/boot.o arch/x86/kernel.o arch/x86/ata.o arch/x86/mm.o arch/x86/elf.o arch/x86/fpu.o \
+	  arch/x86/boot.o arch/x86/kernel.o arch/x86/ata.o arch/x86/mm.o arch/x86/elf.o arch/x86/fpu.o arch/x86/acpi.o \
 	  desktop_baremetal.o kernel_runtime_baremetal.o dimonfs_baremetal.o
 
 # ---- Raw FAT16 disk image with native 64-bit PIC Snake app (not an ISO) ----
@@ -306,7 +309,7 @@ $(REG_DISK): dimon-mkiso apps $(REG_BUILD)/apps/BIGCODE.APP $(REG_USER_ELFS) $(R
 $(REG_BUILD)/boot.o: arch/x86/boot.S $(REG_DISK) | $(REG_BUILD)
 	$(BM_CC) -DDIMON_SELFTEST -DDISK_IMAGE_PATH='"$(abspath $(REG_DISK))"' -c -o $@ arch/x86/boot.S
 
-$(REG_BUILD)/kernel.o: arch/x86/kernel.c arch/x86/mm.h arch/x86/syscall.h arch/x86/elf.h arch/x86/fpu.h | $(REG_BUILD)
+$(REG_BUILD)/kernel.o: arch/x86/kernel.c arch/x86/mm.h arch/x86/syscall.h arch/x86/elf.h arch/x86/fpu.h arch/x86/acpi.h | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ arch/x86/kernel.c
 
 $(REG_BUILD)/ata.o: arch/x86/ata.c | $(REG_BUILD)
@@ -321,6 +324,9 @@ $(REG_BUILD)/elf.o: arch/x86/elf.c arch/x86/elf.h arch/x86/mm.h arch/x86/syscall
 $(REG_BUILD)/fpu.o: arch/x86/fpu.c arch/x86/fpu.h arch/x86/io.h arch/x86/syscall.h | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ arch/x86/fpu.c
 
+$(REG_BUILD)/acpi.o: arch/x86/acpi.c arch/x86/acpi.h arch/x86/mm.h | $(REG_BUILD)
+	$(BM_CC) $(REG_CFLAGS) -c -o $@ arch/x86/acpi.c
+
 $(REG_BUILD)/desktop.o: desktop.c | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ desktop.c
 
@@ -330,10 +336,10 @@ $(REG_BUILD)/kernel_runtime.o: kernel_runtime.c | $(REG_BUILD)
 $(REG_BUILD)/dimonfs.o: dimonfs.c | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ dimonfs.c
 
-$(REG_KERNEL): $(REG_BUILD)/boot.o $(REG_BUILD)/kernel.o $(REG_BUILD)/ata.o $(REG_BUILD)/mm.o $(REG_BUILD)/elf.o $(REG_BUILD)/fpu.o \
+$(REG_KERNEL): $(REG_BUILD)/boot.o $(REG_BUILD)/kernel.o $(REG_BUILD)/ata.o $(REG_BUILD)/mm.o $(REG_BUILD)/elf.o $(REG_BUILD)/fpu.o $(REG_BUILD)/acpi.o \
                $(REG_BUILD)/desktop.o $(REG_BUILD)/kernel_runtime.o $(REG_BUILD)/dimonfs.o arch/x86/linker.ld
 	$(BM_LD) -T arch/x86/linker.ld -nostdlib -o $@ \
-	  $(REG_BUILD)/boot.o $(REG_BUILD)/kernel.o $(REG_BUILD)/ata.o $(REG_BUILD)/mm.o $(REG_BUILD)/elf.o $(REG_BUILD)/fpu.o \
+	  $(REG_BUILD)/boot.o $(REG_BUILD)/kernel.o $(REG_BUILD)/ata.o $(REG_BUILD)/mm.o $(REG_BUILD)/elf.o $(REG_BUILD)/fpu.o $(REG_BUILD)/acpi.o \
 	  $(REG_BUILD)/desktop.o $(REG_BUILD)/kernel_runtime.o $(REG_BUILD)/dimonfs.o
 
 $(REG_ISO): $(REG_KERNEL) arch/x86/grub.cfg
