@@ -239,7 +239,7 @@ def main():
     assert corpus_marker in text, text
     phase1_text = text.split(corpus_marker, 1)[0]
     assert "[USER] spawner FAIL" not in phase1_text, phase1_text
-    assert "[DimonOS] Syscall ABI v2 active" in text, text
+    assert "[DimonOS] Syscall ABI v3 active" in text, text
     assert "[USER] spawner reloc OK" in phase1_text, phase1_text
     assert "[USER] spawner PASS (pie_reloc=OK auxv=OK hostile_spawn=OK children=2)" in phase1_text, phase1_text
     assert re.search(r"\[USER\] Process pid=\d+ \(SPAWNER\.ELF\) exited \(code=0\)", phase1_text), phase1_text
@@ -251,6 +251,17 @@ def main():
     assert re.search(r"\[USER\] Process pid=\d+ \(WORKERA\.ELF\) exited \(code=0\)", phase1_text), phase1_text
     assert re.search(r"\[USER\] Process pid=\d+ \(WORKERB\.ELF\) exited \(code=0\)", phase1_text), phase1_text
 
+    # Verify ASLR entropy log + distinct randomized PIE/stack/mmap bases across 2 runs.
+    assert "ASLR" in text and "28-bit PIE/stack/mmap" in text, text
+    aslr_runs = re.findall(r"\[ASLR\] entry=0x([0-9A-Fa-f]+) stack=0x([0-9A-Fa-f]+) mmap=0x([0-9A-Fa-f]+)", phase1_text)
+    assert len(aslr_runs) == 2, f"expected 2 ASLRCHK runs, got {aslr_runs}:\n{phase1_text}"
+    e1, s1, m1 = (int(x, 16) for x in aslr_runs[0])
+    e2, s2, m2 = (int(x, 16) for x in aslr_runs[1])
+    assert e1 != e2 and s1 != s2 and m1 != m2, f"ASLR failed to randomize PIE/stack/mmap: {aslr_runs}"
+
+    # Verify PT_GNU_RELRO hardware read-only enforcement (#PF Err=0x7: present, write, user).
+    assert re.search(r"\[USER\] Process pid=\d+ \(CRELRO\.ELF\) killed by exception 14 \(Page Fault \(#PF\)\).*Err=0x7", phase1_text), phase1_text
+
     fuzz_m = re.search(r"\[TEST\] elf_fuzz PASS \(iters=64 rejected=(\d+) accepted=(\d+) leak=0\)", text)
     assert fuzz_m, f"missing elf_fuzz PASS marker:\n{text}"
     assert int(fuzz_m.group(1)) >= 30, f"too few mutated ELFs rejected ({fuzz_m.group(0)}):\n{text}"
@@ -259,6 +270,7 @@ def main():
 
     print(
         f"PASS elf suite (SPAWNER.ELF pie_reloc+auxv+hostile_spawn, 2 concurrent disk ELFs, "
+        f"ASLR 28-bit PIE/stack/mmap, PT_GNU_RELRO #PF Err=0x7, "
         f"14/14 malformed corpus, 64 fuzz variants [rejected={fuzz_m.group(1)} accepted={fuzz_m.group(2)}], 0 leaks)"
     )
     print(f"QEMU Phase 1C ELF64 loader regressions: PASS ({out})")

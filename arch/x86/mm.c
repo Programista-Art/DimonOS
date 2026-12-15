@@ -413,6 +413,49 @@ static uint64_t        g_hhdm_mapped_size = 0;
 static uintptr_t       g_guard_saved[8];
 static size_t          g_guard_saved_count = 0;
 static uintptr_t       g_lfb_virt_saved    = 0;
+static uint64_t        g_user_global_pages     = 0;
+static uint64_t        g_user_global_max_pages = 0;
+
+int mm_user_budget_reserve(uint64_t pages) {
+    if (pages == 0) return 0;
+    uintptr_t irq = irq_save();
+    if (pages > g_user_global_max_pages ||
+        g_user_global_pages > g_user_global_max_pages - pages) {
+        irq_restore(irq);
+        return -1;
+    }
+    g_user_global_pages += pages;
+    irq_restore(irq);
+    return 0;
+}
+
+void mm_user_budget_release(uint64_t pages) {
+    if (pages == 0) return;
+    uintptr_t irq = irq_save();
+    if (pages >= g_user_global_pages) g_user_global_pages = 0;
+    else g_user_global_pages -= pages;
+    irq_restore(irq);
+}
+
+uint64_t mm_user_global_pages(void) {
+    uintptr_t irq = irq_save();
+    uint64_t v = g_user_global_pages;
+    irq_restore(irq);
+    return v;
+}
+
+uint64_t mm_user_global_max_pages(void) {
+    uintptr_t irq = irq_save();
+    uint64_t v = g_user_global_max_pages;
+    irq_restore(irq);
+    return v;
+}
+
+void mm_set_user_global_max_pages(uint64_t max_pages) {
+    uintptr_t irq = irq_save();
+    g_user_global_max_pages = max_pages;
+    irq_restore(irq);
+}
 
 #define VMM_USER_ALLOWED_FLAGS (PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_PWT | PTE_PCD | PTE_OWNED | PTE_NX)
 
@@ -917,6 +960,39 @@ fail:
     return -1;
 }
 
+int vmm_as_protect_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t new_flags) {
+    if (!vmm_as_valid_user(as)) return -1;
+    uint64_t v = (uint64_t)virt;
+    if (v < USER_VA_MIN || v >= USER_VA_MAX) return -1;
+    if ((v & (PAGE_SIZE - 1ULL)) != 0) return -1;
+    if ((new_flags & ~VMM_USER_ALLOWED_FLAGS) != 0) return -1;
+    /* Strict W^X: reject writable + executable requests. */
+    if ((new_flags & PTE_WRITABLE) && !(new_flags & PTE_NX)) return -1;
+
+    uint64_t idx4 = (v >> 39) & 0x1FFu;
+    uint64_t idx3 = (v >> 30) & 0x1FFu;
+    uint64_t idx2 = (v >> 21) & 0x1FFu;
+    uint64_t idx1 = (v >> 12) & 0x1FFu;
+    if (idx4 >= 256u) return -1;
+
+    uintptr_t irq = irq_save();
+    uint64_t *pml4 = (uint64_t *)phys_to_virt(as->pml4_phys);
+    if (!(pml4[idx4] & PTE_PRESENT)) { irq_restore(irq); return -1; }
+    uint64_t *pdpt = (uint64_t *)phys_to_virt(pml4[idx4] & PTE_ADDR_MASK);
+    if (!(pdpt[idx3] & PTE_PRESENT) || (pdpt[idx3] & PTE_PS)) { irq_restore(irq); return -1; }
+    uint64_t *pd = (uint64_t *)phys_to_virt(pdpt[idx3] & PTE_ADDR_MASK);
+    if (!(pd[idx2] & PTE_PRESENT) || (pd[idx2] & PTE_PS)) { irq_restore(irq); return -1; }
+    uint64_t *pt = (uint64_t *)phys_to_virt(pd[idx2] & PTE_ADDR_MASK);
+    if (!(pt[idx1] & PTE_PRESENT) || !(pt[idx1] & PTE_USER)) { irq_restore(irq); return -1; }
+
+    uint64_t pa    = pt[idx1] & PTE_ADDR_MASK;
+    uint64_t owned = pt[idx1] & PTE_OWNED;
+    pt[idx1] = pa | (new_flags & VMM_USER_ALLOWED_FLAGS) | owned | PTE_PRESENT | PTE_USER;
+    if (vmm_current_cr3() == as->pml4_phys) invlpg(virt);
+    irq_restore(irq);
+    return 0;
+}
+
 int vmm_as_unmap_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t *out_phys) {
     if (!vmm_as_valid_user(as)) return -1;
     uint64_t v = (uint64_t)virt;
@@ -1135,6 +1211,13 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
 
     g_kernel_as.pml4_phys = g_pml4_phys;
     g_kernel_as.is_kernel = 1;
+
+    /* Reserve at least 32 MiB (8192 frames) or 25% of free RAM strictly for kernel use. */
+    uint64_t avail_frames = pmm_free_frames();
+    uint64_t kernel_reserve = avail_frames / 4ULL;
+    if (kernel_reserve < 8192ULL) kernel_reserve = 8192ULL;
+    g_user_global_pages = 0;
+    g_user_global_max_pages = (avail_frames > kernel_reserve) ? (avail_frames - kernel_reserve) : 0ULL;
 
     /* 6. Activate our 4-level page table (PML4[0] is now UNMAPPED!). */
     __asm__ volatile("movq %0, %%cr3" : : "r"(g_pml4_phys) : "memory");

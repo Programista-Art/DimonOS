@@ -123,27 +123,25 @@ typedef struct {
     uint64_t   load_bias;
     uint64_t   entry_va;
     uint64_t   at_phdr;
+    uint64_t   total_pages;    /* image pages + stack pages */
+    uint64_t   relro_vaddr;    /* runtime start VA of PT_GNU_RELRO (if has_relro) */
+    uint64_t   relro_memsz;
+    uint64_t   relro_seg_vaddr;/* runtime start VA of enclosing PT_LOAD segment */
     uint16_t   phnum;
     uint16_t   seg_count;
+    uint16_t   has_relro;
+    uint16_t   _pad16;
     uint32_t   rela_file_off;
     uint32_t   rela_count;
-    uint32_t   _pad;
     ElfLoadSeg segs[ELF_MAX_LOAD_SEGS];
 } ElfLoadPlan;
 
-static uint64_t g_pie_bias_seq = 0;
+volatile uint64_t g_elf_loads_with_if_enabled = 0;
 
 static uint64_t elf64_choose_pie_bias(void) {
-    uint32_t lo = 0, hi = 0;
-    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    uint64_t tsc = ((uint64_t)hi << 32) | (uint64_t)lo;
-    uint64_t seq = ++g_pie_bias_seq;
-    uint64_t mix = tsc ^ (seq * 0x9E3779B97F4A7C15ULL);
-    mix ^= mix >> 33;
-    mix *= 0xFF51AFD7ED558CCDULL;
-    mix ^= mix >> 33;
-    /* 131,072 page-aligned slots in [0x10000000, 0x30000000), leaving generous headroom below USER_PIE_BIAS_MAX. */
-    return USER_PIE_BIAS_MIN + ((mix & 0x1FFFFULL) * PAGE_SIZE);
+    /* 28 bits of page-aligned PIE ASLR entropy in [4 GiB, 1028 GiB). */
+    const uint64_t mask = (1ULL << USER_PIE_ASLR_BITS) - 1ULL;
+    return USER_PIE_BIAS_MIN + ((arch_random_u64() & mask) * PAGE_SIZE);
 }
 
 static int is_allowed_phdr_type(uint32_t t) {
@@ -373,6 +371,22 @@ static int elf64_parse_validate(const uint8_t *buf, size_t buf_len,
             if (ph.p_flags & PF_X) return -DIMON_EACCES;
             continue;
         }
+        if (ph.p_type == PT_GNU_RELRO) {
+            if (plan->has_relro) return -DIMON_ENOEXEC;
+            if (ph.p_memsz > 0) {
+                if (ph.p_vaddr > UINT64_MAX - plan->load_bias) return -DIMON_EINVAL;
+                uint64_t rstart = plan->load_bias + ph.p_vaddr;
+                if (ph.p_memsz > UINT64_MAX - rstart) return -DIMON_EINVAL;
+                uint64_t rend = rstart + ph.p_memsz;
+                if (rstart < USER_VA_MIN || rend > USER_IMAGE_MAX || rend < rstart) {
+                    return -DIMON_EINVAL;
+                }
+                plan->has_relro   = 1;
+                plan->relro_vaddr = rstart;
+                plan->relro_memsz = ph.p_memsz;
+            }
+            continue;
+        }
         if (ph.p_type == PT_DYNAMIC) {
             if (has_dynamic) return -DIMON_ENOEXEC;
             has_dynamic = 1;
@@ -475,6 +489,7 @@ static int elf64_parse_validate(const uint8_t *buf, size_t buf_len,
     if (plan->seg_count == 0) {
         return -DIMON_ENOEXEC;
     }
+    plan->total_pages = total_pages + stack_pages;
 
     /* Validate entry point lies inside file-backed bytes of an executable PT_LOAD. */
     if (eh.e_entry > UINT64_MAX - plan->load_bias) {
@@ -511,6 +526,24 @@ static int elf64_parse_validate(const uint8_t *buf, size_t buf_len,
     if (has_dynamic) {
         int drc = elf64_validate_dynamic(buf, buf_len, dyn_off, dyn_filesz, plan);
         if (drc != 0) return drc;
+    }
+
+    if (plan->has_relro) {
+        /* Validate PT_GNU_RELRO lies completely within a PT_LOAD segment. */
+        int found = 0;
+        uint64_t rstart = plan->relro_vaddr;
+        uint64_t rend   = rstart + plan->relro_memsz;
+        for (uint16_t i = 0; i < plan->seg_count; i++) {
+            const ElfLoadSeg *s = &plan->segs[i];
+            uint64_t sv = plan->load_bias + s->p_vaddr;
+            uint64_t se = sv + (uint64_t)s->p_memsz;
+            if (rstart >= sv && rend <= se) {
+                plan->relro_seg_vaddr = sv;
+                found = 1;
+                break;
+            }
+        }
+        if (!found) return -DIMON_ENOEXEC;
     }
 
     return 0;
@@ -571,10 +604,37 @@ static int elf64_apply_relocs(const VmmAddressSpace *as, const uint8_t *buf, con
     return 0;
 }
 
+static int elf64_apply_relro(VmmAddressSpace *as, const ElfLoadPlan *plan) {
+    if (!plan->has_relro || plan->relro_memsz == 0) return 0;
+    uint64_t rstart = plan->relro_vaddr;
+    uint64_t rend   = rstart + plan->relro_memsz;
+
+    /* If RELRO starts at the exact beginning of its PT_LOAD segment, preceding bytes on
+     * the first page are zero padding and safe to make read-only; otherwise round up to
+     * avoid write-protecting non-RELRO writable data below rstart. Always round rend down
+     * so mutable .data/.bss starting mid-page stays writable. */
+    uint64_t ro_start = (rstart == plan->relro_seg_vaddr)
+                        ? (rstart & PAGE_MASK)
+                        : ((rstart + PAGE_SIZE - 1ULL) & PAGE_MASK);
+    uint64_t ro_end   = rend & PAGE_MASK;
+
+    for (uint64_t va = ro_start; va < ro_end; va += PAGE_SIZE) {
+        if (vmm_as_protect_user_page(as, (uintptr_t)va, PTE_NX) != 0) {
+            return -DIMON_EACCES;
+        }
+    }
+    return 0;
+}
+
 static int elf64_setup_stack(VmmAddressSpace *as, const ElfLoadPlan *plan,
                              const char *argv0, uint64_t *out_rsp) {
-    /* Map 16 KiB user stack [USER_STACK_BASE..USER_STACK_TOP) RW- | PTE_OWNED,
-     * leaving USER_STACK_GUARD below and USER_STACK_TOP above unmapped. */
+    /* Randomize user stack top with 28 bits of page-aligned ASLR entropy inside
+     * [USER_STACK_REGION_TOP - 1 TiB, USER_STACK_REGION_TOP], leaving a 4 KiB
+     * unmapped guard page directly below stack_base and top canonical guard above. */
+    const uint64_t stack_mask = (1ULL << USER_STACK_ASLR_BITS) - 1ULL;
+    uint64_t stack_top  = USER_STACK_REGION_TOP - ((arch_random_u64() & stack_mask) * PAGE_SIZE);
+    uint64_t stack_base = stack_top - USER_STACK_SIZE;
+
     const size_t stack_pages = (size_t)(USER_STACK_SIZE / PAGE_SIZE);
     for (size_t p = 0; p < stack_pages; p++) {
         uint64_t pa = pmm_alloc_frame();
@@ -585,7 +645,7 @@ static int elf64_setup_stack(VmmAddressSpace *as, const ElfLoadPlan *plan,
             return -DIMON_ENOMEM;
         }
         memset(hh, 0, PAGE_SIZE);
-        if (vmm_as_map_user_page(as, (uintptr_t)(USER_STACK_BASE + (uint64_t)p * PAGE_SIZE),
+        if (vmm_as_map_user_page(as, (uintptr_t)(stack_base + (uint64_t)p * PAGE_SIZE),
                                  pa, PTE_WRITABLE | PTE_NX | PTE_OWNED) != 0) {
             pmm_free_frame(pa);
             return -DIMON_ENOMEM;
@@ -598,7 +658,7 @@ static int elf64_setup_stack(VmmAddressSpace *as, const ElfLoadPlan *plan,
         return -DIMON_ENAMETOOLONG;
     }
 
-    uint64_t sp = USER_STACK_TOP - (uint64_t)a0_len;
+    uint64_t sp = stack_top - (uint64_t)a0_len;
     uint64_t argv0_va = sp;
     int rc = as_write_bytes(as, argv0_va, a0, a0_len);
     if (rc != 0) return rc;
@@ -635,24 +695,51 @@ int elf64_load_image(VmmAddressSpace *as,
                      const char *argv0,
                      uint64_t max_pages,
                      uint64_t *out_entry,
-                     uint64_t *out_rsp) {
-    if (!as || !out_entry || !out_rsp) return -DIMON_EINVAL;
+                     uint64_t *out_rsp,
+                     uint64_t *out_pages_mapped) {
+    if (!as || !out_entry || !out_rsp || !out_pages_mapped) return -DIMON_EINVAL;
+
+    uint64_t rflags = 0;
+    __asm__ volatile("pushfq\n\tpopq %0" : "=r"(rflags));
+    if (rflags & (1ULL << 9)) {
+        __atomic_add_fetch(&g_elf_loads_with_if_enabled, 1ULL, __ATOMIC_RELAXED);
+    }
 
     ElfLoadPlan plan;
     int rc = elf64_parse_validate(buf, buf_len, max_pages, &plan);
     if (rc != 0) return rc;
 
+    if (mm_user_budget_reserve(plan.total_pages) != 0) {
+        return -DIMON_ENOMEM;
+    }
+
     rc = elf64_map_segments(as, buf, &plan);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        mm_user_budget_release(plan.total_pages);
+        return rc;
+    }
 
     rc = elf64_apply_relocs(as, buf, &plan);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        mm_user_budget_release(plan.total_pages);
+        return rc;
+    }
+
+    rc = elf64_apply_relro(as, &plan);
+    if (rc != 0) {
+        mm_user_budget_release(plan.total_pages);
+        return rc;
+    }
 
     uint64_t user_rsp = 0;
     rc = elf64_setup_stack(as, &plan, argv0, &user_rsp);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        mm_user_budget_release(plan.total_pages);
+        return rc;
+    }
 
-    *out_entry = plan.entry_va;
-    *out_rsp   = user_rsp;
+    *out_entry        = plan.entry_va;
+    *out_rsp          = user_rsp;
+    *out_pages_mapped = plan.total_pages;
     return 0;
 }

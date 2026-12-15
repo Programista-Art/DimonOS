@@ -25,8 +25,8 @@ Dimon OS loads **standalone static PIE (`ET_DYN`)** and **non-PIE static (`ET_EX
 | Program header size (`e_phentsize`) | `56` (`sizeof(Elf64_Phdr)`) |
 | Program header count (`e_phnum`) | `1 .. 32` (`ELF_MAX_PHDRS = 32`) |
 | Loadable segments (`PT_LOAD`) | `1 .. 16` (`ELF_MAX_LOAD_SEGS = 16`) |
-| File size | `64 .. 262144` bytes (`ELF_MAX_FILE_SIZE = 256 KiB`) |
-| Image memory footprint | `<= ELF_MAX_IMAGE_PAGES` (`256` pages = `1 MiB`) and `(image_pages + stack_pages) <= g_proc_max_pages` |
+| File size | `64 .. 4194304` bytes (`ELF_MAX_FILE_SIZE = 4 MiB`) |
+| Image memory footprint | `<= ELF_MAX_IMAGE_PAGES` (`16384` pages = `64 MiB`), bounded by per-process `max_pages` (default `64 MiB`, hard ceiling `256 MiB`) and the global user page budget |
 
 ### Allowed & Rejected Program Header Types
 
@@ -35,7 +35,8 @@ Dimon OS loads **standalone static PIE (`ET_DYN`)** and **non-PIE static (`ET_EX
 | `PT_LOAD` (`1`) | Validated and mapped into the user address space with exact W^X permissions |
 | `PT_DYNAMIC` (`2`) | At most one allowed; parsed exclusively to validate and collect `DT_RELA` (`R_X86_64_RELATIVE`) relocations |
 | `PT_GNU_STACK` (`0x6474e551`) | Must NOT have `PF_X` set; executable stack request rejected with `-DIMON_EACCES` |
-| `PT_NULL`, `PT_PHDR`, `PT_NOTE`, `PT_GNU_EH_FRAME`, `PT_GNU_RELRO`, `PT_GNU_PROPERTY` | Ignored (metadata/informational headers) |
+| `PT_GNU_RELRO` (`0x6474e552`) | At most one allowed; validated inside a `PT_LOAD` segment and remapped read-only (`R--`, clearing `PTE_WRITABLE`) after `R_X86_64_RELATIVE` relocations complete |
+| `PT_NULL`, `PT_PHDR`, `PT_NOTE`, `PT_GNU_EH_FRAME`, `PT_GNU_PROPERTY` | Ignored (metadata/informational headers) |
 | `PT_INTERP` (`3`) | **Rejected** (`-DIMON_ENOEXEC`) — dynamic interpreter unsupported |
 | `PT_SHLIB` (`5`), `PT_TLS` (`7`), any unknown type | **Rejected** (`-DIMON_ENOEXEC`) |
 
@@ -50,9 +51,12 @@ Every ELF file read from disk or passed to `elf64_load_image()` is treated as co
    - Verify all `e_ident`, `e_type`, `e_machine`, `e_version`, `e_ehsize`, `e_phentsize`, and `1 <= e_phnum <= 32` checks (`-DIMON_ENOEXEC`).
    - Require `e_phoff >= sizeof(Elf64_Ehdr)`, overflow-free `phdr_bytes = (uint64_t)e_phnum * 56`, and `e_phoff <= buf_len && phdr_bytes <= buf_len - e_phoff` (`-DIMON_ENOEXEC`).
 
-2. **Load Bias Selection:**
-   - For `ET_EXEC`: `load_bias = 0`.
-   - For `ET_DYN` (static PIE): choose a 4 KiB-aligned `load_bias` inside `[USER_PIE_BIAS_MIN, USER_PIE_BIAS_MAX)` (`[0x0000000010000000, 0x0000000050000000)`), varied per spawn using an RDTSC + monotonic counter mix so independent PIE instances sit at non-zero randomized bases well above the NULL guard page and well below `USER_MMAP_BASE`.
+2. **ASLR Entropy Source & Load Bias Selection:**
+   - Entropy source (`arch_random_u64()`): prefers hardware `RDSEED` (CPUID 7.0 EBX bit 18, up to 16 retries), falls back to hardware `RDRAND` (CPUID 1 ECX bit 30, up to 16 retries), and falls back to a TSC-mixed SplitMix64 PRNG when neither is available (logged at boot as `[WARN] CPU lacks RDSEED/RDRAND; ASLR using weak TSC-mixed PRNG fallback`).
+   - Per-region ASLR entropy:
+     - **PIE load bias (`ET_DYN`):** **28 bits** (`2^28` 4 KiB-aligned slots in `[0x0000000100000000, 0x0000010100000000)` = `[4 GiB, 1028 GiB)`). `ET_EXEC` uses `load_bias = 0`.
+     - **Anonymous mmap base:** **28 bits** (`2^28` 4 KiB-aligned slots in `[0x0000100000000000, 0x0000110000000000)` inside the 16 TiB `[16 TiB, 32 TiB)` arena).
+     - **User stack top:** **28 bits** (`2^28` 4 KiB-aligned slots inside `[0x00007EFF00000000, 0x00007FFFFFFFF000]`), with a 4 KiB unmapped guard page directly below each process's randomized `stack_base`.
 
 3. **Per-`PT_LOAD` Validation:**
    - Reject `p_filesz > p_memsz` (`-DIMON_ENOEXEC`). Empty `p_filesz == 0 && p_memsz == 0` `PT_LOAD` headers (emitted by GNU `ld` for empty read-only sections such as `.eh_frame`) still undergo full flag, congruence, and user VA checks, then map zero pages.
@@ -110,16 +114,17 @@ When `PT_DYNAMIC` is present:
 
 ```text
 0x0000000000000000 .. 0x0000000000000FFF   Unmapped NULL guard page (4 KiB)
-0x0000000000001000 .. 0x0000000FFFFFFFFF   ELF64 image region (USER_VA_MIN .. USER_IMAGE_MAX)
-                                           - ET_DYN loaded at randomized 4 KiB-aligned bias
-                                             in [0x10000000, 0x50000000)
+0x0000000000001000 .. 0x000001FFFFFFFFFF   ELF64 image region (USER_VA_MIN .. USER_IMAGE_MAX, 2 TiB)
+                                           - ET_DYN loaded at 28-bit ASLR 4 KiB-aligned bias
+                                             in [0x0000000100000000, 0x0000010100000000)
                                            - ET_EXEC loaded at link-time vaddr (bias = 0)
                                            - Exact W^X per PT_LOAD, all frames PTE_OWNED
+                                           - PT_GNU_RELRO pages downgraded to R-- post-relocation
                                            - Leading partial page & BSS tail zero-filled
-0x0000001000000000 .. 0x0000001FFFFFFFFF   Anonymous mmap arena (USER_MMAP_BASE .. USER_MMAP_END)
-0x00007FFFFFFFA000 .. 0x00007FFFFFFFAFFF   Unmapped user stack guard page (USER_STACK_GUARD)
-0x00007FFFFFFFB000 .. 0x00007FFFFFFFEFFF   Initial user stack (16 KiB, RW- | PTE_USER | PTE_NX | PTE_OWNED)
-0x00007FFFFFFFF000 .. 0x00007FFFFFFFFFFF   Unmapped top guard page
+0x0000100000000000 .. 0x00001FFFFFFFFFFF   Anonymous mmap arena (16 TiB; initial base 28-bit ASLR)
+0x00007EFF00000000 .. 0x00007FFFFFFFEFFF   Randomized user stack window (28-bit ASLR; 16 KiB RW-
+                                           stack + 4 KiB unmapped guard page directly below)
+0x00007FFFFFFFF000 .. 0x00007FFFFFFFFFFF   Unmapped top canonical guard page
 0xFFFF800000000000 .. 0xFFFFFFFFFFFFFFFF   Shared kernel higher half (supervisor-only)
 ```
 
@@ -179,9 +184,11 @@ gcc -m64 -nostdlib -static-pie -s -Wl,-z,noexecstack,-z,max-page-size=0x1000,--b
 
 ---
 
-## 7. Concurrency & Known Phase 1C Scope Limits
+## 7. Spawn Policy, Concurrency & Known Phase 1C Scope Limits
 
-- **Filesystem & heap serialization (pre-SMP):** While running on a single core with preemptive PIT ticks, `process_spawn_elf_fs()` protects `kmalloc`/`kfree` and `dimonfs_stat`/`dimonfs_read` calls with `irq_save()` so concurrent `DIMON_SYS_SPAWN` calls from multiple user processes cannot race on the kernel heap or disk cache. Milestone 1E will replace `irq_save()` with SMP spinlocks.
-- **No `PT_GNU_RELRO` post-relocation downgrade yet:** Writable data segments holding relocated pointers remain `RW-` (strictly NX) after relocation. Remapping the RELRO sub-range read-only is straightforward once full RELRO alignment is enabled.
+- **Executable Directory Allowlist (First Step Toward Capabilities):** Ring 3 `DIMON_SYS_SPAWN` only allows direct binaries inside `/BIN/` so an untrusted process cannot execute files written to other directories. Future milestones will replace path allowlists with explicit capability handles.
+- **Process & Memory Limits:** Each parent process may have at most `DIMON_PROC_MAX_CHILDREN = 4` concurrent live children, and the system enforces a global user process cap of `DIMON_MAX_USER_PROCS = 12` (returning `-DIMON_EAGAIN` when full). Per-process memory limits are passed to `spawn(path, max_pages)` (default `64 MiB`, hard max `256 MiB`, non-escalatable by children), and a global user page budget reserves at least `32 MiB` or `25%` of free physical RAM strictly for the kernel.
+- **Interrupt-Enabled Spawn:** File reading (`fs_lock()` yield-mutex), ELF validation, PMM frame allocation, segment copying, relocation, and stack setup all run with hardware interrupts enabled (`IF=1`). Interrupts are masked (`irq_save()`) only around short critical sections (slot reservation/publication, `kmalloc`/`kfree`, PMM/VMM leaf updates, and global budget counters); Milestone 1E will replace these with SMP spinlocks.
+- **`PT_GNU_RELRO` enforcement:** User programs are linked with `-Wl,-z,relro,-z,now`, and after applying `R_X86_64_RELATIVE` relocations the kernel downgrades all fully covered `PT_GNU_RELRO` pages from `RW-` to `R--` via `vmm_as_protect_user_page()`.
 - **No `waitpid()` / argv passing beyond `argv[0]` yet:** `DIMON_SYS_SPAWN(path)` launches an independent process with `argc = 1, argv[0] = path` and returns its positive PID. IPC and richer process control are deferred to later milestones.
 - **NAPP64 retention:** In-kernel NAPP64 v2 desktop apps remain intact until Milestone 1F migrates the window manager to user space.

@@ -123,7 +123,7 @@ def verify_usermode_log(text, label):
     assert "KERNEL PANIC" not in text, text
     assert "[TEST] usermode FAIL" not in text, text
     assert "[USER] syscall_neg FAIL" not in text, text
-    assert "[DimonOS] Syscall ABI v2 active" in text, text
+    assert "[DimonOS] Syscall ABI v3 active" in text, text
 
     # Batch 1: concurrent user processes A & B interleaved via yield + debug_write.
     for tag in ("A", "B"):
@@ -152,6 +152,9 @@ def verify_usermode_log(text, label):
         r"\[USER\] Process pid=\d+ \(CICEBP\.ELF\) killed by exception (1 \(Debug \(#DB\)\)|6 \(Invalid Opcode \(#UD\)\))",
         r"\[USER\] Process pid=\d+ \(CINT3\.ELF\) killed by exception 3 \(Breakpoint \(#BP\)\)",
         r"\[USER\] Process pid=\d+ \(COF\.ELF\) killed by exception 4 \(Overflow \(#OF\)\)",
+        r"\[TEST\] global_mem_budget PASS \(global cap enforced, leak=0\)",
+        r"\[USER\] spawncap PASS \(child_limit=4 eagain=OK escal=EPERM\)",
+        r"\[TEST\] proc_limits PASS \(child_cap=4 global_cap=12 eagain=OK\)",
     ]
     for pat in expected_kills:
         assert re.search(pat, text), f"[{label}] missing expected log {pat!r}:\n{text}"

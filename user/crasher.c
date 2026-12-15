@@ -10,9 +10,17 @@
 #define CRASH_ICEBP      8
 #define CRASH_INT3       9
 #define CRASH_OF         10
+#define CRASH_RELRO      11
+#define CRASH_XM         12
+#define CRASH_MF         13
 
 #ifndef CRASH_MODE
 #define CRASH_MODE CRASH_NULL
+#endif
+
+#if CRASH_MODE == CRASH_RELRO
+static const char s_relro_text[] = "immutable_relro";
+static const char *const g_relro_ptr = s_relro_text;
 #endif
 
 int main(void) {
@@ -58,6 +66,50 @@ int main(void) {
         : "+r"(x)
         :
         : "cc"
+    );
+#elif CRASH_MODE == CRASH_RELRO
+    /* g_relro_ptr lives in .data.rel.ro (PT_GNU_RELRO), remapped R-- after R_X86_64_RELATIVE. */
+    if (!g_relro_ptr || g_relro_ptr[0] != 'i') return 98;
+    volatile uintptr_t *slot = (volatile uintptr_t *)(uintptr_t)&g_relro_ptr;
+    *slot = 0x12345678ULL;
+#elif CRASH_MODE == CRASH_XM
+    /* Unmask MXCSR.ZM (bit 9 -> 0x1D80) and divide 1.0f / 0.0f -> #XM (Vector 19)
+     * on x86_64 silicon / KVM. Note: QEMU TCG currently omits #XM delivery on SSE ops
+     * (QEMU issue #215); if execution continues past divss, verify MXCSR unmask stuck
+     * and trigger a reserved-bit ldmxcsr #GP (Vector 13) so the process still faults cleanly. */
+    uint32_t mxcsr = 0x00001D80u;
+    uint32_t after = 0u;
+    float one = 1.0f;
+    float zero = 0.0f;
+    __asm__ volatile(
+        "ldmxcsr %1\n\t"
+        "movss %2, %%xmm0\n\t"
+        "divss %3, %%xmm0\n\t"
+        "stmxcsr %0\n\t"
+        : "=m"(after)
+        : "m"(mxcsr), "m"(one), "m"(zero)
+        : "xmm0", "memory"
+    );
+    if ((after & 0x00001F80u) != 0x00001D80u) {
+        return 97;
+    }
+    dimon_puts("[CXM] note: emulator did not raise #XM on unmasked SSE divss (QEMU TCG #215); testing unaligned SSE movaps #GP\n");
+    uint8_t buf[32] __attribute__((aligned(16)));
+    buf[1] = 0;
+    __asm__ volatile("movaps %0, %%xmm0" : : "m"(buf[1]) : "xmm0", "memory");
+#elif CRASH_MODE == CRASH_MF
+    /* Unmask x87 FCW.ZM (bit 2 -> 0x037B) and divide 1.0 / 0.0 + fwait -> #MF (Vector 16). */
+    uint16_t fcw = 0x037Bu;
+    float zero = 0.0f;
+    __asm__ volatile(
+        "fninit\n\t"
+        "fldcw %0\n\t"
+        "fld1\n\t"
+        "fdivs %1\n\t"
+        "fwait\n\t"
+        :
+        : "m"(fcw), "m"(zero)
+        : "st", "memory"
     );
 #else
 #error "Unknown CRASH_MODE"
