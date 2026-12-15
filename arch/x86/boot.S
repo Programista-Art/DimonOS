@@ -55,6 +55,13 @@ gdt64_low:
     .quad 0x00CF92000000FFFF   # 0x10: 64-bit Kernel Data
 gdt64_low_end:
 
+boot_err_missing_tag21:
+    .asciz "\r\n[BOOT] FATAL: kernel relocated (EIP delta != 0) but Multiboot2 Tag 21 is missing!\r\nSystem halted.\r\n"
+boot_err_delta_mismatch:
+    .asciz "\r\n[BOOT] FATAL: Multiboot2 Tag 21 load_base_addr delta does not match runtime EIP delta!\r\nSystem halted.\r\n"
+boot_err_no_long_mode:
+    .asciz "\r\n[BOOT] FATAL: CPU does not support x86_64 Long Mode!\r\nSystem halted.\r\n"
+
 # Low-memory boot page tables and temporary boot stack
 .section .boot.bss, "aw", @nobits
 .align 4096
@@ -89,50 +96,79 @@ _start:
     mov %eax, %edi
     mov %ebx, %esi
 
-    xor %edx, %edx              # EDX = phys_delta (default 0 if not relocated)
+    xor %edx, %edx              # EDX = tag21_delta (default 0)
     cmp $0x36D76289, %edi
-    jne .Lmb2_reloc_done
+    jne .Lmb2_tag21_missing
     test %esi, %esi
-    jz .Lmb2_reloc_done
+    jz .Lmb2_tag21_missing
     mov (%esi), %ecx            # ECX = mb2 total_size
     cmp $16, %ecx
-    jb .Lmb2_reloc_done
+    jb .Lmb2_tag21_missing
     cmp $0x100000, %ecx
-    ja .Lmb2_reloc_done
-    lea (%esi,%ecx,1), %ebp     # EBP = mb2_end
+    ja .Lmb2_tag21_missing
+    mov %esi, %ebp
+    add %ecx, %ebp              # EBP = mb2_end
+    jc .Lmb2_tag21_missing      # 32-bit address overflow guard
     lea 8(%esi), %ebx           # EBX = first tag
 .Lmb2_tag_loop:
-    lea 8(%ebx), %eax
-    cmp %ebp, %eax
-    ja .Lmb2_reloc_done
-    mov (%ebx), %eax            # tag->type
-    mov 4(%ebx), %ecx           # tag->size
+    cmp %ebp, %ebx
+    jae .Lmb2_tag21_missing
+    mov %ebp, %eax
+    sub %ebx, %eax              # EAX = remaining bytes in MB2 structure
+    cmp $8, %eax
+    jb .Lmb2_tag21_missing
+    mov 4(%ebx), %ecx           # ECX = tag->size
     cmp $8, %ecx
-    jb .Lmb2_reloc_done
+    jb .Lmb2_tag21_missing
+    cmp %eax, %ecx              # Validate tag->size against end of MB2 structure
+    ja .Lmb2_tag21_missing
+    mov (%ebx), %eax            # EAX = tag->type
     test %eax, %eax             # MB2_TAG_END (0)
-    jz .Lmb2_reloc_done
+    jz .Lmb2_tag21_missing
     cmp $21, %eax               # MB2_TAG_LOAD_BASE_ADDR (21)
     jne .Lmb2_tag_next
-    cmp $12, %ecx
-    jb .Lmb2_reloc_done
-    mov 8(%ebx), %edx           # actual physical load base
+    cmp $12, %ecx               # Tag 21 requires >= 12 bytes (already <= remaining)
+    jb .Lmb2_tag21_missing
+    mov 8(%ebx), %edx           # actual physical load_base_addr
     sub $_kernel_phys_start, %edx
+    mov $1, %ebx                # EBX = 1 (Tag 21 found & validated)
     jmp .Lmb2_reloc_done
 .Lmb2_tag_next:
     add $7, %ecx
+    jc .Lmb2_tag21_missing
     and $~7, %ecx
-    jz .Lmb2_reloc_done
+    jz .Lmb2_tag21_missing
+    mov %ebp, %eax
+    sub %ebx, %eax              # remaining bytes
+    cmp %eax, %ecx
+    ja .Lmb2_tag21_missing
     add %ecx, %ebx
     jmp .Lmb2_tag_loop
+.Lmb2_tag21_missing:
+    xor %ebx, %ebx              # EBX = 0 (Tag 21 absent or invalid)
 .Lmb2_reloc_done:
 
-    # Point ESP at the relocated boot stack, then verify exact EIP delta.
+    # Point ESP at the relocated boot stack (bounded to < 2 GiB before probing EIP),
+    # then compute true runtime EIP delta and compare against Multiboot2 Tag 21.
     mov $boot_stack_top, %esp
+    cmp $0x7F000000, %edx
+    jae .Lskip_esp_delta
     add %edx, %esp
+.Lskip_esp_delta:
     call .Lget_eip
 .Lget_eip:
     pop %eax
-    sub $.Lget_eip, %eax
+    sub $.Lget_eip, %eax        # EAX = true runtime EIP delta
+
+    test %ebx, %ebx
+    jz .Lcheck_missing_tag21
+    cmp %edx, %eax
+    jne .Lboot_reloc_mismatch
+    jmp .Lreloc_verified
+.Lcheck_missing_tag21:
+    test %eax, %eax
+    jnz .Lboot_reloc_missing_tag21
+.Lreloc_verified:
     push %eax                   # 0(%esp) = verified runtime phys_delta
 
     # Verify CPUID extended leaf, Long Mode (EDX bit 29), and NX/XD (EDX bit 20)
@@ -258,10 +294,63 @@ _start:
     pushl %eax
     lret
 
+.Lboot_reloc_missing_tag21:
+    lea boot_err_missing_tag21(%eax), %esi
+    jmp .Lboot_fatal_com1
+
+.Lboot_reloc_mismatch:
+    lea boot_err_delta_mismatch(%eax), %esi
+    jmp .Lboot_fatal_com1
+
 no_long_mode:
+    mov (%esp), %eax
+    lea boot_err_no_long_mode(%eax), %esi
+
+.Lboot_fatal_com1:
+    # Minimal stack-free COM1 (0x3F8) init + print + halt in 32-bit mode
+    mov $0x3F9, %dx
+    xor %al, %al
+    out %al, %dx                # IER = 0
+    mov $0x3FB, %dx
+    mov $0x80, %al
+    out %al, %dx                # LCR = DLAB
+    mov $0x3F8, %dx
+    mov $0x03, %al
+    out %al, %dx                # DLL = 3 (38400 baud)
+    mov $0x3F9, %dx
+    xor %al, %al
+    out %al, %dx                # DLM = 0
+    mov $0x3FB, %dx
+    mov $0x03, %al
+    out %al, %dx                # LCR = 8N1
+    mov $0x3FA, %dx
+    mov $0xC7, %al
+    out %al, %dx                # FCR = FIFO enable
+    mov $0x3FC, %dx
+    mov $0x0B, %al
+    out %al, %dx                # MCR = DTR|RTS|OUT2
+.Lboot_puts_loop:
+    mov (%esi), %bl
+    test %bl, %bl
+    jz .Lboot_halt_forever
+    mov $50000, %ecx
+.Lboot_tx_wait:
+    mov $0x3FD, %dx
+    in %dx, %al
+    test $0x20, %al
+    jnz .Lboot_tx_send
+    dec %ecx
+    jnz .Lboot_tx_wait
+.Lboot_tx_send:
+    mov $0x3F8, %dx
+    mov %bl, %al
+    out %al, %dx
+    inc %esi
+    jmp .Lboot_puts_loop
+.Lboot_halt_forever:
     cli
     hlt
-    jmp no_long_mode
+    jmp .Lboot_halt_forever
 
 .code64
 long_mode_low:
@@ -285,10 +374,12 @@ long_mode_low:
 .global gdt64_high
 gdt64_high:
     .quad 0                    # 0x00: Null
-    .quad 0x00AF9A000000FFFF   # 0x08: 64-bit Kernel Code
-    .quad 0x00CF92000000FFFF   # 0x10: 64-bit Kernel Data
-    .quad 0                    # 0x18: 64-bit TSS low qword (filled by tss_init)
-    .quad 0                    # 0x20: 64-bit TSS high qword (filled by tss_init)
+    .quad 0x00AF9A000000FFFF   # 0x08: 64-bit Kernel Code (DPL=0, L=1)
+    .quad 0x00CF92000000FFFF   # 0x10: 64-bit Kernel Data (DPL=0)
+    .quad 0x00CFF2000000FFFF   # 0x18: User Data (DPL=3 -> sel 0x1B, STAR+8)
+    .quad 0x00AFFA000000FFFF   # 0x20: 64-bit User Code (DPL=3, L=1 -> sel 0x23, STAR+16)
+    .quad 0                    # 0x28: 64-bit TSS low qword (filled by tss_init)
+    .quad 0                    # 0x30: 64-bit TSS high qword (filled by tss_init)
 gdt64_high_end:
 
 .global gdt64_high_ptr
@@ -300,6 +391,7 @@ gdt64_high_ptr:
 .global g_boot_efer_lo
 .global g_boot_nx_ok
 .global g_kernel_phys_delta
+.global g_syscall_iretq_fallbacks
 g_boot_long_mode_ok:
     .long 0
 g_boot_efer_lo:
@@ -308,6 +400,8 @@ g_boot_nx_ok:
     .long 0
 .align 8
 g_kernel_phys_delta:
+    .quad 0
+g_syscall_iretq_fallbacks:
     .quad 0
 
 .section .bss
@@ -450,6 +544,200 @@ sysv_abi_check_yield:
     retq
 #endif /* DIMON_SELFTEST */
 
+# --- SMAP Boot-Patching Macros & Exception Fixup Table ---
+# Every stac/clac site in the kernel is emitted through these macros and registered
+# in .smap_patch (in .rodata). When CPUID lacks SMAP, cpu_security_init() patches
+# all sites to 3-byte NOPs (0x90 0x90 0x90) once at boot before W^X locks .text.
+.macro STAC_SITE
+900:
+    .byte 0x0F, 0x01, 0xCB     # stac
+.pushsection .smap_patch, "a"
+    .quad 900b
+.popsection
+.endm
+
+.macro CLAC_SITE
+901:
+    .byte 0x0F, 0x01, 0xCA     # clac
+.pushsection .smap_patch, "a"
+    .quad 901b
+.popsection
+.endm
+
+.macro EX_TABLE_ENTRY fault_label, fixup_label
+.pushsection .ex_table, "a"
+    .quad \fault_label
+    .quad \fixup_label
+.popsection
+.endm
+
+# int copy_user_raw_asm(void *dst, const void *src, size_t len);
+# Single SMAP-bracketed user memory copy path with exception fixup recovery.
+# Caller validates user address range/overflow before invoking.
+# Returns 0 on success, -14 (-DIMON_EFAULT) on page/protection fault.
+.global copy_user_raw_asm
+.type copy_user_raw_asm, @function
+copy_user_raw_asm:
+    movq %rdx, %rcx
+    testq %rcx, %rcx
+    jz .Lcur_ok
+    cld
+    STAC_SITE
+.Lcur_copy:
+    rep movsb
+    CLAC_SITE
+.Lcur_ok:
+    xorl %eax, %eax
+    retq
+.Lcur_fault:
+    CLAC_SITE
+    movq $-14, %rax
+    retq
+EX_TABLE_ENTRY .Lcur_copy, .Lcur_fault
+
+# --- Ring 3 Entry & Fast Syscall (syscall/sysret + CVE-2012-0217 iretq fallback) ---
+.extern syscall_c_dispatch
+.extern user_iretq_fault_c_handler
+
+# void enter_usermode_trampoline(uint64_t entry_rip, uint64_t user_rsp);
+# Drops into Ring 3 (CS=0x23, SS=0x1B, RFLAGS=0x202) with all GPRs zeroed and GS swapped.
+.global enter_usermode_trampoline
+.type enter_usermode_trampoline, @function
+enter_usermode_trampoline:
+    cli
+    mov $0x1B, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+
+    pushq $0x1B                # SS = User Data (0x18 | RPL 3)
+    pushq %rsi                 # RSP = initial user stack pointer
+    pushq $0x202               # RFLAGS = IF=1 | bit1 (AC=0, IOPL=0)
+    pushq $0x23                # CS = User Code 64 (0x20 | RPL 3)
+    pushq %rdi                 # RIP = user entry point
+
+    xorq %rax, %rax
+    xorq %rbx, %rbx
+    xorq %rcx, %rcx
+    xorq %rdx, %rdx
+    xorq %rsi, %rsi
+    xorq %rdi, %rdi
+    xorq %rbp, %rbp
+    xorq %r8,  %r8
+    xorq %r9,  %r9
+    xorq %r10, %r10
+    xorq %r11, %r11
+    xorq %r12, %r12
+    xorq %r13, %r13
+    xorq %r14, %r14
+    xorq %r15, %r15
+
+    swapgs                     # GS_BASE -> user (0), KERNEL_GS_BASE -> &g_cpu0
+    iretq
+
+.global syscall_entry
+.type syscall_entry, @function
+syscall_entry:
+    # FMASK cleared TF, IF, DF, AC atomically before jumping here.
+    swapgs                     # GS_BASE = &g_cpu0, KERNEL_GS_BASE = user GS
+    movq %rsp, %gs:8           # CpuLocal.user_rsp = user RSP
+    movq %gs:0, %rsp           # RSP = current thread kernel stack top (16-byte aligned)
+
+    # Push 18 qwords (144 bytes, 16-byte aligned) matching struct syscall_frame.
+    # The top 5 qwords form a ready-to-use Ring 3 iretq frame for CVE-2012-0217 fallback.
+    pushq $0x1B                # 136(%rsp): ss (User Data)
+    pushq %gs:8                # 128(%rsp): user_rsp
+    pushq %r11                 # 120(%rsp): rflags (saved by syscall)
+    pushq $0x23                # 112(%rsp): cs (User Code 64)
+    pushq %rcx                 # 104(%rsp): rip (saved by syscall)
+    pushq %rax                 #  96(%rsp): rax (syscall nr / return value)
+    pushq %rbx                 #  88(%rsp): rbx
+    pushq %rdx                 #  80(%rsp): rdx (arg3)
+    pushq %rsi                 #  72(%rsp): rsi (arg2)
+    pushq %rdi                 #  64(%rsp): rdi (arg1)
+    pushq %rbp                 #  56(%rsp): rbp
+    pushq %r8                  #  48(%rsp): r8  (arg5)
+    pushq %r9                  #  40(%rsp): r9  (arg6)
+    pushq %r10                 #  32(%rsp): r10 (arg4)
+    pushq %r12                 #  24(%rsp): r12
+    pushq %r13                 #  16(%rsp): r13
+    pushq %r14                 #   8(%rsp): r14
+    pushq %r15                 #   0(%rsp): r15
+
+    cld
+    movq %rsp, %rdi            # arg1 = struct syscall_frame *
+    sti                        # enable IRQs/preemption while executing syscall handler
+    call syscall_c_dispatch
+    cli                        # mask IRQs before exit validation, stack restore, and swapgs
+
+    # Sanitize user RFLAGS: preserve arithmetic/status flags + IF(bit9) + bit1, strip IOPL/TF/AC/NT/RF/VM.
+    movq 120(%rsp), %r11
+    andq $0x0000000000000CD5, %r11
+    orq  $0x0000000000000202, %r11
+    movq %r11, 120(%rsp)
+
+    # CVE-2012-0217 mitigation: check return RIP is canonical and in lower user half ((rip >> 47) == 0).
+    # Non-canonical or kernel-half return RIPs must use iretq on the kernel stack instead of sysretq.
+    movq 104(%rsp), %rcx
+    movq %rcx, %rax
+    shrq $47, %rax
+    testq %rax, %rax
+    jnz .Lsyscall_use_iretq
+
+    # Fast sysretq return path
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rbp
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rbx
+    popq %rax                  # syscall return value
+    popq %rcx                  # canonical user RIP
+    addq $8, %rsp              # skip CS slot
+    popq %r11                  # sanitized user RFLAGS
+    popq %rsp                  # restore user RSP
+    swapgs                     # GS_BASE -> user, KERNEL_GS_BASE -> &g_cpu0
+    sysretq
+
+.Lsyscall_use_iretq:
+    incq g_syscall_iretq_fallbacks(%rip)
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rbp
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rbx
+    popq %rax
+    movq 0(%rsp), %rcx
+    movq 16(%rsp), %r11
+    swapgs
+.Lsyscall_iretq:
+    iretq
+
+.Lsyscall_iretq_fault:
+    # #GP on Ring 3 iretq (non-canonical return RIP): restore kernel GS and kill current user process.
+    swapgs
+    movq %gs:0, %rsp
+    cld
+    call user_iretq_fault_c_handler
+    cli
+9:
+    hlt
+    jmp 9b
+EX_TABLE_ENTRY .Lsyscall_iretq, .Lsyscall_iretq_fault
+
 # --- 64-bit Interrupt / Exception Stubs ---
 .extern irq0_c_handler
 .extern irq1_c_handler
@@ -546,11 +834,20 @@ ISR_ERR   30
 ISR_NOERR 31
 
 isr_common_stub:
+    testb $3, 24(%rsp)         # Did exception arrive from Ring 3?
+    jz 1f
+    swapgs
+1:
     PUSH_ALL_GPRS
-    movq %rsp, %rdi
     cld
+    CLAC_SITE
+    movq %rsp, %rdi
     call exception_c_handler
     POP_ALL_GPRS
+    testb $3, 24(%rsp)         # Returning to Ring 3?
+    jz 2f
+    swapgs
+2:
     addq $16, %rsp
     iretq
 
@@ -568,59 +865,32 @@ isr_stub_table:
     .quad isr28_stub, isr29_stub, isr30_stub, isr31_stub
 
 .section .text
-.global irq0_stub
-.type irq0_stub, @function
-irq0_stub:
+.macro IRQ_STUB name, handler
+.global \name
+.type \name, @function
+\name:
+    testb $3, 8(%rsp)          # Did IRQ interrupt Ring 3?
+    jz 1f
+    swapgs
+1:
     PUSH_ALL_GPRS
     cld
-    call irq0_c_handler
+    CLAC_SITE
+    call \handler
     POP_ALL_GPRS
+    testb $3, 8(%rsp)          # Returning to Ring 3?
+    jz 2f
+    swapgs
+2:
     iretq
+.endm
 
-.global irq1_stub
-.type irq1_stub, @function
-irq1_stub:
-    PUSH_ALL_GPRS
-    cld
-    call irq1_c_handler
-    POP_ALL_GPRS
-    iretq
-
-.global irq12_stub
-.type irq12_stub, @function
-irq12_stub:
-    PUSH_ALL_GPRS
-    cld
-    call irq12_c_handler
-    POP_ALL_GPRS
-    iretq
-
-.global default_pic_master_stub
-.type default_pic_master_stub, @function
-default_pic_master_stub:
-    PUSH_ALL_GPRS
-    cld
-    call default_pic_master_c_handler
-    POP_ALL_GPRS
-    iretq
-
-.global default_pic_slave_stub
-.type default_pic_slave_stub, @function
-default_pic_slave_stub:
-    PUSH_ALL_GPRS
-    cld
-    call default_pic_slave_c_handler
-    POP_ALL_GPRS
-    iretq
-
-.global default_isr_stub
-.type default_isr_stub, @function
-default_isr_stub:
-    PUSH_ALL_GPRS
-    cld
-    call default_isr_c_handler
-    POP_ALL_GPRS
-    iretq
+IRQ_STUB irq0_stub, irq0_c_handler
+IRQ_STUB irq1_stub, irq1_c_handler
+IRQ_STUB irq12_stub, irq12_c_handler
+IRQ_STUB default_pic_master_stub, default_pic_master_c_handler
+IRQ_STUB default_pic_slave_stub, default_pic_slave_c_handler
+IRQ_STUB default_isr_stub, default_isr_c_handler
 
 # --- Embedded Assets ---
 #ifndef DISK_IMAGE_PATH
@@ -633,5 +903,26 @@ default_isr_stub:
 _dimon_iso_start:
     .incbin DISK_IMAGE_PATH
 _dimon_iso_end:
+
+#ifdef DIMON_SELFTEST
+.macro EMBED_USER_BIN sym, filename
+.align 8
+.global _user_bin_\sym\()_start
+.global _user_bin_\sym\()_end
+_user_bin_\sym\()_start:
+    .incbin "\filename"
+_user_bin_\sym\()_end:
+.endm
+
+EMBED_USER_BIN worker_a,         worker_a.bin
+EMBED_USER_BIN worker_b,         worker_b.bin
+EMBED_USER_BIN syscall_neg,      syscall_neg.bin
+EMBED_USER_BIN crash_null,       crash_null.bin
+EMBED_USER_BIN crash_code_write, crash_code_write.bin
+EMBED_USER_BIN crash_kern_read,  crash_kern_read.bin
+EMBED_USER_BIN crash_priv,       crash_priv.bin
+EMBED_USER_BIN crash_ud2,        crash_ud2.bin
+EMBED_USER_BIN crash_div0,       crash_div0.bin
+#endif
 
 .section .note.GNU-stack,"",@progbits

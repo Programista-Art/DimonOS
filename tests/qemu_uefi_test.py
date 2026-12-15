@@ -96,7 +96,7 @@ def main():
         if p.exists():
             p.unlink()
 
-    cmd = ["qemu-system-x86_64", "-accel", "tcg"]
+    cmd = ["qemu-system-x86_64", "-accel", "tcg", "-cpu", "qemu64,+smep,+smap"]
     if ovmf_vars_src is not None:
         ovmf_vars = out / "OVMF_VARS.fd"
         shutil.copy2(ovmf_vars_src, ovmf_vars)

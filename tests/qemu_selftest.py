@@ -124,7 +124,7 @@ def run_panic_test(root, kernel_elf, grub_cfg, base_out, name, cmdline, expected
 
     log = qemu_log.open("w")
     proc = subprocess.Popen([
-        "qemu-system-x86_64", "-accel", "tcg", "-cdrom", str(iso),
+        "qemu-system-x86_64", "-accel", "tcg", "-cpu", "qemu64,+smep,+smap", "-cdrom", str(iso),
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
         "-monitor", "none", "-serial", f"file:{serial}", "-no-reboot",
     ] + qemu_debug_args(out), cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
@@ -165,7 +165,7 @@ def run_thread_exit_test(root, kernel_elf, grub_cfg, base_out):
 
     log = qemu_log.open("w")
     proc = subprocess.Popen([
-        "qemu-system-x86_64", "-accel", "tcg", "-cdrom", str(iso),
+        "qemu-system-x86_64", "-accel", "tcg", "-cpu", "qemu64,+smep,+smap", "-cdrom", str(iso),
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
         "-serial", f"file:{serial}",
         "-monitor", f"unix:{monitor},server=on,wait=off", "-no-reboot",
@@ -223,7 +223,7 @@ def run_napp_test(root, kernel_elf, grub_cfg, base_out):
 
     log = qemu_log.open("w")
     proc = subprocess.Popen([
-        "qemu-system-x86_64", "-accel", "tcg", "-cdrom", str(iso),
+        "qemu-system-x86_64", "-accel", "tcg", "-cpu", "qemu64,+smep,+smap", "-cdrom", str(iso),
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
         "-serial", f"file:{serial}",
         "-monitor", f"unix:{monitor},server=on,wait=off", "-no-reboot",
@@ -276,7 +276,7 @@ def run_release_ignores_test_cmdline(root, release_elf, grub_cfg, base_out):
 
     log = qemu_log.open("w")
     proc = subprocess.Popen([
-        "qemu-system-x86_64", "-accel", "tcg", "-cdrom", str(iso),
+        "qemu-system-x86_64", "-accel", "tcg", "-cpu", "qemu64,+smep,+smap", "-cdrom", str(iso),
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
         "-monitor", "none", "-serial", f"file:{serial}", "-no-reboot",
     ] + qemu_debug_args(out), cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
@@ -323,7 +323,7 @@ def main():
     release_elf = root / "dimon-kernel.elf"
     if release_elf.exists():
         nm_out = subprocess.check_output(["nm", str(release_elf)], text=True)
-        forbidden = ("selftest", "test_oneshot", "sysv_abi_check", "cmdline_has_token", "g_test_")
+        forbidden = ("selftest", "test_oneshot", "sysv_abi_check", "cmdline_has_token", "g_test_", "_user_bin_")
         leaked = [ln for ln in nm_out.splitlines() if any(tok in ln for tok in forbidden)]
         assert not leaked, f"Release dimon-kernel.elf leaked selftest symbols:\n" + "\n".join(leaked)
         print("PASS release ELF check (dimon-kernel.elf has zero selftest symbols)")

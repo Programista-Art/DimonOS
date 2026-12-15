@@ -131,10 +131,10 @@ def boot_qemu(root,iso,data_or_none,out,extra_wait=0):
     if (out/"monitor.sock").exists(): (out/"monitor.sock").unlink()
     if (out/"serial.log").exists(): (out/"serial.log").unlink()
     log=(out/"qemu.log").open("w")
-    cmd=["qemu-system-x86_64","-accel","tcg","-cdrom",str(iso),"-boot","d","-m","256M","-vga","std","-display","none","-serial",f"file:{out/'serial.log'}","-monitor",f"unix:{out/'monitor.sock'},server=on,wait=off","-no-reboot"]
+    cmd=["qemu-system-x86_64","-accel","tcg","-cpu","qemu64,+smep,+smap","-cdrom",str(iso),"-boot","d","-m","256M","-vga","std","-display","none","-serial",f"file:{out/'serial.log'}","-monitor",f"unix:{out/'monitor.sock'},server=on,wait=off","-no-reboot"]
     if data_or_none is not None:
         # insert -drive before -boot to match required equivalent command
-        cmd=["qemu-system-x86_64","-accel","tcg","-cdrom",str(iso),"-drive",f"file={data_or_none},format=raw,if=ide","-boot","d","-m","256M","-vga","std","-display","none","-serial",f"file:{out/'serial.log'}","-monitor",f"unix:{out/'monitor.sock'},server=on,wait=off","-no-reboot"]
+        cmd=["qemu-system-x86_64","-accel","tcg","-cpu","qemu64,+smep,+smap","-cdrom",str(iso),"-drive",f"file={data_or_none},format=raw,if=ide","-boot","d","-m","256M","-vga","std","-display","none","-serial",f"file:{out/'serial.log'}","-monitor",f"unix:{out/'monitor.sock'},server=on,wait=off","-no-reboot"]
     cmd += qemu_debug_args(out)
     proc=subprocess.Popen(cmd,cwd=root,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
     def wait_boot(pred, timeout, desc):

@@ -1,0 +1,106 @@
+# Dimon OS System Call ABI (x86_64)
+
+- **ABI Version:** `1` (`DIMON_SYSCALL_ABI_VERSION = 1`)
+- **Architecture:** `x86_64` (Ring 3 -> Ring 0 via `syscall` / `sysretq`)
+- **Shared Header:** `arch/x86/syscall.h`
+
+---
+
+## 1. Calling Convention
+
+User code invokes kernel services using the x86_64 `syscall` instruction:
+
+| Register | Direction | Role |
+|---|---|---|
+| `rax` | In / Out | Syscall number on entry; signed 64-bit result (`>= 0`) or negated errno (`< 0`) on exit |
+| `rdi` | In | Argument 1 |
+| `rsi` | In | Argument 2 |
+| `rdx` | In | Argument 3 |
+| `r10` | In | Argument 4 (replaces `rcx`, which `syscall` overwrites) |
+| `r8` | In | Argument 5 |
+| `r9` | In | Argument 6 |
+| `rcx` | Clobbered | Saved user `RIP` (overwritten by hardware `syscall`) |
+| `r11` | Clobbered | Saved user `RFLAGS` (overwritten by hardware `syscall`) |
+| `rbx, rbp, rsp, r12–r15` | Preserved | Callee-saved registers preserved across every syscall |
+
+All user-supplied arguments are treated as **hostile**: pointers are validated to lie strictly inside canonical user space `[0x0000000000001000, 0x0000800000000000)` without integer overflow, and all dereferences go through `copy_from_user` / `copy_to_user` with exception fixup recovery.
+
+---
+
+## 2. Error Codes
+
+Errors are returned in `rax` as negative 64-bit integers (`-ERRNO`):
+
+| Name | Value | Meaning |
+|---|---:|---|
+| `DIMON_EPERM` | `1` (`-1`) | Operation not permitted |
+| `DIMON_ENOMEM` | `12` (`-12`) | Out of physical memory or user virtual address space |
+| `DIMON_EACCES` | `13` (`-13`) | Permission denied (e.g., W^X `PROT_WRITE | PROT_EXEC` rejected) |
+| `DIMON_EFAULT` | `14` (`-14`) | Bad user pointer, out-of-range pointer, or page fault during user copy |
+| `DIMON_EEXIST` | `17` (`-17`) | Requested fixed address range overlaps an existing mapping |
+| `DIMON_EINVAL` | `22` (`-22`) | Invalid argument (alignment, zero/excessive size, overflow, invalid flags, unmapped range) |
+| `DIMON_ENOSYS` | `38` (`-38`) | Unknown or unimplemented syscall number |
+
+---
+
+## 3. Fixed Syscall Table (ABI v1)
+
+| # | Constant | Signature | Summary |
+|---:|---|---|---|
+| `0` | `DIMON_SYS_EXIT` | `void exit(int64_t code)` | Terminate the calling user process |
+| `1` | `DIMON_SYS_DEBUG_WRITE` | `int64_t debug_write(const char *buf, size_t len)` | Write UTF-8/ASCII debug text to COM1 |
+| `2` | `DIMON_SYS_YIELD` | `int64_t yield(void)` | Voluntarily yield the remainder of the time slice |
+| `3` | `DIMON_SYS_GET_PID` | `int64_t get_pid(void)` | Return the calling process's PID |
+| `4` | `DIMON_SYS_MEM_MAP_ANON` | `int64_t mem_map_anon(uint64_t addr_hint, size_t len, uint64_t prot)` | Map zero-filled anonymous pages |
+| `5` | `DIMON_SYS_MEM_UNMAP` | `int64_t mem_unmap(uint64_t addr, size_t len)` | Unmap and free anonymous pages |
+
+Any syscall number `>= 6` returns `-DIMON_ENOSYS` (`-38`).
+
+---
+
+## 4. Per-Syscall Specification & Validation Rules
+
+### `0` — `DIMON_SYS_EXIT(int64_t code)`
+- Marks the calling user process `TH_ZOMBIE` with exit status `code`, logs `[USER] Process pid=<id> (<name>) exited (code=<code>)` on COM1, switches away to another runnable thread, and never returns.
+- All `PTE_OWNED` user pages, user page tables, and the process's kernel stack are freed when the zombie is reaped.
+
+### `1` — `DIMON_SYS_DEBUG_WRITE(const char *buf, size_t len)`
+- Writes up to `DIMON_DEBUG_WRITE_MAX = 256` bytes from user buffer `buf` to the kernel debug serial console (COM1).
+- **Validation:**
+  - `len == 0`: returns `0` without reading `buf`.
+  - `len > 256`: returns `-DIMON_EINVAL`.
+  - `buf` range check (`buf >= 0x1000`, `buf < 0x0000800000000000`, `len <= 0x0000800000000000 - buf`) and `copy_from_user()`: returns `-DIMON_EFAULT` on invalid/unmapped/kernel/non-canonical pointer.
+- **Output sanitization:** Non-printable control bytes (other than `\n`, `\r`, `\t`) are replaced with `.` before emission to COM1.
+- **Return:** Number of bytes written (`(int64_t)len`) on success, or negative errno.
+
+### `2` — `DIMON_SYS_YIELD(void)`
+- Voluntarily triggers the scheduler (`thread_yield()`) so other ready threads/processes can run.
+- **Return:** `0`.
+
+### `3` — `DIMON_SYS_GET_PID(void)`
+- **Return:** Positive process identifier (`pid >= 1`) of the calling user process.
+
+### `4` — `DIMON_SYS_MEM_MAP_ANON(uint64_t addr_hint, size_t len, uint64_t prot)`
+- Allocates zero-filled physical frames and maps them into the calling process's private anonymous mmap arena `[USER_MMAP_BASE, USER_MMAP_END)` (`[0x0000001000000000, 0x0000002000000000)`), marked `PTE_OWNED | PTE_USER`.
+- **Protection flags (`prot`):**
+  - `DIMON_PROT_READ  = 1 << 0` (`0x1`)
+  - `DIMON_PROT_WRITE = 1 << 1` (`0x2`)
+  - `DIMON_PROT_EXEC  = 1 << 2` (`0x4`)
+- **Validation:**
+  - `len == 0`, `(len & 0xFFF) != 0`, or `len > DIMON_MMAP_MAX_BYTES` (`4 MiB` per call): returns `-DIMON_EINVAL`.
+  - Unknown bits (`(prot & ~7ULL) != 0`) or missing `DIMON_PROT_READ`: returns `-DIMON_EINVAL`.
+  - Strict W^X violation (`(prot & DIMON_PROT_WRITE) && (prot & DIMON_PROT_EXEC)`): returns `-DIMON_EACCES`.
+  - If `addr_hint != 0`:
+    - Must be 4 KiB aligned (`(addr_hint & 0xFFF) == 0`).
+    - Must not overflow and must satisfy `USER_MMAP_BASE <= addr_hint` and `addr_hint + len <= USER_MMAP_END`; otherwise returns `-DIMON_EINVAL`.
+    - Every page in `[addr_hint, addr_hint + len)` must currently be unmapped; otherwise returns `-DIMON_EEXIST`.
+  - If `addr_hint == 0`: kernel selects the next free aligned region inside `[USER_MMAP_BASE, USER_MMAP_END)`. If none fits or physical memory is exhausted, any partial mappings are rolled back and `-DIMON_ENOMEM` is returned with zero leaked frames.
+- **Return:** Starting user virtual address (`>= USER_MMAP_BASE`) on success, or negative errno.
+
+### `5` — `DIMON_SYS_MEM_UNMAP(uint64_t addr, size_t len)`
+- Unmaps and frees owned anonymous pages previously mapped inside `[USER_MMAP_BASE, USER_MMAP_END)`.
+- **Validation:**
+  - `len == 0`, `(addr & 0xFFF) != 0`, `(len & 0xFFF) != 0`, `len > DIMON_MMAP_MAX_BYTES`, or overflow: returns `-DIMON_EINVAL`.
+  - Range must lie strictly inside `[USER_MMAP_BASE, USER_MMAP_END)` (preventing a process from unmapping kernel addresses or reserved code/stack ranges through this syscall): returns `-DIMON_EINVAL`.
+  - Every page in `[addr, addr + len)` must currently be mapped and `PTE_OWNED`; if any page in the range is unmapped or non-owned, no page is modified and `-DIMON_EINVAL` is returned.
+- **Return:** `0` on success, or negative errno.

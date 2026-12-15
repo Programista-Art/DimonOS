@@ -35,8 +35,8 @@ is always non-negative and 2 MiB aligned.
 
 Multiboot2 enters `_start` in 32-bit flat protected mode with `EAX = 0x36D76289`, `EBX = mb2_info_phys`, and **`ESP` undefined**:
 
-1. **Stack-free relocation discovery:** Before touching `%esp`, `_start` walks the Multiboot2 info structure at `%ebx` using registers only to locate Tag 21 (`MULTIBOOT_TAG_TYPE_LOAD_BASE_ADDR`, `type = 21`, `size = 12`). If present, `phys_delta = tag21.load_base_addr - _kernel_phys_start`; if absent (non-relocating loader), `phys_delta = 0`.
-2. **Relocated boot stack:** `%esp = boot_stack_top + phys_delta`. Once the boot stack is valid, a `call 1f; 1: pop; sub $1b` cross-check verifies the exact hardware `EIP` delta.
+1. **Stack-free relocation discovery & validation:** Before touching `%esp`, `_start` walks the Multiboot2 info structure at `%ebx` using registers only, validating every `tag->size` against the end of the Multiboot2 structure (`tag->size >= 8 && tag->size <= remaining`, guarding against 32-bit address wraparound) to locate Tag 21 (`MULTIBOOT_TAG_TYPE_LOAD_BASE_ADDR`, `type = 21`, `size >= 12`).
+2. **Relocated boot stack & EIP delta verification:** `%esp = boot_stack_top + tag21_delta` (bounded below 2 GiB before probing), then `call .Lget_eip; pop; sub $.Lget_eip` computes the exact hardware `EIP` delta. `_start` explicitly compares the Tag 21 delta against the runtime `EIP` delta: if the kernel was relocated (`eip_delta != 0`) and Tag 21 is absent, or if Tag 21 disagrees with `eip_delta`, the trampoline prints a fatal message directly to COM1 (`0x3F8`) and halts immediately.
 3. **Relocated boot page tables:** All references to `boot_pml4`, `boot_pdpt_lo`, `boot_pd_lo`, `boot_pdpt_hi`, and `boot_pd_hi` add `phys_delta`:
    - `PML4[0]` identity-maps `0..4 GiB` via `2048 x 2 MiB` pages (`boot_pd_lo`) covering the relocated trampoline, boot page tables, boot stack, and Multiboot2 info.
    - `PML4[511]` / `PDPT_hi[510]` maps higher-half `0xFFFFFFFF80000000..0xFFFFFFFFBFFFFFFF` via `512 x 2 MiB` pages starting at physical `phys_delta` (with 64-bit carry into the upper 32 bits of each PDE). Thus higher-half VMA `0xFFFFFFFF80200000` maps to `phys_delta + 0x00200000 = actual_load_base`.
@@ -92,10 +92,11 @@ The existing higher-half layout already reserves an 8 TiB virtual window for HHD
   - `vmm_init()` uses `min_phys = 0x100000, max_phys = 0x100000000` for page tables allocated before `CR3` switches (ensuring every early table is accessible through the 4 GiB boot identity map).
   - `pmm_alloc_frame()` searches the full range `[0x100000, pmm_max_phys)` including RAM above 4 GiB, and tests can explicitly request frames `>= 4 GiB`.
 
-### Dynamic HHDM Sizing
+### Dynamic HHDM Sizing & Planned MMIO Hole Exclusion
 
 - `vmm_init()` computes `hhdm_end = max(4 GiB, align_up_2M(pmm_max_phys()))` (clamped to `PMM_MAX_SUPPORTED_PHYS`).
 - Maps `[0, hhdm_end)` at `HHDM_VIRT_BASE` using 2 MiB `RW+NX` pages, splitting only the 2 MiB chunk(s) overlapping runtime kernel `.text` and `.rodata` physical frames (`[txt_phys_start..txt_phys_end)`, `[ro_phys_start..ro_phys_end)`) into 4 KiB pages with kernel code/rodata mapped `R--` (no writable alias).
+- **Planned cleanup before Milestone 1E (ACPI/APIC/SMP):** HHDM currently maps `[0, hhdm_end)` continuously as WB (`RW+NX`), which also aliases the 32-bit PCI/MMIO hole (and LAPIC/IOAPIC/HPET physical ranges). Before Milestone 1E enables APIC/HPET/ACPI MMIO registers, HHDM will be narrowed to map only usable RAM ranges (leaving MMIO holes unmapped in HHDM), and all MMIO regions (LFB, LAPIC, IOAPIC, HPET, PCI BARs) will be mapped exclusively through dedicated MMIO mappings with UC (`PTE_PCD | PTE_PWT`) or WC (PAT) caching attributes to prevent memory-type aliasing.
 
 ---
 
@@ -106,6 +107,8 @@ The existing higher-half layout already reserves an 8 TiB virtual window for HHD
 Before any user address space is created, `vmm_init()` pre-allocates top-level PDPT entries in the master kernel PML4 for all kernel dynamic regions (`LFB_VIRT_BASE` `PML4[288]`, `KSTACK_VIRT_BASE` `PML4[320]`, `KHEAP_VIRT_BASE` `PML4[352]`, `NAPP_VIRT_BASE` `PML4[384]`), in addition to HHDM (`PML4[272..]`) and the higher-half kernel (`PML4[511]`).
 
 Every call to `vmm_as_create()` copies `kernel_pml4[256..511]` into the new process PML4 and zeroes `pml4[0..255]`. Because top-level kernel PML4 slots are pre-populated, all future `KHEAP` growth, thread stack allocations, and `NAPP` mappings remain automatically visible in every process address space without PML4 synchronization.
+
+> **Invariant — Frozen Kernel PML4 Slots:** No new kernel PML4 slot (`PML4[256..511]`) may be added after `vmm_init()` completes. Any new higher-half kernel virtual region introduced in later milestones (e.g., dedicated MMIO window in 1E) must either reside inside an already pre-allocated slot or have its top-level PDPT pre-allocated in `vmm_init()` before the first `vmm_as_create()` call.
 
 ### API & Validation Rules
 
@@ -132,7 +135,8 @@ Strict invariants enforced by every operation:
 - **Strict W^X:** `vmm_as_map_user_page()` **rejects** any mapping with `PTE_WRITABLE` set and `PTE_NX` clear (never silently coerces). Forbidden flags such as `PTE_PS` or unknown bits are rejected.
 - **No silent overwrite:** Attempting to map an already-mapped user VA returns an error instead of leaking the old physical frame.
 - **User bit:** Intermediate user tables (`PML4`/`PDPT`/`PD` entries in `[0..255]`) carry `PTE_PRESENT | PTE_WRITABLE | PTE_USER`; leaf PTEs carry `PTE_PRESENT | PTE_USER` plus validated permissions.
-- **Safe destruction:** `vmm_as_destroy()` rejects `NULL`, the master kernel address space (`is_kernel == 1`), and any address space currently loaded in `CR3`. It recursively walks only `PML4[0..255]`, freeing every mapped user leaf frame and every user `PT`/`PD`/`PDPT` frame, then frees the `PML4` frame itself — guaranteeing zero frame leaks and leaving `PML4[256..511]` untouched.
+- **Frame ownership (`PTE_OWNED`, bit 9):** `vmm_as_map_user_page()` accepts `PTE_OWNED` (`1ULL << 9`, OS-available PTE bit 9) for private frames owned by the address space. Shared memory, framebuffer, or borrowed MMIO frames omit `PTE_OWNED`.
+- **Safe destruction:** `vmm_as_destroy()` rejects `NULL`, the master kernel address space (`is_kernel == 1`), and any address space currently loaded in `CR3`. It recursively walks only `PML4[0..255]`, freeing only mapped user leaf frames with `PTE_OWNED` set (preventing double-free of shared/MMIO frames) and freeing every user `PT`/`PD`/`PDPT` frame plus the `PML4` frame itself — guaranteeing zero frame leaks and leaving `PML4[256..511]` untouched.
 
 ---
 

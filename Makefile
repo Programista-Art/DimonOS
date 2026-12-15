@@ -39,7 +39,7 @@ arch/x86/ata.o: arch/x86/ata.c arch/x86/ata.h arch/x86/io.h dimon64.h
 arch/x86/mm.o: arch/x86/mm.c arch/x86/mm.h arch/x86/io.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/mm.c
 
-arch/x86/kernel.o: arch/x86/kernel.c arch/x86/io.h arch/x86/ata.h arch/x86/mm.h dimon64.h desktop.h kernel_runtime.h
+arch/x86/kernel.o: arch/x86/kernel.c arch/x86/io.h arch/x86/ata.h arch/x86/mm.h arch/x86/syscall.h dimon64.h desktop.h kernel_runtime.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/kernel.c
 
 arch/x86/boot.o: arch/x86/boot.S dimon-disk.img
@@ -61,7 +61,12 @@ build/apps/SNAKE.APP: apps/snake.c apps/napp.ld napp.h tools/mknapp.py
 
 apps: build/apps/SNAKE.APP
 
-dimon-disk.img: dimon-mkiso apps
+dimon-disk.img: | dimon-mkiso build/apps/SNAKE.APP
+	@if [ ! -f dimon-disk.img ]; then \
+		./dimon-mkiso -o dimon-disk.img build/apps/SNAKE.APP:SNAKE.APP; \
+	fi
+
+reset-disk: dimon-mkiso build/apps/SNAKE.APP
 	./dimon-mkiso -o dimon-disk.img build/apps/SNAKE.APP:SNAKE.APP --force
 
 # Backward-compatibility alias (historical name; this is a raw FAT16 image).
@@ -82,10 +87,10 @@ baremetal-iso: dimon-baremetal.iso
 
 # ---- QEMU / VirtualBox ----
 qemu: dimon-baremetal.iso
-	qemu-system-x86_64 -cdrom dimon-baremetal.iso -boot d -m 256M -serial stdio -vga std
+	qemu-system-x86_64 -cpu qemu64,+smep,+smap -cdrom dimon-baremetal.iso -boot d -m 256M -serial stdio -vga std
 
 run-qemu-persistent: dimon-baremetal.iso dimon-disk.img
-	qemu-system-x86_64 -cdrom dimon-baremetal.iso -drive file=dimon-disk.img,format=raw,index=0,media=disk,file.locking=off -boot d -m 256M -serial stdio -vga std
+	qemu-system-x86_64 -cpu qemu64,+smep,+smap -cdrom dimon-baremetal.iso -drive file=dimon-disk.img,format=raw,index=0,media=disk,file.locking=off -boot d -m 256M -serial stdio -vga std
 
 kill-qemu:
 	pkill -9 -f qemu-system-x86_64 || true
@@ -104,7 +109,7 @@ test: dimon-mkiso apps dimon-disk.img
 	python3 tests/fs_unit_test.py
 	@echo "=== FS unit tests passed ==="
 
-regression: test test-mknapp regression-qemu regression-selftest regression-mm1a regression-persistent regression-uefi
+regression: test test-mknapp regression-qemu regression-selftest regression-mm1a regression-usermode regression-persistent regression-uefi
 
 test-mknapp: apps $(REG_BUILD)/apps/BIGCODE.APP
 	python3 tests/mknapp_test.py --build-dir $(REG_BUILD)
@@ -126,10 +131,69 @@ $(REG_DISK): dimon-mkiso apps $(REG_BUILD)/apps/BIGCODE.APP | $(REG_BUILD)
 	./dimon-mkiso --mkdir $@ /DOCS >> $(REG_BUILD)/mkiso.log
 	./dimon-mkiso --add $@ $(REG_BUILD)/fixtures/sub_notes.txt:/DOCS/NOTES.TXT >> $(REG_BUILD)/mkiso.log
 
-$(REG_BUILD)/boot.o: arch/x86/boot.S $(REG_DISK) | $(REG_BUILD)
-	$(BM_CC) -DDIMON_SELFTEST -DDISK_IMAGE_PATH='"$(abspath $(REG_DISK))"' -c -o $@ arch/x86/boot.S
+REG_USER_BINS = \
+	$(REG_BUILD)/user/worker_a.bin \
+	$(REG_BUILD)/user/worker_b.bin \
+	$(REG_BUILD)/user/syscall_neg.bin \
+	$(REG_BUILD)/user/crash_null.bin \
+	$(REG_BUILD)/user/crash_code_write.bin \
+	$(REG_BUILD)/user/crash_kern_read.bin \
+	$(REG_BUILD)/user/crash_priv.bin \
+	$(REG_BUILD)/user/crash_ud2.bin \
+	$(REG_BUILD)/user/crash_div0.bin
 
-$(REG_BUILD)/kernel.o: arch/x86/kernel.c | $(REG_BUILD)
+$(REG_BUILD)/user: | $(REG_BUILD)
+	mkdir -p $(REG_BUILD)/user
+
+$(REG_BUILD)/user/worker_a.bin: user/worker.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
+	$(APP_CC) $(APP_CFLAGS) -DWORKER_TAG=\'A\' -c user/worker.c -o $(REG_BUILD)/user/worker_a.o
+	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/worker_a.elf $(REG_BUILD)/user/worker_a.o
+	objcopy -O binary $(REG_BUILD)/user/worker_a.elf $@
+
+$(REG_BUILD)/user/worker_b.bin: user/worker.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
+	$(APP_CC) $(APP_CFLAGS) -DWORKER_TAG=\'B\' -c user/worker.c -o $(REG_BUILD)/user/worker_b.o
+	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/worker_b.elf $(REG_BUILD)/user/worker_b.o
+	objcopy -O binary $(REG_BUILD)/user/worker_b.elf $@
+
+$(REG_BUILD)/user/syscall_neg.bin: user/syscall_neg.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
+	$(APP_CC) $(APP_CFLAGS) -c user/syscall_neg.c -o $(REG_BUILD)/user/syscall_neg.o
+	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/syscall_neg.elf $(REG_BUILD)/user/syscall_neg.o
+	objcopy -O binary $(REG_BUILD)/user/syscall_neg.elf $@
+
+$(REG_BUILD)/user/crash_null.bin: user/crasher.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
+	$(APP_CC) $(APP_CFLAGS) -DCRASH_MODE=1 -c user/crasher.c -o $(REG_BUILD)/user/crash_null.o
+	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/crash_null.elf $(REG_BUILD)/user/crash_null.o
+	objcopy -O binary $(REG_BUILD)/user/crash_null.elf $@
+
+$(REG_BUILD)/user/crash_code_write.bin: user/crasher.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
+	$(APP_CC) $(APP_CFLAGS) -DCRASH_MODE=2 -c user/crasher.c -o $(REG_BUILD)/user/crash_code_write.o
+	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/crash_code_write.elf $(REG_BUILD)/user/crash_code_write.o
+	objcopy -O binary $(REG_BUILD)/user/crash_code_write.elf $@
+
+$(REG_BUILD)/user/crash_kern_read.bin: user/crasher.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
+	$(APP_CC) $(APP_CFLAGS) -DCRASH_MODE=3 -c user/crasher.c -o $(REG_BUILD)/user/crash_kern_read.o
+	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/crash_kern_read.elf $(REG_BUILD)/user/crash_kern_read.o
+	objcopy -O binary $(REG_BUILD)/user/crash_kern_read.elf $@
+
+$(REG_BUILD)/user/crash_priv.bin: user/crasher.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
+	$(APP_CC) $(APP_CFLAGS) -DCRASH_MODE=4 -c user/crasher.c -o $(REG_BUILD)/user/crash_priv.o
+	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/crash_priv.elf $(REG_BUILD)/user/crash_priv.o
+	objcopy -O binary $(REG_BUILD)/user/crash_priv.elf $@
+
+$(REG_BUILD)/user/crash_ud2.bin: user/crasher.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
+	$(APP_CC) $(APP_CFLAGS) -DCRASH_MODE=5 -c user/crasher.c -o $(REG_BUILD)/user/crash_ud2.o
+	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/crash_ud2.elf $(REG_BUILD)/user/crash_ud2.o
+	objcopy -O binary $(REG_BUILD)/user/crash_ud2.elf $@
+
+$(REG_BUILD)/user/crash_div0.bin: user/crasher.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
+	$(APP_CC) $(APP_CFLAGS) -DCRASH_MODE=6 -c user/crasher.c -o $(REG_BUILD)/user/crash_div0.o
+	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/crash_div0.elf $(REG_BUILD)/user/crash_div0.o
+	objcopy -O binary $(REG_BUILD)/user/crash_div0.elf $@
+
+$(REG_BUILD)/boot.o: arch/x86/boot.S $(REG_DISK) $(REG_USER_BINS) | $(REG_BUILD)
+	$(BM_CC) -DDIMON_SELFTEST -DDISK_IMAGE_PATH='"$(abspath $(REG_DISK))"' -Wa,-I,$(abspath $(REG_BUILD)/user) -c -o $@ arch/x86/boot.S
+
+$(REG_BUILD)/kernel.o: arch/x86/kernel.c arch/x86/mm.h arch/x86/syscall.h | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ arch/x86/kernel.c
 
 $(REG_BUILD)/ata.o: arch/x86/ata.c | $(REG_BUILD)
@@ -170,6 +234,9 @@ regression-selftest: regression-artifacts
 regression-mm1a: regression-artifacts
 	python3 tests/qemu_mm1a_test.py --build-dir $(REG_BUILD)
 
+regression-usermode: regression-artifacts
+	python3 tests/qemu_usermode_test.py --build-dir $(REG_BUILD)
+
 regression-persistent: regression-artifacts
 	python3 tests/qemu_persistent_regression.py --build-dir $(REG_BUILD)
 
@@ -185,7 +252,8 @@ clean:
 help:
 	@echo "Targets:"
 	@echo "  make all               kernel ELF + mkiso host tool"
-	@echo "  make dimon-disk.img    raw FAT16 disk image with native SNAKE.APP"
+	@echo "  make dimon-disk.img    create raw FAT16 disk image if missing (preserves user files)"
+	@echo "  make reset-disk        recreate dimon-disk.img from scratch (--force)"
 	@echo "  make dimon.iso         alias for dimon-disk.img (backward compat)"
 	@echo "  make dimon-baremetal.iso  bootable GRUB ISO-9660"
 	@echo "  make qemu              boot in QEMU (VGA/VBE, PC speaker, serial)"
@@ -195,6 +263,6 @@ help:
 	@echo "  make data-disk-new     writable FAT16 data disk for persistence"
 	@echo "  make run-qemu-persistent  boot ISO + IDE data disk"
 
-.PHONY: all apps disk-new baremetal baremetal-iso qemu kill-qemu run-qemu-persistent \
-        test test-mknapp regression regression-artifacts regression-qemu regression-selftest regression-mm1a regression-persistent regression-uefi \
+.PHONY: all apps disk-new reset-disk baremetal baremetal-iso qemu kill-qemu run-qemu-persistent \
+        test test-mknapp regression regression-artifacts regression-qemu regression-selftest regression-mm1a regression-usermode regression-persistent regression-uefi \
         data-disk-new data-disk-new-force data-disk-list clean help

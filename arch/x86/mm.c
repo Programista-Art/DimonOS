@@ -414,9 +414,14 @@ static uintptr_t       g_guard_saved[8];
 static size_t          g_guard_saved_count = 0;
 static uintptr_t       g_lfb_virt_saved    = 0;
 
-#define VMM_USER_ALLOWED_FLAGS (PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_PWT | PTE_PCD | PTE_NX)
+#define VMM_USER_ALLOWED_FLAGS (PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_PWT | PTE_PCD | PTE_OWNED | PTE_NX)
 
 uint64_t vmm_hhdm_size(void) { return g_hhdm_mapped_size; }
+
+void *vmm_phys_to_hhdm(uint64_t phys_addr) {
+    if (g_phys_map_offset == 0 || phys_addr >= g_hhdm_mapped_size) return NULL;
+    return (void *)(uintptr_t)(HHDM_VIRT_BASE + phys_addr);
+}
 
 static inline int is_canonical_va(uint64_t v) {
     uint64_t top = v >> 47;
@@ -633,7 +638,8 @@ size_t vmm_heap_grow(size_t min_bytes) {
 
 /* ---------------- Guarded Thread Stack Allocator (RW+NX) ---------------- */
 #define KSTACK_SLOT_STRIDE (32ULL * 1024ULL) /* 4K guard + 16K stack + 12K buffer */
-static void *g_slot_stacks[16];
+static void  *g_slot_stacks[16];
+static size_t g_slot_stack_pages[16];
 
 void *vmm_alloc_thread_stack(int slot, size_t stack_bytes) {
     if (slot <= 0 || slot >= 16) return NULL;
@@ -649,19 +655,50 @@ void *vmm_alloc_thread_stack(int slot, size_t stack_bytes) {
     vmm_unmap_page(guard_va);
     for (size_t i = 0; i < pages; i++) {
         uint64_t pa = pmm_alloc_frame();
-        if (!pa) return NULL;
+        if (!pa) {
+            for (size_t j = 0; j < i; j++) {
+                uintptr_t va = stack_base + j * PAGE_SIZE;
+                uint64_t pte = vmm_query_pte(va);
+                vmm_unmap_page(va);
+                if (pte & PTE_PRESENT) pmm_free_frame(pte & PTE_ADDR_MASK);
+            }
+            return NULL;
+        }
         if (vmm_map_page(stack_base + i * PAGE_SIZE, pa, PTE_WRITABLE | PTE_NX) != 0) {
             pmm_free_frame(pa);
+            for (size_t j = 0; j < i; j++) {
+                uintptr_t va = stack_base + j * PAGE_SIZE;
+                uint64_t pte = vmm_query_pte(va);
+                vmm_unmap_page(va);
+                if (pte & PTE_PRESENT) pmm_free_frame(pte & PTE_ADDR_MASK);
+            }
             return NULL;
         }
         memset((void *)(stack_base + i * PAGE_SIZE), 0, PAGE_SIZE);
     }
 
     g_slot_stacks[slot] = (void *)stack_base;
+    g_slot_stack_pages[slot] = pages;
     serial_printf("[VMM] Thread slot %d stack @ %p..%p (RW+NX, guard unmapped @ %p)\n",
                   slot, (void *)stack_base, (void *)(stack_base + pages * PAGE_SIZE),
                   (void *)guard_va);
     return (void *)stack_base;
+}
+
+void vmm_free_thread_stack(int slot) {
+    if (slot <= 0 || slot >= 16 || !g_slot_stacks[slot]) return;
+    uintptr_t stack_base = (uintptr_t)g_slot_stacks[slot];
+    size_t pages = g_slot_stack_pages[slot];
+    for (size_t i = 0; i < pages; i++) {
+        uintptr_t va = stack_base + i * PAGE_SIZE;
+        uint64_t pte = vmm_query_pte(va);
+        vmm_unmap_page(va);
+        if (pte & PTE_PRESENT) {
+            pmm_free_frame(pte & PTE_ADDR_MASK);
+        }
+    }
+    g_slot_stacks[slot] = NULL;
+    g_slot_stack_pages[slot] = 0;
 }
 
 /* ---------------- Dedicated W^X NAPP64 Region ----------------
@@ -941,9 +978,11 @@ int vmm_as_destroy(VmmAddressSpace *as) {
 
                 for (uint64_t i1 = 0; i1 < 512u; i1++) {
                     if (pt[i1] & PTE_PRESENT) {
-                        uint64_t leaf_pa = pt[i1] & PTE_ADDR_MASK;
+                        uint64_t leaf_pte = pt[i1];
                         pt[i1] = 0;
-                        pmm_free_frame(leaf_pa);
+                        if (leaf_pte & PTE_OWNED) {
+                            pmm_free_frame(leaf_pte & PTE_ADDR_MASK);
+                        }
                     }
                 }
                 pd[i2] = 0;

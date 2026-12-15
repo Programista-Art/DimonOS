@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Phase 1B User Mode, Syscall ABI v1, and SMEP/SMAP regression suite in headless QEMU.
+
+Verifies:
+  1. Full user-mode suite with SMEP+SMAP enabled (-cpu qemu64,+smep,+smap):
+     - Two concurrent Ring 3 processes printing interleaved output via debug_write,
+       yielding, allocating/verifying/unmapping anonymous memory.
+     - 30 negative syscall argument checks (unknown syscall, NULL/kernel/non-canonical/
+       unmapped/overflow pointers, huge/zero/unaligned sizes, RWX rejection, double map,
+       unmapping code/stack/unmapped/partial ranges).
+     - Fault containment: null deref (#PF), write to own R-X code (#PF), kernel read (#PF),
+       privileged instruction cli (#GP), ud2 (#UD), div0 (#DE), and non-canonical syscall
+       return RIP (CVE-2012-0217 iretq #GP) each kill only the offending process while
+       healthy sibling user processes and the desktop keep running and stay responsive.
+     - Zero physical frame leaks after all 12 user processes exit/crash and are reaped.
+  2. SMEP violation test (-cpu qemu64,+smep,+smap): Ring 0 exec of user R-X page -> #PF 0x11.
+  3. SMAP violation test (-cpu qemu64,+smep,+smap): Ring 0 direct read of user page -> #PF 0x1.
+  4. Fallback without SMEP/SMAP (-cpu qemu64): verifies COM1 warnings for missing SMEP/SMAP
+     and boot-time NOP patching of stac/clac, and proves the full user-mode suite still passes.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+WIDTH = 800
+TITLE = (0x25, 0x63, 0xEB)
+
+
+def qemu_debug_args(out):
+    if os.environ.get("DIMON_QEMU_DEBUG") == "1" or os.environ.get("CI", "").lower() in ("1", "true", "yes"):
+        return ["-d", "int,cpu_reset", "-D", str(out / "qemu-debug.log")]
+    return []
+
+
+def read_ppm(path):
+    raw = path.read_bytes()
+    header, pixels = raw.split(b"\n255\n", 1)
+    assert header == b"P6\n800 600", header
+    return pixels
+
+
+def pixel(data, x, y):
+    pos = (y * WIDTH + x) * 3
+    return tuple(data[pos:pos + 3])
+
+
+class HMP:
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(5)
+        self.sock.connect(str(path))
+        self._response()
+
+    def _response(self):
+        data = b""
+        while b"(qemu)" not in data:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        return data.decode(errors="replace")
+
+    def command(self, cmd, settle=0.15):
+        self.sock.sendall(cmd.encode() + b"\n")
+        reply = self._response()
+        assert "unknown command" not in reply.lower(), reply
+        time.sleep(settle)
+        return reply
+
+    def key(self, key):
+        self.command(f"sendkey {key}", 0.25)
+
+    def screenshot(self, path):
+        self.command(f"screendump {path}", 0.15)
+        end = time.monotonic() + 3
+        while time.monotonic() < end and not path.exists():
+            time.sleep(0.05)
+        assert path.exists(), f"missing screenshot {path}"
+        return read_ppm(path)
+
+    def close(self):
+        self.sock.close()
+
+
+def make_test_iso(kernel_elf, grub_cfg_src, out_dir, cmdline):
+    iso_tree = out_dir / "iso"
+    if iso_tree.exists():
+        shutil.rmtree(iso_tree)
+    (iso_tree / "boot" / "grub").mkdir(parents=True)
+    shutil.copy2(kernel_elf, iso_tree / "boot" / "dimon-kernel.elf")
+
+    cfg_text = grub_cfg_src.read_text()
+    lines = []
+    patched = False
+    for line in cfg_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("multiboot2 /boot/dimon-kernel.elf"):
+            lines.append(f"{line} {cmdline}")
+            patched = True
+        else:
+            lines.append(line)
+    assert patched, f"Could not find multiboot2 line in {grub_cfg_src}"
+    (iso_tree / "boot" / "grub" / "grub.cfg").write_text("\n".join(lines) + "\n")
+
+    iso_path = out_dir / "test.iso"
+    r = subprocess.run(
+        ["grub-mkrescue", "-o", str(iso_path), str(iso_tree)],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, f"grub-mkrescue failed:\n{r.stderr}"
+    return iso_path
+
+
+def verify_usermode_log(text, label):
+    assert "KERNEL PANIC" not in text, text
+    assert "[TEST] usermode FAIL" not in text, text
+    assert "[USER] syscall_neg FAIL" not in text, text
+    assert "[DimonOS] Syscall ABI v1 active" in text, text
+
+    # Batch 1: concurrent user processes A & B interleaved via yield + debug_write.
+    for tag in ("A", "B"):
+        for step in range(4):
+            assert re.search(rf"\[U-{tag}\] pid=\d+ step={step}", text), f"[{label}] missing U-{tag} step={step}:\n{text}"
+        assert f"[U-{tag}] DONE" in text, text
+
+    # Batch 2: all 30 negative syscall argument checks passed.
+    assert "[USER] syscall_neg PASS (30/30)" in text, text
+
+    # Batch 3 & 4: every crasher killed with expected exception vector while healthy survivors exit code=0.
+    expected_kills = [
+        r"\[USER\] Process pid=\d+ \(crash_null\) killed by exception 14 \(Page Fault \(#PF\)\).*CR2=0x0",
+        r"\[USER\] Process pid=\d+ \(crash_codewr\) killed by exception 14 \(Page Fault \(#PF\)\).*Err=0x7",
+        r"\[USER\] Process pid=\d+ \(crash_kread\) killed by exception 14 \(Page Fault \(#PF\)\).*CR2=0xFFFFFFFF8020C000",
+        r"\[USER\] Process pid=\d+ \(crash_priv\) killed by exception 13 \(General Protection Fault \(#GP\)\)",
+        r"\[USER\] Process pid=\d+ \(crash_ud2\) killed by exception 6 \(Invalid Opcode \(#UD\)\)",
+        r"\[USER\] Process pid=\d+ \(crash_div0\) killed by exception 0 \(Divide Error \(#DE\)\)",
+        r"\[USER\] Process pid=\d+ \(crash_noncanon\) killed(: non-canonical syscall return RIP \(CVE-2012-0217 iretq #GP\)| by exception (13|14) .*RIP=0x800000000000)",
+        r"\[USER\] Process pid=\d+ \(survivor_a\) exited \(code=0\)",
+        r"\[USER\] Process pid=\d+ \(survivor_b\) exited \(code=0\)",
+    ]
+    for pat in expected_kills:
+        assert re.search(pat, text), f"[{label}] missing expected log {pat!r}:\n{text}"
+
+    # Exact zero physical frame leak + verified CVE-2012-0217 iretq fallback path.
+    assert "[TEST] usermode PASS: leak=0 iretq_fallback=1" in text, text
+    assert "Shutdown requested; final frame flushed." in text, text
+
+
+def run_usermode_suite(root, kernel_elf, grub_cfg, base_out, name, cpu_arg, expect_smep_smap):
+    out = base_out / name
+    out.mkdir(parents=True, exist_ok=True)
+    iso = make_test_iso(kernel_elf, grub_cfg, out, "test=usermode")
+    serial = out / "serial.log"
+    monitor = out / "mon.sock"
+    qemu_log = out / "qemu.log"
+    for p in (serial, monitor):
+        if p.exists():
+            p.unlink()
+
+    cmd = [
+        "qemu-system-x86_64", "-accel", "tcg", "-cpu", cpu_arg,
+        "-cdrom", str(iso), "-boot", "d", "-m", "256M",
+        "-vga", "std", "-display", "none",
+        "-serial", f"file:{serial}",
+        "-monitor", f"unix:{monitor},server=on,wait=off",
+        "-no-reboot",
+    ] + qemu_debug_args(out)
+
+    log = qemu_log.open("w")
+    proc = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    hmp = None
+    try:
+        def wait_boot(pred, timeout, desc):
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                if pred():
+                    return
+                if proc.poll() is not None:
+                    ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+                    raise AssertionError(
+                        f"[{name}] QEMU exited prematurely (rc={proc.returncode}) waiting for {desc}:\n{ser}"
+                    )
+                time.sleep(0.1)
+            ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+            raise AssertionError(f"[{name}] timeout waiting for {desc}:\n{ser}")
+
+        wait_boot(monitor.exists, 10, f"{name} monitor socket")
+        wait_boot(
+            lambda: serial.exists() and "Starting native C desktop" in serial.read_text(errors="replace"),
+            60,
+            f"{name} desktop start after usermode suite",
+        )
+        hmp = HMP(monitor)
+        time.sleep(0.5)
+        # Prove desktop stays responsive after user crashes by opening Calculator.
+        hmp.key("1")
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            if pixel(hmp.screenshot(out / "calc.ppm"), 245, 75) == TITLE:
+                break
+            time.sleep(0.1)
+        assert pixel(hmp.screenshot(out / "calc.ppm"), 245, 75) == TITLE, f"[{name}] desktop unresponsive after usermode"
+        hmp.key("f1")
+        hmp.key("x")
+        hmp.close()
+        hmp = None
+        proc.wait(timeout=15)
+    finally:
+        if hmp is not None:
+            hmp.close()
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        log.close()
+
+    assert proc.returncode == 0, f"[{name}] QEMU exit status {proc.returncode}; see {qemu_log}"
+    text = serial.read_text(errors="replace")
+    if expect_smep_smap:
+        assert "[DimonOS] CPU protections: SMEP=ON SMAP=ON" in text, text
+        assert "[WARN] CPU lacks SMEP" not in text, text
+        assert "[WARN] CPU lacks SMAP" not in text, text
+    else:
+        assert "[WARN] CPU lacks SMEP" in text, text
+        assert "[WARN] CPU lacks SMAP" in text and "patched" in text and "NOPs" in text, text
+        assert "[DimonOS] CPU protections: SMEP=OFF SMAP=OFF" in text, text
+
+    verify_usermode_log(text, name)
+    print(f"PASS usermode {name} (-cpu {cpu_arg}: concurrent processes, 30 neg syscalls, 7 crashers isolated, 0 leaks)")
+
+
+def run_kernel_protection_panic(root, kernel_elf, grub_cfg, base_out, name, cmdline, expected_markers):
+    out = base_out / name
+    out.mkdir(parents=True, exist_ok=True)
+    iso = make_test_iso(kernel_elf, grub_cfg, out, cmdline)
+    serial = out / "serial.log"
+    qemu_log = out / "qemu.log"
+    if serial.exists():
+        serial.unlink()
+
+    log = qemu_log.open("w")
+    proc = subprocess.Popen([
+        "qemu-system-x86_64", "-accel", "tcg", "-cpu", "qemu64,+smep,+smap",
+        "-cdrom", str(iso), "-boot", "d", "-m", "256M",
+        "-vga", "std", "-display", "none", "-monitor", "none",
+        "-serial", f"file:{serial}", "-no-reboot",
+    ] + qemu_debug_args(out), cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        end = time.monotonic() + 45
+        while time.monotonic() < end:
+            if serial.exists() and "System halted." in serial.read_text(errors="replace"):
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        time.sleep(0.2)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        log.close()
+
+    text = serial.read_text(errors="replace")
+    assert "[DimonOS] CPU protections: SMEP=ON SMAP=ON" in text, text
+    assert "*** KERNEL PANIC: CPU EXCEPTION ***" in text, text
+    for marker in expected_markers:
+        assert marker in text, f"[{name}] missing {marker!r} in COM1 output:\n{text}"
+    print(f"PASS protection {name} (-cpu qemu64,+smep,+smap: hardware #PF violation caught)")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--build-dir", default="build/regression")
+    args = ap.parse_args()
+
+    root = Path(__file__).resolve().parents[1]
+    build = (root / args.build_dir).resolve()
+    kernel_elf = build / "dimon-kernel.elf"
+    grub_cfg = root / "arch" / "x86" / "grub.cfg"
+    assert kernel_elf.exists(), kernel_elf
+
+    out = build / "usermode"
+    out.mkdir(parents=True, exist_ok=True)
+
+    run_usermode_suite(root, kernel_elf, grub_cfg, out, "smep_smap_on", "qemu64,+smep,+smap", True)
+    run_kernel_protection_panic(
+        root, kernel_elf, grub_cfg, out, "smep_violation", "test=smep",
+        [
+            "Vector : 14 (Page Fault (#PF))",
+            "ErrCode: 0x11",
+            "CR2    : 0x40000000",
+            "System halted.",
+        ],
+    )
+    run_kernel_protection_panic(
+        root, kernel_elf, grub_cfg, out, "smap_violation", "test=smap",
+        [
+            "Vector : 14 (Page Fault (#PF))",
+            "ErrCode: 0x1",
+            "CR2    : 0x40000000",
+            "System halted.",
+        ],
+    )
+    run_usermode_suite(root, kernel_elf, grub_cfg, out, "nosmap_fallback", "qemu64", False)
+    print(f"QEMU Phase 1B user-mode & SMEP/SMAP regressions: PASS ({out})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
