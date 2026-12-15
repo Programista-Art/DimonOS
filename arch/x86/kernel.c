@@ -9,6 +9,8 @@
 #include "fpu.h"
 #include "acpi.h"
 #include "apic.h"
+#include "spinlock.h"
+#include "percpu.h"
 #include "../../dimon64.h"
 #include "../../dimonfs.h"
 #include "../../kernel_runtime.h"
@@ -290,8 +292,13 @@ int snprintf(char *str, size_t size, const char *format, ...) {
     return rc;
 }
 
-/* --- Serial Output (COM1 0x3F8) for Debugging & Telemetry --- */
+/* --- Serial Output (COM1 0x3F8) for Debugging & Telemetry ---
+ * Minimal spinlock protects only the COM1 UART port so AP error/mismatch logs
+ * cannot interleave with BSP output. Never acquired in NMI context; fatal panic
+ * paths break the lock so crash diagnostics always print. */
 static int g_serial_init = 0;
+static SpinLock g_serial_lock = SPINLOCK_INIT;
+
 static void serial_init(void) {
     outb(0x3F9, 0x00);
     outb(0x3FB, 0x80);
@@ -303,18 +310,28 @@ static void serial_init(void) {
     g_serial_init = 1;
 }
 
-void baremetal_putchar(char c) {
+static void baremetal_putchar_unlocked(char c) {
     if (!g_serial_init) serial_init();
-    if (c == '\n') baremetal_putchar('\r');
+    if (c == '\n') baremetal_putchar_unlocked('\r');
     uint32_t timeout = 50000;
     while ((inb(0x3FD) & 0x20) == 0 && --timeout);
     if (timeout > 0) outb(0x3F8, (uint8_t)c);
 }
 
+void baremetal_putchar(char c) {
+    uintptr_t flags = spin_lock_irqsave(&g_serial_lock);
+    baremetal_putchar_unlocked(c);
+    spin_unlock_irqrestore(&g_serial_lock, flags);
+}
+
 static void serial_puts(const char *s) {
-    uintptr_t flags = irq_save();
-    while (*s) baremetal_putchar(*s++);
-    irq_restore(flags);
+    uintptr_t flags = spin_lock_irqsave(&g_serial_lock);
+    while (*s) baremetal_putchar_unlocked(*s++);
+    spin_unlock_irqrestore(&g_serial_lock, flags);
+}
+
+static void serial_force_unlock_for_panic(void) {
+    __atomic_store_n(&g_serial_lock.locked, 0u, __ATOMIC_RELEASE);
 }
 
 void serial_printf(const char *fmt, ...) __attribute__((used));
@@ -799,15 +816,30 @@ static inline void wrmsr(uint32_t msr, uint64_t val) {
     __asm__ volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi) : "memory");
 }
 
-typedef struct {
-    uint64_t kernel_rsp;  /* offset 0: current thread's kernel stack top */
-    uint64_t user_rsp;    /* offset 8: scratch user RSP saved on syscall entry */
-} CpuLocal;
+CpuLocal g_cpus[SMP_MAX_CPUS] __attribute__((aligned(64)));
+uint32_t g_cpu_count = 1u;
 
-_Static_assert(offsetof(CpuLocal, kernel_rsp) == 0, "CpuLocal.kernel_rsp must be at offset 0");
-_Static_assert(offsetof(CpuLocal, user_rsp) == 8, "CpuLocal.user_rsp must be at offset 8");
+CpuLocal *cpu_by_index(uint32_t idx) {
+    uint32_t n = __atomic_load_n(&g_cpu_count, __ATOMIC_ACQUIRE);
+    if (idx >= n || idx >= SMP_MAX_CPUS) return NULL;
+    return &g_cpus[idx];
+}
 
-static CpuLocal g_cpu0 __attribute__((aligned(64)));
+uint32_t cpu_count_total(void) {
+    return __atomic_load_n(&g_cpu_count, __ATOMIC_ACQUIRE);
+}
+
+uint32_t cpu_count_online(void) {
+    uint32_t n = __atomic_load_n(&g_cpu_count, __ATOMIC_ACQUIRE);
+    if (n > SMP_MAX_CPUS) n = SMP_MAX_CPUS;
+    uint32_t online = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (__atomic_load_n(&g_cpus[i].state, __ATOMIC_ACQUIRE) == CPU_ONLINE) {
+            online++;
+        }
+    }
+    return online;
+}
 
 struct ex_table_entry {
     uint64_t fault_rip;
@@ -1006,22 +1038,7 @@ int copy_to_user(void *user_dst, const void *src, size_t len) {
     return (rc == 0) ? 0 : -DIMON_EFAULT;
 }
 
-/* --- 64-bit TSS + IST Stacks (IST1=#DF, IST2=NMI, IST3=#DB, IST4=#MC) --- */
-struct tss64 {
-    uint32_t reserved0;
-    uint64_t rsp0;
-    uint64_t rsp1;
-    uint64_t rsp2;
-    uint64_t reserved1;
-    uint64_t ist[7];
-    uint64_t reserved2;
-    uint16_t reserved3;
-    uint16_t iomap_base;
-} __attribute__((packed));
-
-_Static_assert(sizeof(struct tss64) == 104, "tss64 must be 104 bytes");
-
-#define IST_STACK_SIZE 16384u
+/* --- Per-CPU 64-bit GDT/TSS + BSP IST Stacks (IST1=#DF, IST2=NMI, IST3=#DB, IST4=#MC) --- */
 struct guarded_ist_stack {
     uint8_t guard[4096];
     uint8_t stack[IST_STACK_SIZE];
@@ -1031,51 +1048,112 @@ static struct guarded_ist_stack g_ist1_df  __attribute__((aligned(4096)));
 static struct guarded_ist_stack g_ist2_nmi __attribute__((aligned(4096)));
 static struct guarded_ist_stack g_ist3_db  __attribute__((aligned(4096)));
 static struct guarded_ist_stack g_ist4_mc  __attribute__((aligned(4096)));
-static struct tss64 g_tss __attribute__((aligned(16)));
 
 struct gdt_ptr {
     uint16_t limit;
     uint64_t base;
 } __attribute__((packed));
 
-extern uint64_t gdt64_high[7];
-extern struct gdt_ptr gdt64_high_ptr;
 extern uint8_t kernel_stack_guard[];
 extern uint8_t kernel_stack_top[];
 
-static void tss_init(void) {
-    memset(&g_tss, 0, sizeof(g_tss));
-    g_tss.rsp0       = (uint64_t)(uintptr_t)kernel_stack_top;
-    g_tss.ist[0]     = (uint64_t)(uintptr_t)(g_ist1_df.stack  + sizeof(g_ist1_df.stack));  /* IST1: #DF */
-    g_tss.ist[1]     = (uint64_t)(uintptr_t)(g_ist2_nmi.stack + sizeof(g_ist2_nmi.stack)); /* IST2: NMI */
-    g_tss.ist[2]     = (uint64_t)(uintptr_t)(g_ist3_db.stack  + sizeof(g_ist3_db.stack));  /* IST3: #DB */
-    g_tss.ist[3]     = (uint64_t)(uintptr_t)(g_ist4_mc.stack  + sizeof(g_ist4_mc.stack));  /* IST4: #MC */
-    g_tss.iomap_base = (uint16_t)sizeof(struct tss64);
+void cpu_init_gdt_tss(CpuLocal *cpu, uint64_t kstack_top, uint64_t kstack_guard,
+                      const uint64_t ist_ends[4], const uint64_t ist_guards[4]) {
+    cpu->self         = cpu;
+    cpu->kernel_rsp   = kstack_top;
+    cpu->user_rsp     = 0;
+    cpu->kstack_top   = kstack_top;
+    cpu->kstack_guard = kstack_guard;
+    cpu->tss          = &cpu->tss_storage;
 
-    g_cpu0.kernel_rsp = g_tss.rsp0;
-    g_cpu0.user_rsp   = 0;
-    wrmsr(MSR_IA32_GS_BASE, (uint64_t)(uintptr_t)&g_cpu0);
-    wrmsr(MSR_IA32_KERNEL_GS_BASE, 0ULL);
+    memset(&cpu->tss_storage, 0, sizeof(cpu->tss_storage));
+    cpu->tss_storage.rsp0       = kstack_top;
+    cpu->tss_storage.iomap_base = (uint16_t)sizeof(struct tss64);
+    for (int k = 0; k < 4; k++) {
+        /* Reserve top 16 bytes of each IST stack for expected kernel CpuLocal *
+         * (read at 176(%rsp) by isr_paranoid_common_stub). */
+        uint64_t ist_top = (ist_ends[k] & ~0xFULL) - 16ULL;
+        uint64_t *meta = (uint64_t *)(uintptr_t)ist_top;
+        meta[0] = (uint64_t)(uintptr_t)cpu;
+        meta[1] = 0ULL;
+        cpu->ist_tops[k]        = ist_top;
+        cpu->ist_guards[k]      = ist_guards[k];
+        cpu->tss_storage.ist[k] = ist_top;
+    }
 
-    uint64_t base  = (uint64_t)(uintptr_t)&g_tss;
-    uint64_t limit = (uint64_t)(sizeof(struct tss64) - 1);
-    uint64_t desc_lo = (limit & 0xFFFFULL)
-                     | ((base & 0xFFFFFFULL) << 16)
-                     | (0x89ULL << 40)              /* P=1, DPL=0, S=0, Type=0x9 (64-bit TSS avail) */
-                     | (((limit >> 16) & 0xFULL) << 48)
-                     | (((base >> 24) & 0xFFULL) << 56);
-    uint64_t desc_hi = (base >> 32) & 0xFFFFFFFFULL;
+    cpu->gdt[0] = 0ULL;
+    cpu->gdt[1] = 0x00AF9A000000FFFFULL; /* 0x08: 64-bit Kernel Code (DPL=0, L=1) */
+    cpu->gdt[2] = 0x00CF92000000FFFFULL; /* 0x10: 64-bit Kernel Data (DPL=0) */
+    cpu->gdt[3] = 0x00CFF2000000FFFFULL; /* 0x18: User Data (0x1B, STAR+8) */
+    cpu->gdt[4] = 0x00AFFA000000FFFFULL; /* 0x20: 64-bit User Code (0x23, STAR+16) */
 
-    gdt64_high[5] = desc_lo;
-    gdt64_high[6] = desc_hi;
+    uint64_t base  = (uint64_t)(uintptr_t)&cpu->tss_storage;
+    uint64_t limit = (uint64_t)(sizeof(struct tss64) - 1u);
+    cpu->gdt[5] = (limit & 0xFFFFULL)
+                | ((base & 0xFFFFFFULL) << 16)
+                | (0x89ULL << 40)        /* P=1, DPL=0, S=0, Type=0x9 (64-bit TSS avail) */
+                | (((limit >> 16) & 0xFULL) << 48)
+                | (((base >> 24) & 0xFFULL) << 56);
+    cpu->gdt[6] = (base >> 32) & 0xFFFFFFFFULL;
+}
 
-    /* Reload higher-half GDTR so GDT (KCODE/KDATA/UDATA/UCODE/TSS) is active before ltr. */
-    __asm__ volatile("lgdt %0" : : "m"(gdt64_high_ptr) : "memory");
-    uint16_t tr_sel = 0x28;
+void cpu_load_gdt_tss_gs(CpuLocal *cpu) {
+    struct gdt_ptr gdtr;
+    gdtr.limit = (uint16_t)(sizeof(cpu->gdt) - 1u);
+    gdtr.base  = (uint64_t)(uintptr_t)cpu->gdt;
+    __asm__ volatile(
+        "lgdt %0\n\t"
+        "pushq $0x08\n\t"
+        "leaq 1f(%%rip), %%rax\n\t"
+        "pushq %%rax\n\t"
+        "lretq\n\t"
+        "1:\n\t"
+        "movw $0x10, %%ax\n\t"
+        "movw %%ax, %%ds\n\t"
+        "movw %%ax, %%es\n\t"
+        "movw %%ax, %%fs\n\t"
+        "movw %%ax, %%gs\n\t"
+        "movw %%ax, %%ss\n\t"
+        :
+        : "m"(gdtr)
+        : "rax", "memory"
+    );
+    uint16_t tr_sel = 0x28u;
     __asm__ volatile("ltr %0" : : "r"(tr_sel) : "memory");
+    /* Must write IA32_GS_BASE AFTER reloading %gs, since loading %gs zeroes GS_BASE. */
+    wrmsr(MSR_IA32_GS_BASE, (uint64_t)(uintptr_t)cpu);
+    wrmsr(MSR_IA32_KERNEL_GS_BASE, 0ULL);
+}
+
+static void tss_init(void) {
+    CpuLocal *bsp = &g_cpus[0];
+    memset(bsp, 0, sizeof(*bsp));
+    bsp->cpu_index = 0u;
+    bsp->is_bsp    = 1u;
+    bsp->state     = CPU_ONLINE;
+    g_cpu_count    = 1u;
+
+    uint64_t ist_ends[4] = {
+        (uint64_t)(uintptr_t)(g_ist1_df.stack  + sizeof(g_ist1_df.stack)),
+        (uint64_t)(uintptr_t)(g_ist2_nmi.stack + sizeof(g_ist2_nmi.stack)),
+        (uint64_t)(uintptr_t)(g_ist3_db.stack  + sizeof(g_ist3_db.stack)),
+        (uint64_t)(uintptr_t)(g_ist4_mc.stack  + sizeof(g_ist4_mc.stack))
+    };
+    uint64_t ist_guards[4] = {
+        (uint64_t)(uintptr_t)g_ist1_df.guard,
+        (uint64_t)(uintptr_t)g_ist2_nmi.guard,
+        (uint64_t)(uintptr_t)g_ist3_db.guard,
+        (uint64_t)(uintptr_t)g_ist4_mc.guard
+    };
+    cpu_init_gdt_tss(bsp,
+                     (uint64_t)(uintptr_t)kernel_stack_top,
+                     (uint64_t)(uintptr_t)kernel_stack_guard,
+                     ist_ends, ist_guards);
+    cpu_load_gdt_tss_gs(bsp);
+
     serial_printf("[DimonOS] 64-bit GDT & TSS loaded (TR=0x28, UDATA=0x1B, UCODE=0x23, IST1=#DF@%p, IST2=NMI@%p, IST3=#DB@%p, IST4=#MC@%p)\n",
-                  (void *)(uintptr_t)g_tss.ist[0], (void *)(uintptr_t)g_tss.ist[1],
-                  (void *)(uintptr_t)g_tss.ist[2], (void *)(uintptr_t)g_tss.ist[3]);
+                  (void *)(uintptr_t)bsp->tss->ist[0], (void *)(uintptr_t)bsp->tss->ist[1],
+                  (void *)(uintptr_t)bsp->tss->ist[2], (void *)(uintptr_t)bsp->tss->ist[3]);
 }
 
 /* --- IDT (64-bit Interrupt Descriptor Table) --- */
@@ -1208,6 +1286,13 @@ static void idt_set_gate(int num, uintptr_t base, uint16_t sel, uint8_t ist, uin
     g_idt[num].zero        = 0;
 }
 
+void idt_load_shared(void) {
+    struct idt_ptr ptr;
+    ptr.limit = (uint16_t)(sizeof(g_idt) - 1u);
+    ptr.base  = (uint64_t)(uintptr_t)&g_idt;
+    __asm__ volatile("lidt %0" : : "m"(ptr) : "memory");
+}
+
 static void idt_init(void) {
     tss_init();
 
@@ -1241,10 +1326,7 @@ static void idt_init(void) {
     idt_set_gate(APIC_VEC_LAPIC_TIMER, (uintptr_t)lapic_timer_stub,    0x08, 0, 0x8E); /* LAPIC Periodic Timer */
     idt_set_gate(APIC_VEC_SPURIOUS,    (uintptr_t)lapic_spurious_stub, 0x08, 0, 0x8E); /* LAPIC Spurious (no EOI) */
 
-    struct idt_ptr ptr;
-    ptr.limit = (uint16_t)(sizeof(g_idt) - 1);
-    ptr.base  = (uint64_t)(uintptr_t)&g_idt;
-    __asm__ volatile("lidt %0" : : "m"(ptr));
+    idt_load_shared();
     serial_puts("[DimonOS] 64-bit IDT loaded (256 gates, IST1=#DF, IST2=NMI, IST3=#DB, IST4=#MC).\n");
 }
 
@@ -1330,16 +1412,25 @@ static uint64_t ex_table_lookup(uint64_t fault_rip) {
     return 0;
 }
 
-/* NOTE (pre-SMP invariant): C code on exception and interrupt paths MUST NEVER
- * access %gs directly (IST handlers like NMI/#DB/#MC/#DF may preempt Ring 0
- * around syscall/sysret swapgs). */
+/* Paranoid IST vectors (#DB=1, NMI=2, #DF=8, #MC=18) enter via
+ * isr_paranoid_common_stub, which validates IA32_GS_BASE against the per-CPU
+ * pointer stored at the top of the IST stack before calling here. */
 void exception_c_handler(struct isr_frame *f) {
     /* NMI (vector 2) is an asynchronous kernel event: never log or touch UART/locks
      * in NMI context, never trigger a fixup, never kill a user process, and never panic.
-     * Only record a snapshot, increment the counter, and resume cleanly. */
+     * Only update this CPU's lock-free per-CPU NMI counters and resume cleanly. */
     if (f->vector == 2ULL) {
-        g_nmi_last_rip = f->rip;
-        g_nmi_last_cs  = f->cs;
+        CpuLocal *cpu = this_cpu();
+        if (cpu && cpu->self == cpu) {
+            __atomic_store_n(&cpu->nmi_gs_ok, 1u, __ATOMIC_RELEASE);
+            cpu->nmi_last_rip = f->rip;
+            cpu->nmi_last_cs  = f->cs;
+            __atomic_add_fetch(&cpu->nmi_count, 1ULL, __ATOMIC_RELEASE);
+            if (cpu->is_bsp) {
+                g_nmi_last_rip = f->rip;
+                g_nmi_last_cs  = f->cs;
+            }
+        }
         __atomic_add_fetch(&g_nmi_count, 1ULL, __ATOMIC_RELEASE);
         return;
     }
@@ -1372,16 +1463,21 @@ void exception_c_handler(struct isr_frame *f) {
     }
 
     cli();
+    serial_force_unlock_for_panic();
     speaker_stop();
 
     uint64_t cr2 = 0, cr3 = 0;
     __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    CpuLocal *panic_cpu = this_cpu();
+    uint32_t panic_cpu_idx = (panic_cpu && panic_cpu->self == panic_cpu) ? panic_cpu->cpu_index : 0u;
+    uint32_t panic_apic_id = (panic_cpu && panic_cpu->self == panic_cpu) ? panic_cpu->apic_id   : 0u;
 
     const char *name = (f->vector < 32) ? g_exc_names[f->vector] : "Unknown Exception";
     serial_puts("\n=======================================================\n");
     serial_puts("  *** KERNEL PANIC: CPU EXCEPTION ***\n");
     serial_puts("=======================================================\n");
+    serial_printf("CPU    : index=%u apic_id=%u\n", panic_cpu_idx, panic_apic_id);
     serial_printf("Vector : %llu (%s)\n", (unsigned long long)f->vector, name);
     serial_printf("ErrCode: 0x%llX\n", (unsigned long long)f->err_code);
     serial_printf("RIP    : 0x%llX  CS: 0x%llX  RFLAGS: 0x%llX\n",
@@ -1745,8 +1841,10 @@ void thread_init(void) {
     g_threads[0].as = vmm_kernel_as();
     snprintf(g_threads[0].name, sizeof(g_threads[0].name), "desktop");
     g_current = &g_threads[0];
-    g_tss.rsp0 = g_threads[0].kstack_top;
-    g_cpu0.kernel_rsp = g_threads[0].kstack_top;
+    CpuLocal *bsp = this_cpu();
+    bsp->current_thread = g_current;
+    bsp->tss->rsp0      = g_threads[0].kstack_top;
+    bsp->kernel_rsp     = g_threads[0].kstack_top;
     g_slice = 0;
     irq_restore(flags);
 }
@@ -1911,8 +2009,10 @@ static void schedule_locked(void) {
 
     VmmAddressSpace *next_as = next->as ? next->as : vmm_kernel_as();
     uint64_t next_kstack = next->kstack_top ? next->kstack_top : (uint64_t)(uintptr_t)kernel_stack_top;
-    g_tss.rsp0 = next_kstack;
-    g_cpu0.kernel_rsp = next_kstack;
+    CpuLocal *cpu = this_cpu();
+    cpu->current_thread = next;
+    cpu->tss->rsp0      = next_kstack;
+    cpu->kernel_rsp     = next_kstack;
     if (next_as && next_as->pml4_phys && vmm_current_cr3() != next_as->pml4_phys) {
         vmm_as_switch(next_as);
     }

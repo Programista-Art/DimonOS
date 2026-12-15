@@ -53,7 +53,7 @@ arch/x86/acpi.o: arch/x86/acpi.c arch/x86/acpi.h arch/x86/mm.h
 arch/x86/apic.o: arch/x86/apic.c arch/x86/apic.h arch/x86/acpi.h arch/x86/mm.h arch/x86/io.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/apic.c
 
-arch/x86/kernel.o: arch/x86/kernel.c arch/x86/io.h arch/x86/ata.h arch/x86/mm.h arch/x86/syscall.h arch/x86/elf.h arch/x86/fpu.h arch/x86/acpi.h arch/x86/apic.h dimon64.h dimonfs.h desktop.h kernel_runtime.h
+arch/x86/kernel.o: arch/x86/kernel.c arch/x86/io.h arch/x86/ata.h arch/x86/mm.h arch/x86/syscall.h arch/x86/elf.h arch/x86/fpu.h arch/x86/acpi.h arch/x86/apic.h arch/x86/spinlock.h arch/x86/percpu.h dimon64.h dimonfs.h desktop.h kernel_runtime.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/kernel.c
 
 arch/x86/boot.o: arch/x86/boot.S dimon-disk.img
@@ -312,7 +312,7 @@ $(REG_DISK): dimon-mkiso apps $(REG_BUILD)/apps/BIGCODE.APP $(REG_USER_ELFS) $(R
 $(REG_BUILD)/boot.o: arch/x86/boot.S $(REG_DISK) | $(REG_BUILD)
 	$(BM_CC) -DDIMON_SELFTEST -DDISK_IMAGE_PATH='"$(abspath $(REG_DISK))"' -c -o $@ arch/x86/boot.S
 
-$(REG_BUILD)/kernel.o: arch/x86/kernel.c arch/x86/mm.h arch/x86/syscall.h arch/x86/elf.h arch/x86/fpu.h arch/x86/acpi.h arch/x86/apic.h | $(REG_BUILD)
+$(REG_BUILD)/kernel.o: arch/x86/kernel.c arch/x86/mm.h arch/x86/syscall.h arch/x86/elf.h arch/x86/fpu.h arch/x86/acpi.h arch/x86/apic.h arch/x86/spinlock.h arch/x86/percpu.h | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ arch/x86/kernel.c
 
 $(REG_BUILD)/ata.o: arch/x86/ata.c arch/x86/ata.h | $(REG_BUILD)

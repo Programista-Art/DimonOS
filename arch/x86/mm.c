@@ -996,6 +996,60 @@ void vmm_free_thread_stack(int slot) {
     g_slot_stack_pages[slot] = 0;
 }
 
+/* Dedicated permanent guarded stack region for AP kernel + IST stacks inside KSTACK_VIRT_BASE
+ * (1 MiB above thread slots 0..15, sharing pre-allocated PML4[320]). */
+#define KSTACK_AP_BASE      (KSTACK_VIRT_BASE + 0x00100000ULL)
+#define KSTACK_AP_STRIDE    (32ULL * 1024ULL) /* 4K unmapped guard + up to 28K stack */
+#define KSTACK_AP_MAX_SLOTS 512u
+static uint32_t g_ap_stack_next = 0;
+
+void *vmm_alloc_guarded_stack(size_t stack_bytes, uintptr_t *out_guard_va) {
+    if (out_guard_va) *out_guard_va = 0;
+    if (stack_bytes == 0 || g_phys_map_offset == 0) return NULL;
+    size_t pages = (stack_bytes + PAGE_SIZE - 1ULL) / PAGE_SIZE;
+    if ((pages + 1ULL) * PAGE_SIZE > KSTACK_AP_STRIDE) return NULL;
+
+    uintptr_t irq = irq_save();
+    if (g_ap_stack_next >= KSTACK_AP_MAX_SLOTS) {
+        irq_restore(irq);
+        return NULL;
+    }
+    uint32_t slot = g_ap_stack_next++;
+    irq_restore(irq);
+
+    uintptr_t slot_base  = (uintptr_t)(KSTACK_AP_BASE + (uint64_t)slot * KSTACK_AP_STRIDE);
+    uintptr_t guard_va   = slot_base;
+    uintptr_t stack_base = slot_base + PAGE_SIZE;
+
+    vmm_unmap_page(guard_va);
+    for (size_t i = 0; i < pages; i++) {
+        uint64_t pa = pmm_alloc_frame();
+        if (!pa) {
+            for (size_t j = 0; j < i; j++) {
+                uintptr_t va = stack_base + j * PAGE_SIZE;
+                uint64_t pte = vmm_query_pte(va);
+                vmm_unmap_page(va);
+                if (pte & PTE_PRESENT) pmm_free_frame(pte & PTE_ADDR_MASK);
+            }
+            return NULL;
+        }
+        if (vmm_map_page(stack_base + i * PAGE_SIZE, pa, PTE_WRITABLE | PTE_NX) != 0) {
+            pmm_free_frame(pa);
+            for (size_t j = 0; j < i; j++) {
+                uintptr_t va = stack_base + j * PAGE_SIZE;
+                uint64_t pte = vmm_query_pte(va);
+                vmm_unmap_page(va);
+                if (pte & PTE_PRESENT) pmm_free_frame(pte & PTE_ADDR_MASK);
+            }
+            return NULL;
+        }
+        memset((void *)(stack_base + i * PAGE_SIZE), 0, PAGE_SIZE);
+    }
+
+    if (out_guard_va) *out_guard_va = guard_va;
+    return (void *)stack_base;
+}
+
 /* ---------------- Dedicated W^X NAPP64 Region ----------------
  * Step 1: vmm_napp_begin_load() maps needed pages as RW+NX for copying.
  * Step 2: vmm_napp_finish_load() remaps code pages as RX and keeps data RW+NX.

@@ -639,14 +639,14 @@ enter_usermode_trampoline:
 .type syscall_entry, @function
 syscall_entry:
     # FMASK cleared TF, IF, DF, AC atomically before jumping here.
-    swapgs                     # GS_BASE = &g_cpu0, KERNEL_GS_BASE = user GS
-    movq %rsp, %gs:8           # CpuLocal.user_rsp = user RSP
-    movq %gs:0, %rsp           # RSP = current thread kernel stack top (16-byte aligned)
+    swapgs                     # GS_BASE = &g_cpus[cpu], KERNEL_GS_BASE = user GS
+    movq %rsp, %gs:16          # CpuLocal.user_rsp = user RSP
+    movq %gs:8, %rsp           # RSP = current thread kernel stack top (16-byte aligned)
 
     # Push 18 qwords (144 bytes, 16-byte aligned) matching struct syscall_frame.
     # The top 5 qwords form a ready-to-use Ring 3 iretq frame for CVE-2012-0217 fallback.
     pushq $0x1B                # 136(%rsp): ss (User Data)
-    pushq %gs:8                # 128(%rsp): user_rsp
+    pushq %gs:16               # 128(%rsp): user_rsp
     pushq %r11                 # 120(%rsp): rflags (saved by syscall)
     pushq $0x23                # 112(%rsp): cs (User Code 64)
     pushq %rcx                 # 104(%rsp): rip (saved by syscall)
@@ -729,7 +729,7 @@ syscall_entry:
 .Lsyscall_iretq_fault:
     # #GP on Ring 3 iretq (non-canonical return RIP): restore kernel GS and kill current user process.
     swapgs
-    movq %gs:0, %rsp
+    movq %gs:8, %rsp
     cld
     call user_iretq_fault_c_handler
     cli
@@ -827,38 +827,125 @@ isr\num\()_stub:
     jmp isr_common_stub
 .endm
 
-ISR_NOERR 0
-ISR_NOERR 1
-ISR_NOERR 2
-ISR_NOERR 3
-ISR_NOERR 4
-ISR_NOERR 5
-ISR_NOERR 6
-ISR_NOERR 7
-ISR_ERR   8
-ISR_NOERR 9
-ISR_ERR   10
-ISR_ERR   11
-ISR_ERR   12
-ISR_ERR   13
-ISR_ERR   14
-ISR_NOERR 15
-ISR_NOERR 16
-ISR_ERR   17
-ISR_NOERR 18
-ISR_NOERR 19
-ISR_NOERR 20
-ISR_ERR   21
-ISR_NOERR 22
-ISR_NOERR 23
-ISR_NOERR 24
-ISR_NOERR 25
-ISR_NOERR 26
-ISR_NOERR 27
-ISR_NOERR 28
-ISR_ERR   29
-ISR_ERR   30
-ISR_NOERR 31
+.macro ISR_PARANOID_NOERR num
+.global isr\num\()_stub
+.type isr\num\()_stub, @function
+isr\num\()_stub:
+    pushq $0
+    pushq $\num
+    jmp isr_paranoid_common_stub
+.endm
+
+.macro ISR_PARANOID_ERR num
+.global isr\num\()_stub
+.type isr\num\()_stub, @function
+isr\num\()_stub:
+    pushq $\num
+    jmp isr_paranoid_common_stub
+.endm
+
+ISR_NOERR          0
+ISR_PARANOID_NOERR 1           # #DB -> IST3 (paranoid GS)
+ISR_PARANOID_NOERR 2           # NMI -> IST2 (paranoid GS)
+ISR_NOERR          3
+ISR_NOERR          4
+ISR_NOERR          5
+ISR_NOERR          6
+ISR_NOERR          7
+ISR_PARANOID_ERR   8           # #DF -> IST1 (paranoid GS)
+ISR_NOERR          9
+ISR_ERR            10
+ISR_ERR            11
+ISR_ERR            12
+ISR_ERR            13
+ISR_ERR            14
+ISR_NOERR          15
+ISR_NOERR          16
+ISR_ERR            17
+ISR_PARANOID_NOERR 18          # #MC -> IST4 (paranoid GS)
+ISR_NOERR          19
+ISR_NOERR          20
+ISR_ERR            21
+ISR_NOERR          22
+ISR_NOERR          23
+ISR_NOERR          24
+ISR_NOERR          25
+ISR_NOERR          26
+ISR_NOERR          27
+ISR_NOERR          28
+ISR_ERR            29
+ISR_ERR            30
+ISR_NOERR          31
+
+# Paranoid IST entry for #DB (1), NMI (2), #DF (8), and #MC (18).
+# These vectors can preempt any instruction on any CPU, including the narrow
+# syscall/sysret swapgs windows where CS & 3 == 0 while IA32_GS_BASE holds user GS.
+# Never trust CS: compare live IA32_GS_BASE against the expected CpuLocal * stored
+# at 176(%rsp) (top of this CPU's IST stack), establish kernel GS safely, and
+# restore the exact prior GS state on exit.
+isr_paranoid_common_stub:
+    PUSH_ALL_GPRS
+    movl $0xC0000101, %ecx     # MSR_IA32_GS_BASE
+    rdmsr
+    shlq $32, %rdx
+    orq  %rdx, %rax            # RAX = live IA32_GS_BASE
+    movq 176(%rsp), %r13       # R13 = expected kernel CpuLocal * at IST top
+    xorl %ebx, %ebx            # RBX = exit restore mode: 0=none, 1=swapgs, 2=wrmsr(r12)
+    cmpq %r13, %rax
+    je .Lparanoid_gs_ready
+
+    movq %rax, %r12            # R12 = saved prior GS_BASE (in case fallback needed)
+    swapgs
+    movl $0xC0000101, %ecx
+    rdmsr
+    shlq $32, %rdx
+    orq  %rdx, %rax
+    cmpq %r13, %rax
+    je .Lparanoid_did_swapgs
+
+    # Defensive fallback: restore KERNEL_GS_BASE via swapgs, force GS_BASE = expected,
+    # and restore original GS_BASE (%r12) via wrmsr on exit.
+    swapgs
+    movq %r13, %rax
+    movq %r13, %rdx
+    shrq $32, %rdx
+    movl $0xC0000101, %ecx
+    wrmsr
+    movl $2, %ebx
+    jmp .Lparanoid_gs_ready
+
+.Lparanoid_did_swapgs:
+    movl $1, %ebx
+
+.Lparanoid_gs_ready:
+    cld
+    CLAC_SITE
+    movq %rsp, %rdi
+    call exception_c_handler
+
+    cmpl $1, %ebx
+    je .Lparanoid_exit_swapgs
+    cmpl $2, %ebx
+    je .Lparanoid_exit_wrmsr
+    POP_ALL_GPRS
+    addq $16, %rsp
+    iretq
+
+.Lparanoid_exit_swapgs:
+    POP_ALL_GPRS
+    swapgs
+    addq $16, %rsp
+    iretq
+
+.Lparanoid_exit_wrmsr:
+    movq %r12, %rax
+    movq %r12, %rdx
+    shrq $32, %rdx
+    movl $0xC0000101, %ecx
+    wrmsr
+    POP_ALL_GPRS
+    addq $16, %rsp
+    iretq
 
 isr_common_stub:
     testb $3, 24(%rsp)         # Did exception arrive from Ring 3?

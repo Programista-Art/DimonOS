@@ -88,6 +88,9 @@ int      vmm_hhdm_get_span(uint32_t idx, uint64_t *out_start, uint64_t *out_end)
 void    *vmm_alloc_thread_stack(int slot, size_t stack_bytes);
 void     vmm_free_thread_stack(int slot);
 
+/* Permanent guarded stack allocator for AP kernel and IST stacks (RW+NX + 4 KiB guard below). */
+void    *vmm_alloc_guarded_stack(size_t stack_bytes, uintptr_t *out_guard_va);
+
 /* Paged kernel heap backend for kmalloc/kfree (RW+NX). */
 void    *vmm_heap_base(void);
 size_t   vmm_heap_size(void);
