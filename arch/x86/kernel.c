@@ -8,6 +8,7 @@
 #include "elf.h"
 #include "fpu.h"
 #include "acpi.h"
+#include "apic.h"
 #include "../../dimon64.h"
 #include "../../dimonfs.h"
 #include "../../kernel_runtime.h"
@@ -753,8 +754,8 @@ int64_t baremetal_rtc_unix(void) {
     return days * 86400 + (int64_t)hour * 3600 + (int64_t)min * 60 + (int64_t)sec;
 }
 
-/* --- PIC 8259 Remapping --- */
-static void pic_remap(void) {
+/* --- PIC 8259 Remapping (always masked first; legacy fallback unmasks selectively) --- */
+static void pic_remap_masked(void) {
     outb(0x20, 0x11); io_wait();
     outb(0xA0, 0x11); io_wait();
 
@@ -767,9 +768,14 @@ static void pic_remap(void) {
     outb(0x21, 0x01); io_wait();
     outb(0xA1, 0x01); io_wait();
 
-    /* Unmask IRQ0 (Timer), IRQ1 (Keyboard), IRQ2 (Cascade) on Master */
+    /* Mask all 8259 IRQs completely after remapping. */
+    outb(0x21, 0xFF); io_wait();
+    outb(0xA1, 0xFF); io_wait();
+}
+
+static void pic_unmask_legacy(void) {
+    /* Fallback only when no MADT/APIC is available: unmask IRQ0, IRQ1, IRQ2, IRQ12. */
     outb(0x21, 0xF8); io_wait();
-    /* Unmask IRQ12 (Mouse) on Slave: bit 4 = 0 -> 0xEF */
     outb(0xA1, 0xEF); io_wait();
 }
 
@@ -1095,6 +1101,10 @@ static struct idt_entry g_idt[256] __attribute__((aligned(16)));
 extern void irq0_stub(void);
 extern void irq1_stub(void);
 extern void irq12_stub(void);
+extern void irq14_stub(void);
+extern void irq15_stub(void);
+extern void lapic_timer_stub(void);
+extern void lapic_spurious_stub(void);
 extern void default_pic_master_stub(void);
 extern void default_pic_slave_stub(void);
 extern void default_isr_stub(void);
@@ -1223,9 +1233,13 @@ static void idt_init(void) {
         idt_set_gate(i, (uintptr_t)default_isr_stub, 0x08, 0, 0x8E);
     }
 
-    idt_set_gate(0x20, (uintptr_t)irq0_stub, 0x08, 0, 0x8E);  /* IRQ0: Timer */
-    idt_set_gate(0x21, (uintptr_t)irq1_stub, 0x08, 0, 0x8E);  /* IRQ1: Keyboard */
-    idt_set_gate(0x2C, (uintptr_t)irq12_stub, 0x08, 0, 0x8E); /* IRQ12: PS/2 Mouse */
+    idt_set_gate(APIC_VEC_IRQ0_PIT,    (uintptr_t)irq0_stub,           0x08, 0, 0x8E); /* IRQ0: PIT (fallback) */
+    idt_set_gate(APIC_VEC_IRQ1_KBD,    (uintptr_t)irq1_stub,           0x08, 0, 0x8E); /* IRQ1: Keyboard */
+    idt_set_gate(APIC_VEC_IRQ12_MOUSE, (uintptr_t)irq12_stub,          0x08, 0, 0x8E); /* IRQ12: PS/2 Mouse */
+    idt_set_gate(APIC_VEC_IRQ14_ATA0,  (uintptr_t)irq14_stub,          0x08, 0, 0x8E); /* IRQ14: Primary ATA */
+    idt_set_gate(APIC_VEC_IRQ15_ATA1,  (uintptr_t)irq15_stub,          0x08, 0, 0x8E); /* IRQ15: Secondary ATA */
+    idt_set_gate(APIC_VEC_LAPIC_TIMER, (uintptr_t)lapic_timer_stub,    0x08, 0, 0x8E); /* LAPIC Periodic Timer */
+    idt_set_gate(APIC_VEC_SPURIOUS,    (uintptr_t)lapic_spurious_stub, 0x08, 0, 0x8E); /* LAPIC Spurious (no EOI) */
 
     struct idt_ptr ptr;
     ptr.limit = (uint16_t)(sizeof(g_idt) - 1);
@@ -1234,17 +1248,42 @@ static void idt_init(void) {
     serial_puts("[DimonOS] 64-bit IDT loaded (256 gates, IST1=#DF, IST2=NMI, IST3=#DB, IST4=#MC).\n");
 }
 
+static volatile uint64_t g_lapic_timer_ticks  = 0;
+static volatile uint64_t g_pit_irq0_ticks     = 0;
+static volatile uint64_t g_kbd_irq_count      = 0;
+static volatile uint64_t g_mouse_irq_count    = 0;
+static volatile uint64_t g_ata_irq_count      = 0;
+static volatile uint64_t g_spurious_irq_count = 0;
+
+static inline void irq_eoi(uint8_t isa_irq) {
+    if (apic_is_active()) {
+        lapic_eoi();
+    } else {
+        if (isa_irq >= 8u) outb(0xA0, 0x20);
+        outb(0x20, 0x20);
+    }
+}
+
 void default_pic_master_c_handler(void) {
-    outb(0x20, 0x20);
+    if (!apic_is_active()) {
+        outb(0x20, 0x20);
+    }
 }
 
 void default_pic_slave_c_handler(void) {
-    outb(0xA0, 0x20);
-    outb(0x20, 0x20);
+    if (!apic_is_active()) {
+        outb(0xA0, 0x20);
+        outb(0x20, 0x20);
+    }
 }
 
 void default_isr_c_handler(void) {
     /* Non-PIC vector: do not issue spurious PIC EOI. */
+}
+
+void lapic_spurious_c_handler(void) {
+    /* Intel SDM Vol 3A §10.9: never send EOI on a spurious APIC interrupt. */
+    g_spurious_irq_count++;
 }
 
 void thread_tick(void);   /* defined below */
@@ -1404,6 +1443,12 @@ void exception_c_handler(struct isr_frame *f) {
 }
 
 void irq0_c_handler(void) {
+    g_pit_irq0_ticks++;
+    if (apic_is_active()) {
+        /* PIT IRQ0 is masked in APIC mode; acknowledge and ignore. */
+        lapic_eoi();
+        return;
+    }
     g_ticks_ms++;
     /* Mute the PC speaker once its tone duration has elapsed. */
     if (g_speaker_on && (int32_t)(g_ticks_ms - g_speaker_end_ms) >= 0) {
@@ -1412,6 +1457,31 @@ void irq0_c_handler(void) {
     outb(0x20, 0x20);
     /* Round-robin preemption after EOI so the next thread can take IRQs. */
     thread_tick();
+}
+
+void lapic_timer_c_handler(void) {
+    g_lapic_timer_ticks++;
+    g_ticks_ms++;
+    /* Mute the PC speaker once its tone duration has elapsed. */
+    if (g_speaker_on && (int32_t)(g_ticks_ms - g_speaker_end_ms) >= 0) {
+        speaker_stop();
+    }
+    lapic_eoi();
+    /* Round-robin preemption after EOI so the next thread can take IRQs. */
+    thread_tick();
+}
+
+void irq14_c_handler(void) {
+    g_ata_irq_count++;
+    /* Reading Primary ATA status (0x1F7) acknowledges the drive INTRQ line. */
+    (void)inb(0x1F7);
+    irq_eoi(14u);
+}
+
+void irq15_c_handler(void) {
+    /* Reading Secondary ATA status (0x177) acknowledges the drive INTRQ line. */
+    (void)inb(0x177);
+    irq_eoi(15u);
 }
 
 /* --- Preemptive threads (round-robin on the PIT timer) --- */
@@ -2577,11 +2647,16 @@ static const uint8_t kbd_map_shift[128] = {
 static int g_extended_prefix = 0;
 
 void irq1_c_handler(void) {
+    g_kbd_irq_count++;
+    if ((inb(0x64) & 0x01u) == 0u) {
+        irq_eoi(1u);
+        return;
+    }
     uint8_t sc = inb(0x60);
 
     if (sc == 0xE0) {
         g_extended_prefix = 1;
-        outb(0x20, 0x20);
+        irq_eoi(1u);
         return;
     }
 
@@ -2602,7 +2677,7 @@ void irq1_c_handler(void) {
             else if (sc == 0x1C) kbd_push(13);  /* Keypad Enter */
             else if (sc == 0x35) kbd_push('/'); /* Keypad Slash */
         }
-        outb(0x20, 0x20);
+        irq_eoi(1u);
         return;
     }
 
@@ -2625,7 +2700,7 @@ void irq1_c_handler(void) {
         }
     }
 
-    outb(0x20, 0x20);
+    irq_eoi(1u);
 }
 
 /* --- PS/2 Mouse Driver (800x600 Scaled with Buttons + Wheel) --- */
@@ -2721,26 +2796,24 @@ static void mouse_init(void) {
 }
 
 void irq12_c_handler(void) {
+    g_mouse_irq_count++;
     uint8_t status = inb(0x64);
-    if ((status & 0x20) == 0) {
-        outb(0xA0, 0x20);
-        outb(0x20, 0x20);
+    if ((status & 0x21u) != 0x21u) {
+        irq_eoi(12u);
         return;
     }
 
     uint8_t b = inb(0x60);
     g_mouse_bytes[g_mouse_cycle++] = b;
     if (g_mouse_cycle < g_mouse_packet_len) {
-        outb(0xA0, 0x20);
-        outb(0x20, 0x20);
+        irq_eoi(12u);
         return;
     }
     g_mouse_cycle = 0;
 
     /* Byte 0 bit 3 is the sync bit; drop unsynchronized packets. */
     if ((g_mouse_bytes[0] & 0x08) == 0 || (g_mouse_bytes[0] & 0xC0) != 0) {
-        outb(0xA0, 0x20);
-        outb(0x20, 0x20);
+        irq_eoi(12u);
         return;
     }
 
@@ -2798,8 +2871,7 @@ void irq12_c_handler(void) {
         mouse_push(EVT_MOUSE_RELEASE, (uint16_t)g_mouse_x, (uint16_t)g_mouse_y, 3);
     g_mouse_last_btn = cur_btn;
 
-    outb(0xA0, 0x20);
-    outb(0x20, 0x20);
+    irq_eoi(12u);
 }
 
 /* --- 12x19 Arrow Cursor Overlay --- */
@@ -4399,14 +4471,23 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
               g_mb2_acpi1_len ? g_mb2_acpi1_rsdp : NULL, g_mb2_acpi1_len);
     syscall_init();
 
-    /* Initialize Hardware IRQs (IDT/TSS already loaded above) */
-    pic_remap();
-    pit_init();
+    /* Initialize Hardware IRQs (IDT/TSS already loaded above).
+     * Always remap and mask both 8259 PICs first, configure PS/2 mouse while
+     * all external IRQs are masked, then bring up BSP LAPIC + IOAPIC + calibrated
+     * 1000 Hz LAPIC timer when MADT is present (8259 PIC + PIT is fallback only). */
+    pic_remap_masked();
     mouse_init();
-
-    /* Enable Interrupts */
-    sti();
-    serial_puts("[DimonOS] Hardware initialized (PIC, IDT, PIT 1000Hz, PS/2 Kbd, PS/2 Mouse 800x600).\n");
+    if (apic_init(acpi_get_info()) == 0) {
+        sti();
+        serial_printf("[DimonOS] Hardware initialized (%s + IOAPIC, IDT, LAPIC Timer 1000Hz [%s], PS/2 Kbd, PS/2 Mouse 800x600).\n",
+                      apic_is_x2apic() ? "x2APIC" : "xAPIC",
+                      apic_timer_calib_source());
+    } else {
+        pic_unmask_legacy();
+        pit_init();
+        sti();
+        serial_puts("[DimonOS] Hardware initialized (PIC fallback, IDT, PIT 1000Hz, PS/2 Kbd, PS/2 Mouse 800x600).\n");
+    }
 
 #ifdef DIMON_SELFTEST
     /* Deliberate exception self-tests (only built when DIMON_SELFTEST is set). */
@@ -4503,6 +4584,9 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     static Dimon64BlockDevice ata_device;
     int ata_rc = ata_detect(&ata_device);
     if (ata_rc == 0) {
+        if (apic_is_active()) {
+            ata_enable_irq();
+        }
         if (!storage_try_mount_writable(&vm, &ata_device)) {
             serial_puts("[STORAGE] Active volume: READ-ONLY embedded disk.\n");
             if (vm.storage_mode != DIMON_STORAGE_READONLY && vm.storage_mode != DIMON_STORAGE_NODISK)
@@ -4558,6 +4642,15 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
 
     /* desktop_run returns after a clean Exit OS request. */
     on_baremetal_gui_flush(&vm);
+    serial_printf("[APIC] IRQ summary: active=%d mode=%s lapic_timer=%llu pit_irq0=%llu kbd=%llu mouse=%llu ata=%llu spurious=%llu\n",
+                  apic_is_active(),
+                  apic_is_active() ? (apic_is_x2apic() ? "x2APIC" : "xAPIC") : "PIC",
+                  (unsigned long long)g_lapic_timer_ticks,
+                  (unsigned long long)g_pit_irq0_ticks,
+                  (unsigned long long)g_kbd_irq_count,
+                  (unsigned long long)g_mouse_irq_count,
+                  (unsigned long long)g_ata_irq_count,
+                  (unsigned long long)g_spurious_irq_count);
     serial_puts("[DimonOS] Shutdown requested; final frame flushed.\n");
     serial_puts("[DimonOS] Requesting QEMU ACPI power-off.\n");
     outw(0x604, 0x2000);  /* QEMU PIIX4/ICH9 ACPI S5 (SeaBIOS) */

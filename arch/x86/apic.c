@@ -1,0 +1,445 @@
+#include "apic.h"
+#include "mm.h"
+#include "io.h"
+#include <stdint.h>
+#include <stddef.h>
+
+void serial_printf(const char *fmt, ...);
+
+#define MSR_IA32_APIC_BASE    0x0000001Bu
+#define APIC_BASE_BSP         (1ULL << 8)
+#define APIC_BASE_X2APIC      (1ULL << 10)
+#define APIC_BASE_GLOBAL_EN   (1ULL << 11)
+
+#define LAPIC_SVR_ENABLE      (1u << 8)
+#define LAPIC_LVT_MASKED      (1u << 16)
+#define LAPIC_LVT_PERIODIC    (1u << 17)
+#define LAPIC_LVT_NMI         (4u << 8)
+#define LAPIC_LVT_POL_LOW     (1u << 13)
+#define LAPIC_LVT_TRIG_LEVEL  (1u << 15)
+
+#define IOAPIC_REG_ID         0x00u
+#define IOAPIC_REG_VER        0x01u
+#define IOAPIC_REG_REDIR_BASE 0x10u
+#define IOAPIC_REDIR_MASKED   (1u << 16)
+#define IOAPIC_REDIR_POL_LOW  (1u << 13)
+#define IOAPIC_REDIR_LEVEL    (1u << 15)
+
+#define HPET_REG_GCAP_ID      0x00u
+#define HPET_REG_GCFG         0x10u
+#define HPET_REG_MAIN_CNT     0xF0u
+
+typedef struct {
+    volatile uint32_t *mmio;
+    uint32_t           phys;
+    uint32_t           gsi_base;
+    uint32_t           max_redir;
+    uint8_t            id;
+} IoapicDev;
+
+static int                g_apic_active       = 0;
+static int                g_lapic_x2apic      = 0;
+static volatile uint32_t *g_lapic_mmio        = NULL;
+static uint32_t           g_bsp_lapic_id      = 0;
+static IoapicDev          g_ioapics[ACPI_MAX_IOAPICS];
+static uint32_t           g_ioapic_count      = 0;
+static uint32_t           g_lapic_ticks_ms    = 0;
+static const char        *g_calib_source      = "NONE";
+
+static inline uint64_t apic_rdmsr(uint32_t msr) {
+    uint32_t lo = 0, hi = 0;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static inline void apic_wrmsr(uint32_t msr, uint64_t val) {
+    uint32_t lo = (uint32_t)(val & 0xFFFFFFFFULL);
+    uint32_t hi = (uint32_t)(val >> 32);
+    __asm__ volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi) : "memory");
+}
+
+uint32_t apic_x2apic_msr_for_reg(uint32_t reg_offset) {
+    return 0x800u + (reg_offset >> 4);
+}
+
+static uint32_t lapic_read(uint32_t reg) {
+    if (g_lapic_x2apic) {
+        return (uint32_t)apic_rdmsr(apic_x2apic_msr_for_reg(reg));
+    }
+    if (!g_lapic_mmio) return 0;
+    return g_lapic_mmio[reg >> 2];
+}
+
+static void lapic_write(uint32_t reg, uint32_t val) {
+    if (g_lapic_x2apic) {
+        apic_wrmsr(apic_x2apic_msr_for_reg(reg), (uint64_t)val);
+        return;
+    }
+    if (!g_lapic_mmio) return;
+    g_lapic_mmio[reg >> 2] = val;
+    /* Read back ID register to flush posted MMIO write on xAPIC. */
+    (void)g_lapic_mmio[LAPIC_REG_ID >> 2];
+}
+
+uint32_t lapic_id(void) {
+    uint32_t raw = lapic_read(LAPIC_REG_ID);
+    return g_lapic_x2apic ? raw : ((raw >> 24) & 0xFFu);
+}
+
+void lapic_eoi(void) {
+    if (!g_apic_active) return;
+    if (g_lapic_x2apic) {
+        apic_wrmsr(apic_x2apic_msr_for_reg(LAPIC_REG_EOI), 0ULL);
+    } else if (g_lapic_mmio) {
+        g_lapic_mmio[LAPIC_REG_EOI >> 2] = 0u;
+    }
+}
+
+static uint32_t ioapic_read(const IoapicDev *io, uint32_t reg) {
+    io->mmio[0] = reg;          /* IOREGSEL @ +0x00 */
+    return io->mmio[4];         /* IOWIN    @ +0x10 */
+}
+
+static void ioapic_write(const IoapicDev *io, uint32_t reg, uint32_t val) {
+    io->mmio[0] = reg;          /* IOREGSEL @ +0x00 */
+    io->mmio[4] = val;          /* IOWIN    @ +0x10 */
+}
+
+static void ioapic_write_redir(const IoapicDev *io, uint32_t pin, uint32_t lo, uint32_t hi) {
+    uint32_t reg = IOAPIC_REG_REDIR_BASE + pin * 2u;
+    /* Mask first, write destination high dword, then write final low dword. */
+    ioapic_write(io, reg, lo | IOAPIC_REDIR_MASKED);
+    ioapic_write(io, reg + 1u, hi);
+    ioapic_write(io, reg, lo);
+}
+
+static int ioapic_route_isa_irq(const AcpiInfo *acpi, uint8_t isa_irq,
+                                uint8_t vector, uint32_t dest_apic_id,
+                                uint32_t *out_gsi, uint16_t *out_flags) {
+    uint32_t gsi   = (uint32_t)isa_irq;
+    uint16_t flags = 0u; /* Default ISA: edge-triggered, active-high */
+
+    for (uint32_t i = 0; i < acpi->iso_count; i++) {
+        if (acpi->isos[i].bus == 0u && acpi->isos[i].source == isa_irq) {
+            gsi   = acpi->isos[i].gsi;
+            flags = acpi->isos[i].flags;
+            break;
+        }
+    }
+
+    const IoapicDev *target = NULL;
+    for (uint32_t i = 0; i < g_ioapic_count; i++) {
+        if (gsi >= g_ioapics[i].gsi_base &&
+            gsi < g_ioapics[i].gsi_base + g_ioapics[i].max_redir) {
+            target = &g_ioapics[i];
+            break;
+        }
+    }
+    if (!target) return -1;
+
+    uint32_t pin = gsi - target->gsi_base;
+    uint32_t lo  = (uint32_t)vector; /* Fixed delivery mode (000), physical dest (0), unmasked */
+    uint16_t pol  = flags & 0x3u;
+    uint16_t trig = (flags >> 2) & 0x3u;
+    if (pol == 3u)  lo |= IOAPIC_REDIR_POL_LOW;
+    if (trig == 3u) lo |= IOAPIC_REDIR_LEVEL;
+
+    uint32_t hi = (dest_apic_id & 0xFFu) << 24;
+    ioapic_write_redir(target, pin, lo, hi);
+
+    if (out_gsi)   *out_gsi   = gsi;
+    if (out_flags) *out_flags = flags;
+    return 0;
+}
+
+static uint32_t calibrate_lapic_via_hpet(const AcpiInfo *acpi) {
+    if (!acpi || !acpi->has_hpet || acpi->hpet_phys == 0ULL) return 0u;
+
+    volatile uint8_t *hpet = (volatile uint8_t *)vmm_map_mmio(acpi->hpet_phys, PAGE_SIZE, VMM_CACHE_UC);
+    if (!hpet) return 0u;
+
+    uint64_t gcap = *(const volatile uint64_t *)(hpet + HPET_REG_GCAP_ID);
+    uint32_t period_fs = (uint32_t)(gcap >> 32);
+    /* IA-PC HPET spec §2.3.4: counter period must be non-zero and <= 10^8 fs (100 ns). */
+    if (period_fs == 0u || period_fs > 100000000u) return 0u;
+    int is_64bit = ((gcap & (1ULL << 13)) != 0ULL) ? 1 : 0;
+
+    /* Enable HPET main counter and keep legacy replacement routing disabled. */
+    uint64_t gcfg = *(const volatile uint64_t *)(hpet + HPET_REG_GCFG);
+    gcfg |= 1ULL;        /* ENABLE_CNF */
+    gcfg &= ~(1ULL << 1);/* LEG_RT_CNF = 0 */
+    *(volatile uint64_t *)(hpet + HPET_REG_GCFG) = gcfg;
+
+    /* Verify main counter actually increments. */
+    uint64_t c0 = *(const volatile uint64_t *)(hpet + HPET_REG_MAIN_CNT);
+    int moving = 0;
+    for (uint32_t spin = 0; spin < 2000000u; spin++) {
+        uint64_t c1 = *(const volatile uint64_t *)(hpet + HPET_REG_MAIN_CNT);
+        if (c1 != c0) {
+            moving = 1;
+            break;
+        }
+        __asm__ volatile("pause");
+    }
+    if (!moving) return 0u;
+
+    /* 10 ms = 10^13 femtoseconds. */
+    const uint64_t fs_10ms = 10000000000000ULL;
+    uint64_t target_ticks = fs_10ms / (uint64_t)period_fs;
+    if (target_ticks == 0ULL) return 0u;
+
+    lapic_write(LAPIC_REG_TMR_DCR, 0x3u); /* Divide by 16 */
+    lapic_write(LAPIC_REG_LVT_TIMER, LAPIC_LVT_MASKED | APIC_VEC_LAPIC_TIMER);
+
+    uint64_t t_start = *(const volatile uint64_t *)(hpet + HPET_REG_MAIN_CNT);
+    lapic_write(LAPIC_REG_TMR_ICR, 0xFFFFFFFFu);
+
+    uint64_t elapsed_hpet = 0;
+    for (uint64_t guard = 0; guard < 200000000ULL; guard++) {
+        uint64_t t_now = *(const volatile uint64_t *)(hpet + HPET_REG_MAIN_CNT);
+        elapsed_hpet = is_64bit ? (t_now - t_start)
+                                : (uint64_t)(uint32_t)((uint32_t)t_now - (uint32_t)t_start);
+        if (elapsed_hpet >= target_ticks) break;
+        __asm__ volatile("pause");
+    }
+
+    uint32_t ccr = lapic_read(LAPIC_REG_TMR_CCR);
+    lapic_write(LAPIC_REG_TMR_ICR, 0u);
+
+    if (elapsed_hpet < target_ticks || ccr == 0u || ccr >= 0xFFFFFFFFu) return 0u;
+    uint32_t lapic_elapsed = 0xFFFFFFFFu - ccr;
+    return lapic_elapsed / 10u;
+}
+
+static uint32_t calibrate_lapic_via_pit_ch2(void) {
+    /* 10 ms window on PIT Channel 2 (1,193,182 Hz -> 11,932 ticks), speaker data muted. */
+    const uint16_t pit_10ms = 11932u;
+
+    uint8_t gate = inb(0x61);
+    /* Clear speaker data (bit 1) and hold gate (bit 0) low while programming mode 0. */
+    outb(0x61, (uint8_t)(gate & 0xFCu));
+    outb(0x43, 0xB0u); /* Channel 2, lo/hi byte, mode 0 (interrupt on terminal count) */
+    outb(0x42, (uint8_t)(pit_10ms & 0xFFu));
+    outb(0x42, (uint8_t)((pit_10ms >> 8) & 0xFFu));
+
+    lapic_write(LAPIC_REG_TMR_DCR, 0x3u); /* Divide by 16 */
+    lapic_write(LAPIC_REG_LVT_TIMER, LAPIC_LVT_MASKED | APIC_VEC_LAPIC_TIMER);
+
+    /* Rising edge on gate (bit 0) starts PIT channel 2 countdown. */
+    outb(0x61, (uint8_t)((gate & 0xFCu) | 0x01u));
+    lapic_write(LAPIC_REG_TMR_ICR, 0xFFFFFFFFu);
+
+    int done = 0;
+    for (uint64_t guard = 0; guard < 200000000ULL; guard++) {
+        if ((inb(0x61) & 0x20u) != 0u) { /* OUT2 went high */
+            done = 1;
+            break;
+        }
+        __asm__ volatile("pause");
+    }
+
+    uint32_t ccr = lapic_read(LAPIC_REG_TMR_CCR);
+    lapic_write(LAPIC_REG_TMR_ICR, 0u);
+    outb(0x61, (uint8_t)(gate & 0xFCu)); /* Keep speaker muted */
+
+    if (!done || ccr == 0u || ccr >= 0xFFFFFFFFu) return 0u;
+    uint32_t lapic_elapsed = 0xFFFFFFFFu - ccr;
+    return lapic_elapsed / 10u;
+}
+
+static void apic_abort_init(void) {
+    for (uint32_t i = 0; i < g_ioapic_count; i++) {
+        for (uint32_t pin = 0; pin < g_ioapics[i].max_redir; pin++) {
+            ioapic_write_redir(&g_ioapics[i], pin, IOAPIC_REDIR_MASKED | (0x20u + (pin & 0x7Fu)), 0u);
+        }
+    }
+    if (g_lapic_x2apic || g_lapic_mmio) {
+        lapic_write(LAPIC_REG_LVT_TIMER, LAPIC_LVT_MASKED | APIC_VEC_LAPIC_TIMER);
+        lapic_write(LAPIC_REG_TMR_ICR, 0u);
+        lapic_write(LAPIC_REG_SVR, APIC_VEC_SPURIOUS);
+    }
+    g_apic_active    = 0;
+    g_lapic_ticks_ms = 0;
+    g_calib_source   = "NONE";
+}
+
+int apic_init(const AcpiInfo *acpi) {
+    g_apic_active    = 0;
+    g_lapic_x2apic   = 0;
+    g_lapic_mmio     = NULL;
+    g_ioapic_count   = 0;
+    g_lapic_ticks_ms = 0;
+    g_calib_source   = "NONE";
+
+    if (!acpi || !acpi->valid || !acpi->has_madt || acpi->ioapic_count == 0u) {
+        return -1;
+    }
+
+    uint32_t a1 = 1u, b1 = 0, c1 = 0, d1 = 0;
+    __asm__ volatile("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));
+    int has_apic   = (d1 & (1u << 9)) != 0u;
+    int has_x2apic = (c1 & (1u << 21)) != 0u;
+    if (!has_apic) {
+        serial_printf("[APIC] CPU lacks Local APIC (CPUID.01H:EDX[9]=0); using 8259 PIC fallback.\n");
+        return -1;
+    }
+
+    /* Enable Local APIC globally via IA32_APIC_BASE MSR (x2APIC if reported by CPUID). */
+    uint64_t apic_base = apic_rdmsr(MSR_IA32_APIC_BASE);
+    if (!(apic_base & APIC_BASE_GLOBAL_EN)) {
+        apic_base |= APIC_BASE_GLOBAL_EN;
+        apic_wrmsr(MSR_IA32_APIC_BASE, apic_base);
+    }
+
+    if (has_x2apic) {
+        if (!(apic_base & APIC_BASE_X2APIC)) {
+            apic_base |= (APIC_BASE_GLOBAL_EN | APIC_BASE_X2APIC);
+            apic_wrmsr(MSR_IA32_APIC_BASE, apic_base);
+        }
+        g_lapic_x2apic = 1;
+    } else {
+        void *mapped = vmm_map_mmio(acpi->lapic_phys, PAGE_SIZE, VMM_CACHE_UC);
+        if (!mapped) {
+            serial_printf("[APIC] Failed to map LAPIC MMIO at 0x%llX; using 8259 PIC fallback.\n",
+                          (unsigned long long)acpi->lapic_phys);
+            return -1;
+        }
+        g_lapic_mmio   = (volatile uint32_t *)mapped;
+        g_lapic_x2apic = 0;
+    }
+
+    g_bsp_lapic_id = lapic_id();
+
+    /* Find BSP ACPI UID from MADT processor entries (default 0 if single-entry / unmatched). */
+    uint32_t bsp_acpi_uid = 0u;
+    for (uint32_t i = 0; i < acpi->cpu_count; i++) {
+        if (acpi->cpus[i].apic_id == g_bsp_lapic_id) {
+            bsp_acpi_uid = acpi->cpus[i].acpi_uid;
+            break;
+        }
+    }
+
+    /* Configure LAPIC: Spurious vector 0xFF + SW enable, TPR=0, mask LVTs except MADT NMIs. */
+    lapic_write(LAPIC_REG_TPR, 0u);
+    lapic_write(LAPIC_REG_SVR, LAPIC_SVR_ENABLE | APIC_VEC_SPURIOUS);
+    lapic_write(LAPIC_REG_ESR, 0u);
+    lapic_write(LAPIC_REG_ESR, 0u);
+
+    uint32_t ver     = lapic_read(LAPIC_REG_VER);
+    uint32_t max_lvt = (ver >> 16) & 0xFFu;
+    lapic_write(LAPIC_REG_LVT_TIMER, LAPIC_LVT_MASKED | APIC_VEC_LAPIC_TIMER);
+    lapic_write(LAPIC_REG_LVT_LINT0, LAPIC_LVT_MASKED);
+    lapic_write(LAPIC_REG_LVT_LINT1, LAPIC_LVT_MASKED);
+    if (max_lvt >= 3u) lapic_write(LAPIC_REG_LVT_ERROR, LAPIC_LVT_MASKED);
+    if (max_lvt >= 4u) lapic_write(LAPIC_REG_LVT_PERF,  LAPIC_LVT_MASKED);
+    if (max_lvt >= 5u) lapic_write(LAPIC_REG_LVT_THERM, LAPIC_LVT_MASKED);
+
+    uint32_t nmis_applied = 0;
+    for (uint32_t i = 0; i < acpi->nmi_count; i++) {
+        const AcpiLapicNmiEntry *n = &acpi->nmis[i];
+        int match = (n->is_x2apic && n->acpi_uid == 0xFFFFFFFFu) ||
+                    (!n->is_x2apic && n->acpi_uid == 0xFFu) ||
+                    (n->acpi_uid == bsp_acpi_uid);
+        if (!match) continue;
+        uint32_t lvt = LAPIC_LVT_NMI; /* Unmasked, NMI delivery mode */
+        if ((n->flags & 0x3u) == 3u)        lvt |= LAPIC_LVT_POL_LOW;
+        if (((n->flags >> 2) & 0x3u) == 3u) lvt |= LAPIC_LVT_TRIG_LEVEL;
+        lapic_write((n->lint == 0u) ? LAPIC_REG_LVT_LINT0 : LAPIC_REG_LVT_LINT1, lvt);
+        nmis_applied++;
+    }
+
+    /* Map and initialize every IOAPIC from MADT, masking all pins initially. */
+    for (uint32_t i = 0; i < acpi->ioapic_count && i < ACPI_MAX_IOAPICS; i++) {
+        void *mm = vmm_map_mmio((uint64_t)acpi->ioapics[i].mmio_addr, PAGE_SIZE, VMM_CACHE_UC);
+        if (!mm) {
+            serial_printf("[APIC] Failed to map IOAPIC[%u] MMIO at 0x%08X.\n",
+                          i, (unsigned)acpi->ioapics[i].mmio_addr);
+            apic_abort_init();
+            return -1;
+        }
+        IoapicDev *dev = &g_ioapics[g_ioapic_count++];
+        dev->mmio      = (volatile uint32_t *)mm;
+        dev->phys      = acpi->ioapics[i].mmio_addr;
+        dev->gsi_base  = acpi->ioapics[i].gsi_base;
+        dev->id        = acpi->ioapics[i].ioapic_id;
+        uint32_t iover = ioapic_read(dev, IOAPIC_REG_VER);
+        dev->max_redir = ((iover >> 16) & 0xFFu) + 1u;
+        if (dev->max_redir > 240u) dev->max_redir = 24u;
+        for (uint32_t pin = 0; pin < dev->max_redir; pin++) {
+            ioapic_write_redir(dev, pin, IOAPIC_REDIR_MASKED | (0x20u + (pin & 0x7Fu)), 0u);
+        }
+    }
+
+    /* Mask both 8259 PICs completely so all external IRQs arrive solely via IOAPIC. */
+    outb(0x21, 0xFFu); io_wait();
+    outb(0xA1, 0xFFu); io_wait();
+
+    /* Route PS/2 Keyboard (IRQ 1), PS/2 Mouse (IRQ 12), and Primary/Secondary ATA (IRQ 14/15). */
+    uint32_t gsi_kbd = 0, gsi_mse = 0, gsi_ata0 = 0, gsi_ata1 = 0;
+    uint16_t fl_kbd = 0, fl_mse = 0, fl_ata0 = 0, fl_ata1 = 0;
+    if (ioapic_route_isa_irq(acpi, 1u,  APIC_VEC_IRQ1_KBD,    g_bsp_lapic_id, &gsi_kbd,  &fl_kbd) != 0 ||
+        ioapic_route_isa_irq(acpi, 12u, APIC_VEC_IRQ12_MOUSE, g_bsp_lapic_id, &gsi_mse,  &fl_mse) != 0 ||
+        ioapic_route_isa_irq(acpi, 14u, APIC_VEC_IRQ14_ATA0,  g_bsp_lapic_id, &gsi_ata0, &fl_ata0) != 0 ||
+        ioapic_route_isa_irq(acpi, 15u, APIC_VEC_IRQ15_ATA1,  g_bsp_lapic_id, &gsi_ata1, &fl_ata1) != 0) {
+        serial_printf("[APIC] Failed to route ISA IRQs through IOAPIC; falling back to 8259 PIC.\n");
+        apic_abort_init();
+        return -1;
+    }
+
+    /* Calibrate LAPIC timer against HPET (preferred) or PIT Channel 2. */
+    uint32_t tpm = calibrate_lapic_via_hpet(acpi);
+    if (tpm >= 10u) {
+        g_calib_source = "HPET";
+    } else {
+        tpm = calibrate_lapic_via_pit_ch2();
+        if (tpm >= 10u) {
+            g_calib_source = "PIT";
+        } else {
+            serial_printf("[APIC] LAPIC timer calibration failed (ticks/ms=%u); falling back to 8259 PIC.\n",
+                          (unsigned)tpm);
+            apic_abort_init();
+            return -1;
+        }
+    }
+    g_lapic_ticks_ms = tpm;
+
+    /* Start 1000 Hz periodic LAPIC timer on vector 0x30 (divider /16). */
+    lapic_write(LAPIC_REG_TMR_DCR, 0x3u);
+    lapic_write(LAPIC_REG_LVT_TIMER, LAPIC_LVT_PERIODIC | APIC_VEC_LAPIC_TIMER);
+    lapic_write(LAPIC_REG_TMR_ICR, g_lapic_ticks_ms);
+
+    g_apic_active = 1;
+
+    if (g_lapic_x2apic) {
+        serial_printf("[APIC] LAPIC mode=x2APIC (MSR 0x800..0x83F) id=%u ver=0x%02X max_lvt=%u svr=0x%X lint_nmis=%u\n",
+                      (unsigned)g_bsp_lapic_id, (unsigned)(ver & 0xFFu),
+                      (unsigned)max_lvt, (unsigned)lapic_read(LAPIC_REG_SVR),
+                      (unsigned)nmis_applied);
+    } else {
+        serial_printf("[APIC] LAPIC mode=xAPIC (MMIO UC @ %p, phys=0x%llX) id=%u ver=0x%02X max_lvt=%u svr=0x%X lint_nmis=%u\n",
+                      (const void *)g_lapic_mmio, (unsigned long long)acpi->lapic_phys,
+                      (unsigned)g_bsp_lapic_id, (unsigned)(ver & 0xFFu),
+                      (unsigned)max_lvt, (unsigned)lapic_read(LAPIC_REG_SVR),
+                      (unsigned)nmis_applied);
+    }
+    for (uint32_t i = 0; i < g_ioapic_count; i++) {
+        serial_printf("[APIC] IOAPIC[%u] mapped UC @ %p (phys=0x%08X, id=%u, pins=%u, gsi_base=%u)\n",
+                      i, (const void *)g_ioapics[i].mmio, (unsigned)g_ioapics[i].phys,
+                      (unsigned)g_ioapics[i].id, (unsigned)g_ioapics[i].max_redir,
+                      (unsigned)g_ioapics[i].gsi_base);
+    }
+    serial_printf("[APIC] 8259 PICs masked (0xFF/0xFF); IOAPIC ISA routes: IRQ1->GSI%u(0x%02X,fl=0x%X) IRQ12->GSI%u(0x%02X,fl=0x%X) IRQ14->GSI%u(0x%02X,fl=0x%X) IRQ15->GSI%u(0x%02X,fl=0x%X)\n",
+                  (unsigned)gsi_kbd,  (unsigned)APIC_VEC_IRQ1_KBD,    (unsigned)fl_kbd,
+                  (unsigned)gsi_mse,  (unsigned)APIC_VEC_IRQ12_MOUSE, (unsigned)fl_mse,
+                  (unsigned)gsi_ata0, (unsigned)APIC_VEC_IRQ14_ATA0,  (unsigned)fl_ata0,
+                  (unsigned)gsi_ata1, (unsigned)APIC_VEC_IRQ15_ATA1,  (unsigned)fl_ata1);
+    serial_printf("[APIC] LAPIC timer calibrated via %s: %u ticks/ms (1000 Hz periodic on vector 0x%02X)\n",
+                  g_calib_source, (unsigned)g_lapic_ticks_ms, (unsigned)APIC_VEC_LAPIC_TIMER);
+
+    return 0;
+}
+
+int         apic_is_active(void)          { return g_apic_active; }
+int         apic_is_x2apic(void)          { return g_lapic_x2apic; }
+uint32_t    apic_timer_ticks_per_ms(void) { return g_lapic_ticks_ms; }
+const char *apic_timer_calib_source(void) { return g_calib_source; }

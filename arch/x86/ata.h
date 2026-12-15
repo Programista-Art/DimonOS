@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "../../dimon64.h"
 
-int ata_detect(Dimon64BlockDevice *device);
+int  ata_detect(Dimon64BlockDevice *device);
+void ata_enable_irq(void);
 
 #endif

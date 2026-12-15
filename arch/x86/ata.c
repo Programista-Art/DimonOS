@@ -285,3 +285,9 @@ int ata_detect(Dimon64BlockDevice *device) {
 
     return DISK_ERR_NONE;
 }
+
+void ata_enable_irq(void) {
+    /* Clear nIEN so primary IDE commands assert ISA IRQ 14 through the IOAPIC. */
+    outb(ATA_PRIMARY_CTRL, 0x00u);
+    ata_delay_400ns();
+}
