@@ -3,6 +3,7 @@
 
 import argparse
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -163,6 +164,17 @@ def main():
     assert "vbe.mod' not found" not in text, f"Unexpected BIOS vbe.mod error under UEFI:\n{text}"
     assert "vga.mod' not found" not in text, f"Unexpected BIOS vga.mod error under UEFI:\n{text}"
     assert "[DimonOS] Long mode trampoline verified: EFER=0xD00 (LMA=1, NXE=1)" in text, text
+    reloc_m = re.search(
+        r"\[DimonOS\] Relocatable load base: "
+        r"phys=0x([0-9A-Fa-f]+) \(link=0x([0-9A-Fa-f]+), delta=0x([0-9A-Fa-f]+), mb2_tag21=0x([0-9A-Fa-f]+)\)",
+        text,
+    )
+    assert reloc_m, f"Missing relocatable load base marker in UEFI COM1 output:\n{text}"
+    reloc_phys = int(reloc_m.group(1), 16)
+    reloc_link = int(reloc_m.group(2), 16)
+    reloc_delta = int(reloc_m.group(3), 16)
+    reloc_tag21 = int(reloc_m.group(4), 16)
+    assert reloc_delta != 0 and reloc_phys == reloc_tag21 and reloc_phys == reloc_link + reloc_delta, text
     assert "[PMM] Kernel phys" in text and "verified in usable RAM" in text, text
     assert "[VMM] 4-level paging + W^X active" in text, text
     assert "HHDM(ktext)" in text and "R--  (P=1 W=0 NX=1)" in text, text
