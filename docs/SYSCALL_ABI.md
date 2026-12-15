@@ -1,8 +1,9 @@
 # Dimon OS System Call ABI (x86_64)
 
-- **ABI Version:** `1` (`DIMON_SYSCALL_ABI_VERSION = 1`)
+- **ABI Version:** `2` (`DIMON_SYSCALL_ABI_VERSION = 2`)
 - **Architecture:** `x86_64` (Ring 3 -> Ring 0 via `syscall` / `sysretq`)
 - **Shared Header:** `arch/x86/syscall.h`
+- **Compatibility:** ABI v2 is strictly additive over ABI v1; syscall numbers `0..5` and all v1 semantics are unchanged.
 
 ---
 
@@ -33,28 +34,32 @@ Errors are returned in `rax` as negative 64-bit integers (`-ERRNO`):
 
 | Name | Value | Meaning |
 |---|---:|---|
-| `DIMON_EPERM` | `1` (`-1`) | Operation not permitted |
-| `DIMON_ENOMEM` | `12` (`-12`) | Out of physical memory or user virtual address space |
-| `DIMON_EACCES` | `13` (`-13`) | Permission denied (e.g., W^X `PROT_WRITE | PROT_EXEC` rejected) |
+| `DIMON_EPERM` | `1` (`-1`) | Operation not permitted (e.g., `require_smep_smap=1` without hardware SMEP/SMAP) |
+| `DIMON_ENOENT` | `2` (`-2`) | File or executable path does not exist |
+| `DIMON_ENOEXEC` | `8` (`-8`) | Invalid, malformed, or unsupported ELF64 executable format |
+| `DIMON_ENOMEM` | `12` (`-12`) | Out of physical memory, per-process page budget exceeded, or user VA exhausted |
+| `DIMON_EACCES` | `13` (`-13`) | Permission denied (W^X `PROT_WRITE | PROT_EXEC`, executable stack, non-writable relocation target, or path is a directory) |
 | `DIMON_EFAULT` | `14` (`-14`) | Bad user pointer, out-of-range pointer, or page fault during user copy |
 | `DIMON_EEXIST` | `17` (`-17`) | Requested fixed address range overlaps an existing mapping |
-| `DIMON_EINVAL` | `22` (`-22`) | Invalid argument (alignment, zero/excessive size, overflow, invalid flags, unmapped range) |
+| `DIMON_EINVAL` | `22` (`-22`) | Invalid argument (alignment, zero/excessive size, overflow, invalid flags, unmapped range, bad path, out-of-range segment) |
+| `DIMON_ENAMETOOLONG` | `36` (`-36`) | Path string exceeds `DIMON_SPAWN_PATH_MAX` (`128` bytes including NUL terminator) |
 | `DIMON_ENOSYS` | `38` (`-38`) | Unknown or unimplemented syscall number |
 
 ---
 
-## 3. Fixed Syscall Table (ABI v1)
+## 3. Fixed Syscall Table (ABI v2)
 
-| # | Constant | Signature | Summary |
-|---:|---|---|---|
-| `0` | `DIMON_SYS_EXIT` | `void exit(int64_t code)` | Terminate the calling user process |
-| `1` | `DIMON_SYS_DEBUG_WRITE` | `int64_t debug_write(const char *buf, size_t len)` | Write UTF-8/ASCII debug text to COM1 |
-| `2` | `DIMON_SYS_YIELD` | `int64_t yield(void)` | Voluntarily yield the remainder of the time slice |
-| `3` | `DIMON_SYS_GET_PID` | `int64_t get_pid(void)` | Return the calling process's PID |
-| `4` | `DIMON_SYS_MEM_MAP_ANON` | `int64_t mem_map_anon(uint64_t addr_hint, size_t len, uint64_t prot)` | Map zero-filled anonymous pages |
-| `5` | `DIMON_SYS_MEM_UNMAP` | `int64_t mem_unmap(uint64_t addr, size_t len)` | Unmap and free anonymous pages |
+| # | ABI | Constant | Signature | Summary |
+|---:|---:|---|---|---|
+| `0` | v1 | `DIMON_SYS_EXIT` | `void exit(int64_t code)` | Terminate the calling user process |
+| `1` | v1 | `DIMON_SYS_DEBUG_WRITE` | `int64_t debug_write(const char *buf, size_t len)` | Write UTF-8/ASCII debug text to COM1 |
+| `2` | v1 | `DIMON_SYS_YIELD` | `int64_t yield(void)` | Voluntarily yield the remainder of the time slice |
+| `3` | v1 | `DIMON_SYS_GET_PID` | `int64_t get_pid(void)` | Return the calling process's PID |
+| `4` | v1 | `DIMON_SYS_MEM_MAP_ANON` | `int64_t mem_map_anon(uint64_t addr_hint, size_t len, uint64_t prot)` | Map zero-filled anonymous pages |
+| `5` | v1 | `DIMON_SYS_MEM_UNMAP` | `int64_t mem_unmap(uint64_t addr, size_t len)` | Unmap and free anonymous pages |
+| `6` | v2 | `DIMON_SYS_SPAWN` | `int64_t spawn(const char *path)` | Load and start a static PIE / static ELF64 program from the filesystem |
 
-Any syscall number `>= 6` returns `-DIMON_ENOSYS` (`-38`).
+Any syscall number `>= 7` returns `-DIMON_ENOSYS` (`-38`).
 
 ---
 
@@ -104,3 +109,16 @@ Any syscall number `>= 6` returns `-DIMON_ENOSYS` (`-38`).
   - Range must lie strictly inside `[USER_MMAP_BASE, USER_MMAP_END)` (preventing a process from unmapping kernel addresses or reserved code/stack ranges through this syscall): returns `-DIMON_EINVAL`.
   - Every page in `[addr, addr + len)` must currently be mapped and `PTE_OWNED`; if any page in the range is unmapped or non-owned, no page is modified and `-DIMON_EINVAL` is returned.
 - **Return:** `0` on success, or negative errno.
+
+### `6` — `DIMON_SYS_SPAWN(const char *path)` *(ABI v2)*
+- Loads a static PIE (`ET_DYN`) or static (`ET_EXEC`) x86_64 ELF64 program from the mounted FAT16 filesystem into a new isolated user address space with W^X segment permissions, a guarded 16 KiB SysV stack (`argc=1`, `argv[0]=path`, `auxv`), and schedules it as a new Ring 3 process.
+- **Hostile Path Validation:**
+  - `path` is copied safely into a kernel buffer up to `DIMON_SPAWN_PATH_MAX = 128` bytes using page-bounded `copy_from_user()` chunks so a short string near an unmapped page boundary never spuriously faults, while an invalid/unmapped/kernel pointer returns `-DIMON_EFAULT`.
+  - Missing NUL terminator within `128` bytes: returns `-DIMON_ENAMETOOLONG`.
+  - Empty string, relative path (not starting with `'/'`), non-printable ASCII characters (`< 0x20` or `>= 0x7F`), or `".."` path components: returns `-DIMON_EINVAL`.
+- **Filesystem & ELF64 Validation:**
+  - Missing path or unmounted filesystem: returns `-DIMON_ENOENT`.
+  - Path refers to a directory: returns `-DIMON_EACCES`.
+  - Full hostile ELF64 header, program header, W^X, `PT_GNU_STACK`, `PT_INTERP`, `PT_DYNAMIC` / `R_X86_64_RELATIVE`, entry point, and per-process page-budget validation (see `docs/PHASE1C_ELF_LOADER_DESIGN.md`); failures return `-DIMON_ENOEXEC`, `-DIMON_EACCES`, `-DIMON_EINVAL`, or `-DIMON_ENOMEM` with zero leaked physical frames.
+  - When `require_smep_smap=1` (or `-DDIMON_REQUIRE_SMEP_SMAP`) is active on a CPU lacking SMEP or SMAP: returns `-DIMON_EPERM`.
+- **Return:** Positive child process identifier (`pid >= 1`) on success, or negative errno.
