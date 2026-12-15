@@ -101,7 +101,16 @@ _Static_assert(sizeof(Elf64_Phdr) == 56, "Elf64_Phdr must be 56 bytes");
 _Static_assert(sizeof(Elf64_Dyn)  == 16, "Elf64_Dyn must be 16 bytes");
 _Static_assert(sizeof(Elf64_Rela) == 24, "Elf64_Rela must be 24 bytes");
 
-/* Compact validated PT_LOAD descriptor (24 bytes; 16 entries = 384 bytes). */
+/* Compact validated PT_LOAD descriptor (24 bytes; 16 entries = 384 bytes).
+ * Narrowing p_offset/p_filesz/p_memsz from uint64_t to uint32_t is lossless
+ * because elf64_parse_validate() bounds p_offset and p_filesz by
+ * ELF_MAX_FILE_SIZE (256 KiB) and p_memsz by ELF_MAX_IMAGE_PAGES * PAGE_SIZE
+ * (1 MiB) before storing them here. */
+_Static_assert((uint64_t)ELF_MAX_FILE_SIZE <= UINT32_MAX,
+               "ElfLoadSeg uint32_t p_offset/p_filesz require ELF_MAX_FILE_SIZE <= UINT32_MAX");
+_Static_assert(ELF_MAX_IMAGE_PAGES * PAGE_SIZE <= UINT32_MAX,
+               "ElfLoadSeg uint32_t p_memsz requires ELF_MAX_IMAGE_PAGES * PAGE_SIZE <= UINT32_MAX");
+
 typedef struct {
     uint64_t p_vaddr;
     uint32_t p_offset;

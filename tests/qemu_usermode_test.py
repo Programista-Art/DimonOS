@@ -147,13 +147,18 @@ def verify_usermode_log(text, label):
         r"\[USER\] Process pid=\d+ \(MEMHOG\.ELF\) exited \(code=0\)",
         r"\[USER\] Deferred kill queued for pid=\d+ \(KILLVIC\.ELF, in_syscall=1\)",
         r"\[USER\] Process pid=\d+ \(KILLVIC\.ELF\) terminated on syscall exit \(deferred kill, code=-9\)",
+        r"\[USER\] Process pid=\d+ \(CTF\.ELF\) killed by exception 1 \(Debug \(#DB\)\)",
+        # QEMU >= 9 / KVM / real CPUs deliver #DB (1) for icebp (0xF1); QEMU 8.2 TCG raises #UD (6).
+        r"\[USER\] Process pid=\d+ \(CICEBP\.ELF\) killed by exception (1 \(Debug \(#DB\)\)|6 \(Invalid Opcode \(#UD\)\))",
+        r"\[USER\] Process pid=\d+ \(CINT3\.ELF\) killed by exception 3 \(Breakpoint \(#BP\)\)",
+        r"\[USER\] Process pid=\d+ \(COF\.ELF\) killed by exception 4 \(Overflow \(#OF\)\)",
     ]
     for pat in expected_kills:
         assert re.search(pat, text), f"[{label}] missing expected log {pat!r}:\n{text}"
-    # WORKERA.ELF runs 3 times (Batch 1, Batch 3 survivor, Batch 5 sibling) and WORKERB.ELF twice (Batch 1, Batch 4 survivor).
+    # WORKERA.ELF runs 4 times (Batch 1, Batch 3, Batch 5, Batch 7 survivors) and WORKERB.ELF twice (Batch 1, Batch 4).
     wa_exits = re.findall(r"\[USER\] Process pid=\d+ \(WORKERA\.ELF\) exited \(code=0\)", text)
     wb_exits = re.findall(r"\[USER\] Process pid=\d+ \(WORKERB\.ELF\) exited \(code=0\)", text)
-    assert len(wa_exits) >= 3, f"[{label}] expected >=3 WORKERA.ELF clean exits, got {len(wa_exits)}:\n{text}"
+    assert len(wa_exits) >= 4, f"[{label}] expected >=4 WORKERA.ELF clean exits, got {len(wa_exits)}:\n{text}"
     assert len(wb_exits) >= 2, f"[{label}] expected >=2 WORKERB.ELF clean exits, got {len(wb_exits)}:\n{text}"
 
     # Exact zero physical frame leak + verified CVE-2012-0217 iretq fallback path.
@@ -244,7 +249,7 @@ def run_usermode_suite(root, kernel_elf, grub_cfg, base_out, name, cpu_arg, expe
         assert "[DimonOS] CPU protections: SMEP=OFF SMAP=OFF" in text, text
 
     verify_usermode_log(text, name)
-    print(f"PASS usermode {name} (-cpu {cpu_arg}: concurrent, 30 neg syscalls, 7 crashers, mem_hog cap, deferred kill, 0 leaks)")
+    print(f"PASS usermode {name} (-cpu {cpu_arg}: concurrent, 30 neg syscalls, 11 crashers, mem_hog cap, deferred kill, 0 leaks)")
 
 
 def run_strict_smep_test(root, kernel_elf, grub_cfg, base_out):
@@ -444,7 +449,7 @@ def run_nmi_test(root, kernel_elf, grub_cfg, base_out):
     assert "IST3=#DB" in text and "IST4=#MC" in text, text
     assert "guard(IST3)" in text and "(UNMAPPED)" in text, text
     assert "guard(IST4)" in text and "(UNMAPPED)" in text, text
-    assert "[NMI] Received NMI #" in text and "; resuming." in text, text
+    assert "[NMI] Received NMI #" in text and "deferred log (resumed)." in text, text
     assert "[TEST] nmi_copy PASS" in text, text
     assert "[TEST] nmi_user_done" in text, text
     assert re.search(r"\[USER\] Process pid=\d+ \(NMISPIN\.ELF\) exited \(code=0\)", text), text

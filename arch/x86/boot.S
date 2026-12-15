@@ -747,6 +747,28 @@ EX_TABLE_ENTRY .Lsyscall_iretq, .Lsyscall_iretq_fault
 .extern default_isr_c_handler
 .extern exception_c_handler
 .extern user_check_pending_kill_on_iret
+.extern user_kill_exception_c_locked
+
+# Switch off any IST stack (e.g. IST3 on Ring 3 #DB) onto the thread's own
+# private 16-byte aligned kernel stack before logging and terminating the process.
+.global user_kill_on_kstack
+.type user_kill_on_kstack, @function
+user_kill_on_kstack:
+    # rdi = thread kstack_top (16-byte aligned)
+    # rsi = vector, rdx = err_code, rcx = rip, r8 = cr2
+    cli
+    movq %rdi, %rsp
+    xorq %rbp, %rbp
+    movq %rsi, %rdi
+    movq %rdx, %rsi
+    movq %rcx, %rdx
+    movq %r8,  %rcx
+    cld
+    call user_kill_exception_c_locked
+9:
+    cli
+    hlt
+    jmp 9b
 
 .macro PUSH_ALL_GPRS
     pushq %rax

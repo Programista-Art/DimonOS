@@ -1090,11 +1090,15 @@ static void idt_init(void) {
 
     for (int i = 0; i < 32; i++) {
         uint8_t ist = 0;
+        uint8_t flags = 0x8E;
         if (i == 8) ist = 1;       /* #DF -> IST1 */
         else if (i == 2) ist = 2;  /* NMI -> IST2 */
         else if (i == 1) ist = 3;  /* #DB -> IST3 */
         else if (i == 18) ist = 4; /* #MC -> IST4 */
-        idt_set_gate(i, isr_stub_table[i], 0x08, ist, 0x8E);
+        /* Allow Ring 3 int3 (#BP) and overflow trap (int $4 / #OF) to deliver
+         * their native vectors rather than #GP; all other gates stay DPL=0. */
+        if (i == 3 || i == 4) flags = 0xEE;
+        idt_set_gate(i, isr_stub_table[i], 0x08, ist, flags);
     }
     for (int i = 32; i < 40; i++) {
         idt_set_gate(i, (uintptr_t)default_pic_master_stub, 0x08, 0, 0x8E);
@@ -1133,20 +1137,38 @@ void default_isr_c_handler(void) {
 void thread_tick(void);   /* defined below */
 static const char *thread_current_name(void);
 static int thread_current_pid(void);
+static uint64_t thread_current_kstack_top(void);
 static void user_kill_current_locked(int64_t exit_code) __attribute__((noreturn));
 static int thread_current_is_user(void);
+extern void user_kill_on_kstack(uint64_t kstack_top, uint64_t vector,
+                                uint64_t err_code, uint64_t rip, uint64_t cr2) __attribute__((noreturn));
 
 static volatile uint64_t g_nmi_count = 0;
+static volatile uint64_t g_nmi_logged = 0;
+static volatile uint64_t g_nmi_last_rip = 0;
+static volatile uint64_t g_nmi_last_cs = 0;
+
+/* Deferred NMI logger — always called outside NMI context (never touches UART in NMI). */
+static void nmi_flush_log(void) {
+    uint64_t count = __atomic_load_n(&g_nmi_count, __ATOMIC_ACQUIRE);
+    if (count == g_nmi_logged) return;
+    uintptr_t flags = irq_save();
+    count = __atomic_load_n(&g_nmi_count, __ATOMIC_ACQUIRE);
+    if (count != g_nmi_logged) {
+        uint64_t rip = g_nmi_last_rip;
+        uint64_t cs  = g_nmi_last_cs;
+        g_nmi_logged = count;
+        irq_restore(flags);
+        serial_printf("[NMI] Received NMI #%llu (CPL=%u RIP=0x%llX CS=0x%llX); deferred log (resumed).\n",
+                      (unsigned long long)count, (unsigned)(cs & 3ULL),
+                      (unsigned long long)rip, (unsigned long long)cs);
+        return;
+    }
+    irq_restore(flags);
+}
 
 static int is_fixup_vector(uint64_t vec) {
     return (vec == 14ULL /* #PF */ || vec == 13ULL /* #GP */ || vec == 12ULL /* #SS */);
-}
-
-static int is_user_kill_vector(uint64_t vec) {
-    return (vec == 0ULL  /* #DE */ || vec == 6ULL  /* #UD */ ||
-            vec == 12ULL /* #SS */ || vec == 13ULL /* #GP */ ||
-            vec == 14ULL /* #PF */ || vec == 17ULL /* #AC */ ||
-            vec == 19ULL /* #XM */);
 }
 
 static uint64_t ex_table_lookup(uint64_t fault_rip) {
@@ -1160,13 +1182,13 @@ static uint64_t ex_table_lookup(uint64_t fault_rip) {
  * access %gs directly (IST handlers like NMI/#DB/#MC/#DF may preempt Ring 0
  * around syscall/sysret swapgs). */
 void exception_c_handler(struct isr_frame *f) {
-    /* NMI (vector 2) is an asynchronous kernel event: never trigger a fixup,
-     * never kill a user process, and never panic — log and resume cleanly. */
+    /* NMI (vector 2) is an asynchronous kernel event: never log or touch UART/locks
+     * in NMI context, never trigger a fixup, never kill a user process, and never panic.
+     * Only record a snapshot, increment the counter, and resume cleanly. */
     if (f->vector == 2ULL) {
-        uint64_t n = ++g_nmi_count;
-        serial_printf("[NMI] Received NMI #%llu (CPL=%u RIP=0x%llX CS=0x%llX); resuming.\n",
-                      (unsigned long long)n, (unsigned)(f->cs & 3ULL),
-                      (unsigned long long)f->rip, (unsigned long long)f->cs);
+        g_nmi_last_rip = f->rip;
+        g_nmi_last_cs  = f->cs;
+        __atomic_add_fetch(&g_nmi_count, 1ULL, __ATOMIC_RELEASE);
         return;
     }
 
@@ -1182,19 +1204,18 @@ void exception_c_handler(struct isr_frame *f) {
             }
         }
 
-        /* Ring 3 fault containment: kill only for user-caused faults. */
-        if ((f->cs & 3ULL) == 3ULL && thread_current_is_user() && is_user_kill_vector(f->vector)) {
+        /* Ring 3 fault containment: kill the user process on EVERY vector except NMI,
+         * #DF, and #MC (including #DB, #BP, #OF, #NM, #MF, and reserved vectors).
+         * Always switch off any IST stack (e.g. IST3 on #DB) onto the thread's own
+         * private kernel stack before logging and terminating the process. */
+        if ((f->cs & 3ULL) == 3ULL && thread_current_is_user()) {
             cli();
             uint64_t cr2 = 0;
             __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
-            const char *name = (f->vector < 32) ? g_exc_names[f->vector] : "Unknown Exception";
-            serial_printf("[USER] Process pid=%d (%s) killed by exception %llu (%s) Err=0x%llX RIP=0x%llX CR2=0x%llX\n",
-                          thread_current_pid(), thread_current_name(),
-                          (unsigned long long)f->vector, name,
-                          (unsigned long long)f->err_code,
-                          (unsigned long long)f->rip,
-                          (unsigned long long)cr2);
-            user_kill_current_locked(-(int64_t)f->vector);
+            uint64_t kstack = thread_current_kstack_top();
+            if (kstack != 0) {
+                user_kill_on_kstack(kstack, f->vector, f->err_code, f->rip, cr2);
+            }
         }
     }
 
@@ -1346,6 +1367,34 @@ static int thread_current_pid(void) {
 
 static int thread_current_is_user(void) {
     return (g_current && g_current->is_user) ? 1 : 0;
+}
+
+static uint64_t thread_current_kstack_top(void) {
+    return g_current ? g_current->kstack_top : 0ULL;
+}
+
+/* Entered on the faulting thread's own private kernel stack via user_kill_on_kstack()
+ * so IST stacks (e.g. IST3 on Ring 3 #DB) are vacated before logging or scheduling. */
+void user_kill_exception_c_locked(uint64_t vector, uint64_t err_code, uint64_t rip, uint64_t cr2) {
+    uintptr_t cur_rsp = 0;
+    __asm__ volatile("mov %%rsp, %0" : "=r"(cur_rsp));
+    uintptr_t ktop = (uintptr_t)thread_current_kstack_top();
+    if (!ktop || cur_rsp > ktop || cur_rsp < ktop - TH_STACK_BYTES) {
+        serial_puts("[PANIC] user_kill_exception_c_locked not running on thread kernel stack!\nSystem halted.\n");
+        for (;;) { cli(); hlt(); }
+    }
+    if (vector == 1ULL) {
+        uint64_t zero = 0;
+        __asm__ volatile("mov %0, %%dr6" : : "r"(zero));
+    }
+    const char *name = (vector < 32) ? g_exc_names[vector] : "Unknown Exception";
+    serial_printf("[USER] Process pid=%d (%s) killed by exception %llu (%s) Err=0x%llX RIP=0x%llX CR2=0x%llX\n",
+                  thread_current_pid(), thread_current_name(),
+                  (unsigned long long)vector, name,
+                  (unsigned long long)err_code,
+                  (unsigned long long)rip,
+                  (unsigned long long)cr2);
+    user_kill_current_locked(-(int64_t)vector);
 }
 
 static void reap_zombies_locked(void) {
@@ -1583,6 +1632,7 @@ void thread_tick(void) {
 
 /* Cooperative yield (used by workers and the idle loop). */
 void thread_yield(void) {
+    nmi_flush_log();
     uintptr_t flags = irq_save();
     if (!g_current) {
         irq_restore(flags);
@@ -2506,6 +2556,7 @@ static int s_cursor_prev_x = -1;
 static int s_cursor_prev_y = -1;
 
 static void on_baremetal_gui_poll(void *userdata) {
+    nmi_flush_log();
     VM *vm = (VM *)userdata;
     if (!vm) return;
 
@@ -3196,6 +3247,17 @@ static void selftest_usermode(void) {
     }
     selftest_wait_users("timeout waiting for deferred kill of KILLVIC.ELF");
 
+    /* Batch 7: Additional Ring 3 exception vectors (#DB TF single-step on IST3,
+     * #DB icebp on IST3, #BP int3, #OF overflow trap) with healthy sibling WORKERA.ELF. */
+    if (process_spawn_elf_fs("/BIN/WORKERA.ELF") <= 0 ||
+        process_spawn_elf_fs("/BIN/CTF.ELF") <= 0 ||
+        process_spawn_elf_fs("/BIN/CICEBP.ELF") <= 0 ||
+        process_spawn_elf_fs("/BIN/CINT3.ELF") <= 0 ||
+        process_spawn_elf_fs("/BIN/COF.ELF") <= 0) {
+        selftest_fail("usermode", "failed to spawn batch 7 debug/trap crashers");
+    }
+    selftest_wait_users("timeout waiting for batch 7 crashers + WORKERA.ELF");
+
     /* Ensure final reap and verify exact 0 physical frame leaks across all user processes. */
     if (selftest_user_count() != 0) selftest_fail("usermode", "user processes still active");
     if (pmm_free_frames() != free_before) {
@@ -3462,6 +3524,7 @@ static void selftest_nmi(void) {
         }
         iters++;
     }
+    nmi_flush_log();
     {
         uintptr_t fl = irq_save();
         g_current->as = vmm_kernel_as();
@@ -3498,6 +3561,7 @@ static void selftest_nmi(void) {
         if (selftest_user_count() == 0) selftest_fail("nmi", "nmi_spin exited/died before NMI arrived");
         thread_yield();
     }
+    nmi_flush_log();
     *flag_hh = 1ULL;
     selftest_wait_users("timeout waiting for nmi_spin to exit after NMI");
     if (pmm_free_frames() != free_before) {

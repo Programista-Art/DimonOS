@@ -139,6 +139,10 @@ REG_USER_ELFS = \
 	$(REG_BUILD)/user/CPRIV.ELF \
 	$(REG_BUILD)/user/CUD2.ELF \
 	$(REG_BUILD)/user/CDIV0.ELF \
+	$(REG_BUILD)/user/CTF.ELF \
+	$(REG_BUILD)/user/CICEBP.ELF \
+	$(REG_BUILD)/user/CINT3.ELF \
+	$(REG_BUILD)/user/COF.ELF \
 	$(REG_BUILD)/user/NMISPIN.ELF \
 	$(REG_BUILD)/user/MEMHOG.ELF \
 	$(REG_BUILD)/user/KILLVIC.ELF \
@@ -195,6 +199,22 @@ $(REG_BUILD)/user/CUD2.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(
 $(REG_BUILD)/user/CDIV0.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
 	$(APP_CC) $(USER_CFLAGS) -DCRASH_MODE=6 -c user/crasher.c -o $(REG_BUILD)/user/crash_div0.o
 	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/crash_div0.o
+
+$(REG_BUILD)/user/CTF.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -DCRASH_MODE=7 -c user/crasher.c -o $(REG_BUILD)/user/crash_tf.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/crash_tf.o
+
+$(REG_BUILD)/user/CICEBP.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -DCRASH_MODE=8 -c user/crasher.c -o $(REG_BUILD)/user/crash_icebp.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/crash_icebp.o
+
+$(REG_BUILD)/user/CINT3.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -DCRASH_MODE=9 -c user/crasher.c -o $(REG_BUILD)/user/crash_int3.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/crash_int3.o
+
+$(REG_BUILD)/user/COF.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -DCRASH_MODE=10 -c user/crasher.c -o $(REG_BUILD)/user/crash_of.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/crash_of.o
 
 $(REG_BUILD)/user/NMISPIN.ELF: user/nmi_spin.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
 	$(APP_CC) $(USER_CFLAGS) -c user/nmi_spin.c -o $(REG_BUILD)/user/nmi_spin.o

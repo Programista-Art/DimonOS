@@ -6,6 +6,10 @@
 #define CRASH_PRIV       4
 #define CRASH_UD2        5
 #define CRASH_DIV0       6
+#define CRASH_TF         7
+#define CRASH_ICEBP      8
+#define CRASH_INT3       9
+#define CRASH_OF         10
 
 #ifndef CRASH_MODE
 #define CRASH_MODE CRASH_NULL
@@ -31,6 +35,30 @@ int main(void) {
     volatile uint64_t b = 0ULL;
     volatile uint64_t c = a / b;
     (void)c;
+#elif CRASH_MODE == CRASH_TF
+    __asm__ volatile(
+        "pushfq\n\t"
+        "orq $0x100, (%%rsp)\n\t"
+        "popfq\n\t"
+        "nop\n\t"
+        "nop\n\t"
+        ::: "memory"
+    );
+#elif CRASH_MODE == CRASH_ICEBP
+    __asm__ volatile(".byte 0xF1");
+#elif CRASH_MODE == CRASH_INT3
+    __asm__ volatile("int3");
+#elif CRASH_MODE == CRASH_OF
+    int64_t x = 0x7FFFFFFFFFFFFFFFLL;
+    __asm__ volatile(
+        "addq $1, %0\n\t"
+        "jno 1f\n\t"
+        "int $4\n\t"
+        "1:\n\t"
+        : "+r"(x)
+        :
+        : "cc"
+    );
 #else
 #error "Unknown CRASH_MODE"
 #endif

@@ -143,12 +143,12 @@ All newly allocated user physical frames are zero-filled through HHDM before map
 
 In `exception_c_handler(struct isr_frame *f)`:
 
-1. **NMI (`vector == 2`, `IST2`):** Asynchronous kernel event — never triggers `.ex_table`, never kills a user process, and never panics. Increments `g_nmi_count`, logs `[NMI] Received NMI ...; resuming.` on COM1, and returns via `iretq`.
-2. **Fatal kernel-only vectors (`#DF = 8` on `IST1`, `#MC = 18` on `IST4`):** Always bypass `.ex_table` and user-kill, proceeding directly to kernel panic. `#DB = 1` also runs on its own guarded `IST3` stack.
+1. **NMI (`vector == 2`, `IST2`):** Asynchronous kernel event — never triggers `.ex_table`, never kills a user process, never touches UART/locks, and never panics. Records `(RIP, CS)` snapshot, atomically increments `g_nmi_count`, and returns immediately via `iretq`; COM1 logging (`[NMI] Received NMI ...; deferred log (resumed).`) is deferred to normal kernel context (`nmi_flush_log()`).
+2. **Fatal kernel-only vectors (`#DF = 8` on `IST1`, `#MC = 18` on `IST4`):** Always bypass `.ex_table` and user-kill, proceeding directly to kernel panic. `#DB = 1` runs on its own guarded `IST3` stack, and `#BP = 3` / `#OF = 4` use `DPL=3` interrupt gates (`0xEE`) so user-mode `int3` and overflow (`int $4`) traps deliver their native vectors while all other gates stay `DPL=0` (`0x8E`).
 3. **Ring 0 fixup check (`(f->cs & 3) == 0` and vector in `{#PF=14, #GP=13, #SS=12}`):** If `f->rip` is in `[_ex_table_start, _ex_table_end)`, clear `AC` in `f->rflags`, redirect `f->rip` to the fixup handler, and return.
-4. **Ring 3 user-fault whitelist (`(f->cs & 3) == 3` and vector in `{#DE=0, #UD=6, #SS=12, #GP=13, #PF=14, #AC=17, #XM=19}`):** Never panic the kernel. Log:
+4. **Ring 3 catch-all fault containment (`(f->cs & 3) == 3`, every vector except NMI, `#DF`, and `#MC`):** Never panic the kernel for any user-originated exception (including `#DB`, `#BP`, `#OF`, `#NM`, `#MF`, `#DE`, `#UD`, `#SS`, `#GP`, `#PF`, `#AC`, `#XM`, and reserved vectors). Immediately switch off any IST stack (e.g., `IST3` on `#DB`) onto the thread's own private kernel stack (`user_kill_on_kstack()`), clear `DR6` on `#DB`, log:
    `[USER] Process pid=<id> (<name>) killed by exception <vec> (<name>) Err=0x<err> RIP=0x<rip> CR2=0x<cr2>`
-   Mark the process `TH_ZOMBIE`, switch `CR3` back to `vmm_kernel_as()`, and call `schedule_locked()` so the desktop and all other processes keep running uninterrupted. Reaping destroys the process's `VmmAddressSpace` and frees its kernel stack with zero frame leaks.
+   mark the process `TH_ZOMBIE`, switch `CR3` back to `vmm_kernel_as()`, and call `schedule_locked()` so the desktop and all other processes keep running uninterrupted. Reaping destroys the process's `VmmAddressSpace` and frees its kernel stack with zero frame leaks.
 5. **Unrecoverable Ring 0 fault:** Print full COM1 + framebuffer panic dump and halt (unchanged from Phase 0; SMEP/SMAP violations triggered by kernel code still panic here as expected).
 
 ---
