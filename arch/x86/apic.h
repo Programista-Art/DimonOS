@@ -59,11 +59,12 @@ void     apic_delay_us(uint64_t us);
  * SVR enabled, TPR=0, timer/error/perf/thermal/LINT0 masked, LINT1 NMI per MADT). */
 int      apic_init_ap(const AcpiInfo *acpi, uint32_t acpi_uid, uint32_t *out_apic_id);
 
-/* Intel MP INIT-SIPI-SIPI and Fixed IPI delivery (xAPIC MMIO and x2APIC MSR). */
+/* Intel MP INIT-SIPI-SIPI, Fixed IPI, and directed NMI IPI delivery (xAPIC & x2APIC).
+ * Broadcast shorthands (All Excluding Self) are intentionally never used (S0.2). */
 int      apic_send_init_ipi(uint32_t apic_id);
 int      apic_send_sipi(uint32_t apic_id, uint8_t vector);
 int      apic_send_ipi(uint32_t apic_id, uint8_t vector);
-int      apic_send_ipi_all_but_self(uint8_t vector);
+int      apic_send_nmi_ipi(uint32_t apic_id);
 
 #ifdef DIMON_SELFTEST
 #define APIC_FAULT_NONE       0

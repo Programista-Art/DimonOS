@@ -5324,8 +5324,8 @@ static void selftest_smp(void) {
             b_resched[i] = __atomic_load_n(&g_cpus[i].ipi_resched_count, __ATOMIC_ACQUIRE);
         }
         for (uint64_t r = 1ULL; r <= 4ULL; r++) {
-            if (apic_send_ipi_all_but_self(APIC_VEC_IPI_PING) != 0) {
-                selftest_fail("smp", "all-but-self PING broadcast failed");
+            if (smp_send_ipi_online_others(APIC_VEC_IPI_PING) != 0) {
+                selftest_fail("smp", "cpumask PING IPI failed");
             }
             uint32_t t0 = g_ticks_ms;
             for (;;) {
@@ -5343,9 +5343,9 @@ static void selftest_smp(void) {
             }
         }
         for (uint64_t r = 1ULL; r <= 2ULL; r++) {
-            if (apic_send_ipi_all_but_self(APIC_VEC_IPI_TLB) != 0 ||
-                apic_send_ipi_all_but_self(APIC_VEC_IPI_RESCHED) != 0) {
-                selftest_fail("smp", "all-but-self reserved IPI broadcast failed");
+            if (smp_send_ipi_online_others(APIC_VEC_IPI_TLB) != 0 ||
+                smp_send_ipi_online_others(APIC_VEC_IPI_RESCHED) != 0) {
+                selftest_fail("smp", "cpumask reserved IPI failed");
             }
             uint32_t t0 = g_ticks_ms;
             for (;;) {
@@ -5632,6 +5632,11 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
         serial_printf("[DimonOS] Hardware initialized (%s + IOAPIC, IDT, LAPIC Timer 1000Hz [%s], PS/2 Kbd, PS/2 Mouse 800x600).\n",
                       apic_is_x2apic() ? "x2APIC" : "xAPIC",
                       apic_timer_calib_source());
+#ifdef DIMON_SELFTEST
+        if (cmdline_has_token("smp_fail_ap=1")) {
+            smp_set_selftest_fail_ap(1);
+        }
+#endif
         smp_init(acpi_get_info());
     } else {
         pic_unmask_legacy();

@@ -445,11 +445,52 @@ def run_smp_nmi_case(root, kernel_elf, grub_cfg, out):
     print(f"PASS {label} (online={online} min_nmi={min_nmi} total_nmi={total_nmi} all_gs_ok=1 post_ipi=OK leak=0 desktop=OK)")
 
 
+def run_smp_fail_ap_nmi_case(root, kernel_elf, grub_cfg, out):
+    """S0.1: Force AP 1 to fail parity -> parked via INIT -> deliver HMP NMI to all CPUs."""
+    label = "smp_fail_ap_parked_nmi"
+    iso = make_test_iso(kernel_elf, grub_cfg, out / "iso_build", "smp_fail_ap=1 test=smp_nmi")
+    proc, log_f, serial, monitor, qemu_log = launch_qemu(
+        root, iso, out, machine="q35", cpu="qemu64,+smep,+smap", smp="4",
+        ovmf=False, wait_marker="[TEST] smp_nmi_ready online=3",
+    )
+    hmp = HMP(monitor)
+    try:
+        time.sleep(0.15)
+        hmp.cmd("nmi")
+        time.sleep(0.20)
+        hmp.cmd("nmi")
+        wait_for(
+            lambda: "Starting native C desktop" in serial.read_text(errors="replace"),
+            30,
+            f"[{label}] desktop start after NMI with parked failed AP",
+        )
+        verify_desktop_responsive(hmp, out, label)
+    except Exception:
+        hmp.close()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+        log_f.close()
+        raise
+
+    serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
+    assert "selftest injected parity failure (S0.1)" in serial_text, serial_text
+    assert "parked via INIT, marked FAILED" in serial_text, serial_text
+    assert "online=3/4" in serial_text and "failed=1" in serial_text, serial_text
+    m = SMP_NMI_RE.search(serial_text)
+    assert m, f"[{label}] Missing [TEST] smp_nmi PASS marker:\n{serial_text}"
+    online = int(m.group(1))
+    min_nmi = int(m.group(2))
+    total_nmi = int(m.group(3))
+    assert online == 3 and min_nmi >= 1 and total_nmi >= 3, (online, min_nmi, total_nmi)
+    print(f"PASS {label} (failed_ap1_parked_via_INIT=OK online={online}/4 min_nmi={min_nmi} total_nmi={total_nmi} no_triple_fault=OK desktop=OK)")
+
+
 def run_release_smp_checks(root, grub_cfg, out):
     rel_elf = root / "dimon-kernel.elf"
     assert rel_elf.exists(), f"missing release kernel {rel_elf}"
     nm = subprocess.run(["nm", str(rel_elf)], capture_output=True, text=True, check=True)
-    for forbidden in ("selftest_smp", "selftest_smp_nmi", "smp_test_unresponsive_ap"):
+    for forbidden in ("selftest_smp", "selftest_smp_nmi", "smp_test_unresponsive_ap", "smp_set_selftest_fail_ap"):
         assert forbidden not in nm.stdout, f"release ELF contains selftest symbol {forbidden}"
 
     for label, cmdline, expect_online in [
@@ -540,6 +581,9 @@ def main():
 
     # 5. Multi-CPU paranoid NMI stress while BSP runs Ring 3 user processes.
     run_smp_nmi_case(root, kernel_elf, grub_cfg, out_base / "smp_nmi")
+
+    # 5b. S0.1: Failed AP parity rejection -> parked via INIT -> HMP NMI to all CPUs survives cleanly.
+    run_smp_fail_ap_nmi_case(root, kernel_elf, grub_cfg, out_base / "smp_fail_ap_nmi")
 
     # 6. x2APIC SMP (-smp 4 +x2apic) on q35 BIOS and q35 OVMF.
     for ovmf in (False, True):

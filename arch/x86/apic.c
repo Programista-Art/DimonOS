@@ -781,25 +781,25 @@ static int lapic_icr_wait_idle(uint64_t timeout_us) {
     return -1;
 }
 
-static int lapic_send_icr(uint32_t dest_apic_id, uint32_t icr_lo, int is_shorthand) {
+static int lapic_send_icr(uint32_t dest_apic_id, uint32_t icr_lo) {
     if (!g_apic_active) return -1;
     if (g_lapic_x2apic) {
         /* Intel SDM Vol 3A §10.12.9: serialize memory stores before non-serializing
          * WRMSR to IA32_X2APIC_ICR (MSR 0x830). */
         __asm__ volatile("mfence\n\tlfence" : : : "memory");
-        uint64_t icr = ((uint64_t)(is_shorthand ? 0u : dest_apic_id) << 32) | (uint64_t)icr_lo;
+        uint64_t icr = ((uint64_t)dest_apic_id << 32) | (uint64_t)icr_lo;
         apic_wrmsr(apic_x2apic_msr_for_reg(LAPIC_REG_ICR_LO), icr);
         return 0;
     }
     if (!g_lapic_mmio) return -1;
-    if (!is_shorthand && dest_apic_id > 255u) return -1;
+    if (dest_apic_id > 255u) return -1;
 
     uintptr_t fl = irq_save();
     if (lapic_icr_wait_idle(50000u) != 0) {
         irq_restore(fl);
         return -1;
     }
-    g_lapic_mmio[LAPIC_REG_ICR_HI >> 2] = is_shorthand ? 0u : ((dest_apic_id & 0xFFu) << 24);
+    g_lapic_mmio[LAPIC_REG_ICR_HI >> 2] = (dest_apic_id & 0xFFu) << 24;
     g_lapic_mmio[LAPIC_REG_ICR_LO >> 2] = icr_lo;
     (void)g_lapic_mmio[LAPIC_REG_ID >> 2];
     int rc = lapic_icr_wait_idle(50000u);
@@ -809,20 +809,20 @@ static int lapic_send_icr(uint32_t dest_apic_id, uint32_t icr_lo, int is_shortha
 
 int apic_send_init_ipi(uint32_t apic_id) {
     /* Delivery Mode = INIT (5), Level = Assert (1), Trigger = Level (1). */
-    return lapic_send_icr(apic_id, 0x0000C500u, 0);
+    return lapic_send_icr(apic_id, 0x0000C500u);
 }
 
 int apic_send_sipi(uint32_t apic_id, uint8_t vector) {
     /* Delivery Mode = StartUp (6), Level = Assert (1), Trigger = Edge (0). */
-    return lapic_send_icr(apic_id, 0x00004600u | (uint32_t)vector, 0);
+    return lapic_send_icr(apic_id, 0x00004600u | (uint32_t)vector);
 }
 
 int apic_send_ipi(uint32_t apic_id, uint8_t vector) {
     /* Delivery Mode = Fixed (0), Level = Assert (1), Trigger = Edge (0). */
-    return lapic_send_icr(apic_id, 0x00004000u | (uint32_t)vector, 0);
+    return lapic_send_icr(apic_id, 0x00004000u | (uint32_t)vector);
 }
 
-int apic_send_ipi_all_but_self(uint8_t vector) {
-    /* Shorthand = All Excluding Self (3 << 18), Delivery = Fixed (0), Level = Assert. */
-    return lapic_send_icr(0u, (3u << 18) | 0x00004000u | (uint32_t)vector, 1);
+int apic_send_nmi_ipi(uint32_t apic_id) {
+    /* Delivery Mode = NMI (4), Level = Assert (1), Trigger = Edge (0). */
+    return lapic_send_icr(apic_id, 0x00004400u);
 }
