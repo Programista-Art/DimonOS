@@ -7,6 +7,8 @@
 #include "syscall.h"
 #include "elf.h"
 #include "fpu.h"
+#include "acpi.h"
+#include "apic.h"
 #include "../../dimon64.h"
 #include "../../dimonfs.h"
 #include "../../kernel_runtime.h"
@@ -334,6 +336,8 @@ void serial_printf(const char *fmt, ...) {
 #define MB2_TAG_BASIC_MEMINFO    4u
 #define MB2_TAG_MMAP             6u
 #define MB2_TAG_FRAMEBUFFER      8u
+#define MB2_TAG_ACPI_OLD         14u
+#define MB2_TAG_ACPI_NEW         15u
 #define MB2_TAG_LOAD_BASE_ADDR   21u
 
 struct mb2_info_header {
@@ -407,6 +411,10 @@ static uint32_t      g_mb2_region_count = 0;
 static uint64_t      g_mb2_phys         = 0;
 static uint32_t      g_mb2_total_size   = 0;
 static uint32_t      g_mb2_load_base    = 0;
+static uint8_t       g_mb2_acpi1_rsdp[64];
+static size_t        g_mb2_acpi1_len    = 0;
+static uint8_t       g_mb2_acpi2_rsdp[64];
+static size_t        g_mb2_acpi2_len    = 0;
 
 extern uint32_t g_boot_long_mode_ok;
 extern uint32_t g_boot_efer_lo;
@@ -481,6 +489,8 @@ static void parse_multiboot(uint32_t magic, uintptr_t mb_addr) {
     g_mb2_phys = (uint64_t)mb_addr;
     g_mb2_total_size = total_size;
     g_mb2_region_count = 0;
+    g_mb2_acpi1_len = 0;
+    g_mb2_acpi2_len = 0;
     serial_printf("[DimonOS] Multiboot2 info at %p (total_size=%u B)\n", (const void *)base, total_size);
 
     uint32_t off = sizeof(*hdr);
@@ -535,6 +545,16 @@ static void parse_multiboot(uint32_t magic, uintptr_t mb_addr) {
         } else if (tag->type == MB2_TAG_LOAD_BASE_ADDR && tag->size >= sizeof(struct mb2_tag_load_base_addr)) {
             const struct mb2_tag_load_base_addr *lb = (const struct mb2_tag_load_base_addr *)tag;
             g_mb2_load_base = lb->load_base_addr;
+        } else if (tag->type == MB2_TAG_ACPI_OLD && tag->size > sizeof(struct mb2_tag)) {
+            size_t plen = (size_t)(tag->size - sizeof(struct mb2_tag));
+            if (plen > sizeof(g_mb2_acpi1_rsdp)) plen = sizeof(g_mb2_acpi1_rsdp);
+            memcpy(g_mb2_acpi1_rsdp, (const uint8_t *)tag + sizeof(struct mb2_tag), plen);
+            g_mb2_acpi1_len = plen;
+        } else if (tag->type == MB2_TAG_ACPI_NEW && tag->size > sizeof(struct mb2_tag)) {
+            size_t plen = (size_t)(tag->size - sizeof(struct mb2_tag));
+            if (plen > sizeof(g_mb2_acpi2_rsdp)) plen = sizeof(g_mb2_acpi2_rsdp);
+            memcpy(g_mb2_acpi2_rsdp, (const uint8_t *)tag + sizeof(struct mb2_tag), plen);
+            g_mb2_acpi2_len = plen;
         } else if (tag->type == MB2_TAG_FRAMEBUFFER && tag->size >= sizeof(struct mb2_tag_framebuffer)) {
             const struct mb2_tag_framebuffer *fb = (const struct mb2_tag_framebuffer *)tag;
             if (fb->framebuffer_addr != 0) {
@@ -734,8 +754,8 @@ int64_t baremetal_rtc_unix(void) {
     return days * 86400 + (int64_t)hour * 3600 + (int64_t)min * 60 + (int64_t)sec;
 }
 
-/* --- PIC 8259 Remapping --- */
-static void pic_remap(void) {
+/* --- PIC 8259 Remapping (always masked first; legacy fallback unmasks selectively) --- */
+static void pic_remap_masked(void) {
     outb(0x20, 0x11); io_wait();
     outb(0xA0, 0x11); io_wait();
 
@@ -748,9 +768,14 @@ static void pic_remap(void) {
     outb(0x21, 0x01); io_wait();
     outb(0xA1, 0x01); io_wait();
 
-    /* Unmask IRQ0 (Timer), IRQ1 (Keyboard), IRQ2 (Cascade) on Master */
+    /* Mask all 8259 IRQs completely after remapping. */
+    outb(0x21, 0xFF); io_wait();
+    outb(0xA1, 0xFF); io_wait();
+}
+
+static void pic_unmask_legacy(void) {
+    /* Fallback only when no MADT/APIC is available: unmask IRQ0, IRQ1, IRQ2, IRQ12. */
     outb(0x21, 0xF8); io_wait();
-    /* Unmask IRQ12 (Mouse) on Slave: bit 4 = 0 -> 0xEF */
     outb(0xA1, 0xEF); io_wait();
 }
 
@@ -808,30 +833,69 @@ static uint64_t read_tsc_u64(void) {
     return ((uint64_t)hi << 32) | (uint64_t)lo;
 }
 
-uint64_t arch_random_u64(void) {
-    if (g_cpu_rdseed) {
-        for (int tries = 0; tries < 16; tries++) {
-            uint64_t val = 0;
-            uint8_t ok = 0;
-            __asm__ volatile("rdseed %0; setc %1" : "=r"(val), "=qm"(ok) : : "cc");
-            if (ok) return val;
-        }
-    }
-    if (g_cpu_rdrand) {
-        for (int tries = 0; tries < 16; tries++) {
-            uint64_t val = 0;
-            uint8_t ok = 0;
-            __asm__ volatile("rdrand %0; setc %1" : "=r"(val), "=qm"(ok) : : "cc");
-            if (ok) return val;
-        }
-    }
-    /* Weak fallback: SplitMix64 mixed with live TSC (logged as weak at boot). */
+static int g_hw_rng_fallback_warned = 0;
+
+static int hw_rdseed_try(uint64_t *out) {
+    uint64_t val = 0;
+    uint8_t ok = 0;
+    __asm__ volatile("rdseed %0; setc %1" : "=r"(val), "=qm"(ok) : : "cc");
+    *out = val;
+    return ok ? 1 : 0;
+}
+
+static int hw_rdrand_try(uint64_t *out) {
+    uint64_t val = 0;
+    uint8_t ok = 0;
+    __asm__ volatile("rdrand %0; setc %1" : "=r"(val), "=qm"(ok) : : "cc");
+    *out = val;
+    return ok ? 1 : 0;
+}
+
+static uint64_t arch_random_weak_prng(void) {
     uintptr_t fl = irq_save();
     uint64_t z = (g_prng_state += 0x9E3779B97F4A7C15ULL) ^ read_tsc_u64();
     irq_restore(fl);
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
     return z ^ (z >> 31);
+}
+
+/* Reject 0 and 0xFFFFFFFFFFFFFFFF from RDSEED/RDRAND (known AMD erratum) and
+ * fall back to the logged weak TSC-mixed PRNG if hardware RNG keeps failing. */
+static uint64_t arch_random_u64_with_ops(int (*rdseed_fn)(uint64_t *),
+                                         int (*rdrand_fn)(uint64_t *),
+                                         int *out_used_fallback) {
+    if (out_used_fallback) *out_used_fallback = 0;
+    if (rdseed_fn) {
+        for (int tries = 0; tries < 16; tries++) {
+            uint64_t val = 0;
+            if (rdseed_fn(&val) && val != 0ULL && val != ~0ULL) {
+                return val;
+            }
+        }
+    }
+    if (rdrand_fn) {
+        for (int tries = 0; tries < 16; tries++) {
+            uint64_t val = 0;
+            if (rdrand_fn(&val) && val != 0ULL && val != ~0ULL) {
+                return val;
+            }
+        }
+    }
+    if (rdseed_fn || rdrand_fn) {
+        if (!g_hw_rng_fallback_warned) {
+            g_hw_rng_fallback_warned = 1;
+            serial_puts("[WARN] Hardware RNG (RDSEED/RDRAND) failed or returned 0/0xFFFFFFFFFFFFFFFF; falling back to weak TSC-mixed PRNG\n");
+        }
+    }
+    if (out_used_fallback) *out_used_fallback = 1;
+    return arch_random_weak_prng();
+}
+
+uint64_t arch_random_u64(void) {
+    return arch_random_u64_with_ops(g_cpu_rdseed ? hw_rdseed_try : NULL,
+                                    g_cpu_rdrand ? hw_rdrand_try : NULL,
+                                    NULL);
 }
 
 static void cpu_security_init(void) {
@@ -1037,6 +1101,10 @@ static struct idt_entry g_idt[256] __attribute__((aligned(16)));
 extern void irq0_stub(void);
 extern void irq1_stub(void);
 extern void irq12_stub(void);
+extern void irq14_stub(void);
+extern void irq15_stub(void);
+extern void lapic_timer_stub(void);
+extern void lapic_spurious_stub(void);
 extern void default_pic_master_stub(void);
 extern void default_pic_slave_stub(void);
 extern void default_isr_stub(void);
@@ -1165,9 +1233,13 @@ static void idt_init(void) {
         idt_set_gate(i, (uintptr_t)default_isr_stub, 0x08, 0, 0x8E);
     }
 
-    idt_set_gate(0x20, (uintptr_t)irq0_stub, 0x08, 0, 0x8E);  /* IRQ0: Timer */
-    idt_set_gate(0x21, (uintptr_t)irq1_stub, 0x08, 0, 0x8E);  /* IRQ1: Keyboard */
-    idt_set_gate(0x2C, (uintptr_t)irq12_stub, 0x08, 0, 0x8E); /* IRQ12: PS/2 Mouse */
+    idt_set_gate(APIC_VEC_IRQ0_PIT,    (uintptr_t)irq0_stub,           0x08, 0, 0x8E); /* IRQ0: PIT (fallback) */
+    idt_set_gate(APIC_VEC_IRQ1_KBD,    (uintptr_t)irq1_stub,           0x08, 0, 0x8E); /* IRQ1: Keyboard */
+    idt_set_gate(APIC_VEC_IRQ12_MOUSE, (uintptr_t)irq12_stub,          0x08, 0, 0x8E); /* IRQ12: PS/2 Mouse */
+    idt_set_gate(APIC_VEC_IRQ14_ATA0,  (uintptr_t)irq14_stub,          0x08, 0, 0x8E); /* IRQ14: Primary ATA */
+    idt_set_gate(APIC_VEC_IRQ15_ATA1,  (uintptr_t)irq15_stub,          0x08, 0, 0x8E); /* IRQ15: Secondary ATA */
+    idt_set_gate(APIC_VEC_LAPIC_TIMER, (uintptr_t)lapic_timer_stub,    0x08, 0, 0x8E); /* LAPIC Periodic Timer */
+    idt_set_gate(APIC_VEC_SPURIOUS,    (uintptr_t)lapic_spurious_stub, 0x08, 0, 0x8E); /* LAPIC Spurious (no EOI) */
 
     struct idt_ptr ptr;
     ptr.limit = (uint16_t)(sizeof(g_idt) - 1);
@@ -1176,17 +1248,42 @@ static void idt_init(void) {
     serial_puts("[DimonOS] 64-bit IDT loaded (256 gates, IST1=#DF, IST2=NMI, IST3=#DB, IST4=#MC).\n");
 }
 
+static volatile uint64_t g_lapic_timer_ticks  = 0;
+static volatile uint64_t g_pit_irq0_ticks     = 0;
+static volatile uint64_t g_kbd_irq_count      = 0;
+static volatile uint64_t g_mouse_irq_count    = 0;
+static volatile uint64_t g_ata_irq_count      = 0;
+static volatile uint64_t g_spurious_irq_count = 0;
+
+static inline void irq_eoi(uint8_t isa_irq) {
+    if (apic_is_active()) {
+        lapic_eoi();
+    } else {
+        if (isa_irq >= 8u) outb(0xA0, 0x20);
+        outb(0x20, 0x20);
+    }
+}
+
 void default_pic_master_c_handler(void) {
-    outb(0x20, 0x20);
+    if (!apic_is_active()) {
+        outb(0x20, 0x20);
+    }
 }
 
 void default_pic_slave_c_handler(void) {
-    outb(0xA0, 0x20);
-    outb(0x20, 0x20);
+    if (!apic_is_active()) {
+        outb(0xA0, 0x20);
+        outb(0x20, 0x20);
+    }
 }
 
 void default_isr_c_handler(void) {
     /* Non-PIC vector: do not issue spurious PIC EOI. */
+}
+
+void lapic_spurious_c_handler(void) {
+    /* Intel SDM Vol 3A §10.9: never send EOI on a spurious APIC interrupt. */
+    g_spurious_irq_count++;
 }
 
 void thread_tick(void);   /* defined below */
@@ -1346,6 +1443,12 @@ void exception_c_handler(struct isr_frame *f) {
 }
 
 void irq0_c_handler(void) {
+    g_pit_irq0_ticks++;
+    if (apic_is_active()) {
+        /* PIT IRQ0 is masked in APIC mode; acknowledge and ignore. */
+        lapic_eoi();
+        return;
+    }
     g_ticks_ms++;
     /* Mute the PC speaker once its tone duration has elapsed. */
     if (g_speaker_on && (int32_t)(g_ticks_ms - g_speaker_end_ms) >= 0) {
@@ -1354,6 +1457,31 @@ void irq0_c_handler(void) {
     outb(0x20, 0x20);
     /* Round-robin preemption after EOI so the next thread can take IRQs. */
     thread_tick();
+}
+
+void lapic_timer_c_handler(void) {
+    g_lapic_timer_ticks++;
+    g_ticks_ms++;
+    /* Mute the PC speaker once its tone duration has elapsed. */
+    if (g_speaker_on && (int32_t)(g_ticks_ms - g_speaker_end_ms) >= 0) {
+        speaker_stop();
+    }
+    lapic_eoi();
+    /* Round-robin preemption after EOI so the next thread can take IRQs. */
+    thread_tick();
+}
+
+void irq14_c_handler(void) {
+    g_ata_irq_count++;
+    /* Reading Primary ATA status (0x1F7) acknowledges the drive INTRQ line. */
+    (void)inb(0x1F7);
+    irq_eoi(14u);
+}
+
+void irq15_c_handler(void) {
+    /* Reading Secondary ATA status (0x177) acknowledges the drive INTRQ line. */
+    (void)inb(0x177);
+    irq_eoi(15u);
 }
 
 /* --- Preemptive threads (round-robin on the PIT timer) --- */
@@ -1422,21 +1550,25 @@ static uint32_t g_uptime_secs = 0;   /* advanced by the test worker */
 static uint64_t g_next_proc_gen = 0;
 static uint32_t g_user_proc_count = 0;
 static volatile int g_fs_lock = 0;
+static volatile uint64_t g_fs_lock_acquires = 0;
+static volatile uint64_t g_fs_lock_contentions = 0;
 
-static void fs_lock(void) {
+void dimonfs_lock(void) {
     for (;;) {
         uintptr_t fl = irq_save();
         if (!g_fs_lock) {
             g_fs_lock = 1;
+            g_fs_lock_acquires++;
             irq_restore(fl);
             return;
         }
+        g_fs_lock_contentions++;
         irq_restore(fl);
         thread_yield();
     }
 }
 
-static void fs_unlock(void) {
+void dimonfs_unlock(void) {
     uintptr_t fl = irq_save();
     g_fs_lock = 0;
     irq_restore(fl);
@@ -2371,10 +2503,8 @@ static int process_spawn_elf_fs_internal(const char *path, uint64_t req_max_page
     int mrc = resolve_spawn_max_pages(req_max_pages, from_user, &eff_max_pages);
     if (mrc != 0) return mrc;
 
-    /* Read the executable from FAT16 with interrupts ENABLED (serialized via fs_lock). */
-    fs_lock();
-    if (!g_root_disk || !g_root_disk->disk_data || g_root_disk->disk_sectors == 0) {
-        fs_unlock();
+    /* Read the executable from FAT16 with interrupts ENABLED (serialized inside dimonfs). */
+    if (!g_root_disk) {
         return -DIMON_ENOENT;
     }
 
@@ -2382,29 +2512,24 @@ static int process_spawn_elf_fs_internal(const char *path, uint64_t req_max_page
     memset(&ent, 0, sizeof(ent));
     int drc = dimonfs_stat(g_root_disk, path, &ent);
     if (drc != DFS_OK) {
-        fs_unlock();
-        if (drc == DFS_ERR_NOT_FOUND) return -DIMON_ENOENT;
+        if (drc == DFS_ERR_NODISK || drc == DFS_ERR_NOT_FOUND) return -DIMON_ENOENT;
         if (drc == DFS_ERR_IS_DIR) return -DIMON_EACCES;
         return -DIMON_EINVAL;
     }
     if (ent.attributes & 0x10u) {
-        fs_unlock();
         return -DIMON_EACCES;
     }
     if (ent.size < 64u || ent.size > ELF_MAX_FILE_SIZE) {
-        fs_unlock();
         return -DIMON_ENOEXEC;
     }
 
     uint8_t *buf = (uint8_t *)kmalloc_irqsafe(ent.size);
     if (!buf) {
-        fs_unlock();
         return -DIMON_ENOMEM;
     }
 
     uint32_t actual_size = 0;
     int rrc = dimonfs_read(g_root_disk, path, 0, buf, ent.size, &actual_size);
-    fs_unlock();
 
     if (rrc < 0 || (uint32_t)rrc != ent.size || actual_size != ent.size) {
         kfree_irqsafe(buf);
@@ -2522,11 +2647,16 @@ static const uint8_t kbd_map_shift[128] = {
 static int g_extended_prefix = 0;
 
 void irq1_c_handler(void) {
+    g_kbd_irq_count++;
+    if ((inb(0x64) & 0x01u) == 0u) {
+        irq_eoi(1u);
+        return;
+    }
     uint8_t sc = inb(0x60);
 
     if (sc == 0xE0) {
         g_extended_prefix = 1;
-        outb(0x20, 0x20);
+        irq_eoi(1u);
         return;
     }
 
@@ -2547,7 +2677,7 @@ void irq1_c_handler(void) {
             else if (sc == 0x1C) kbd_push(13);  /* Keypad Enter */
             else if (sc == 0x35) kbd_push('/'); /* Keypad Slash */
         }
-        outb(0x20, 0x20);
+        irq_eoi(1u);
         return;
     }
 
@@ -2570,7 +2700,7 @@ void irq1_c_handler(void) {
         }
     }
 
-    outb(0x20, 0x20);
+    irq_eoi(1u);
 }
 
 /* --- PS/2 Mouse Driver (800x600 Scaled with Buttons + Wheel) --- */
@@ -2666,26 +2796,24 @@ static void mouse_init(void) {
 }
 
 void irq12_c_handler(void) {
+    g_mouse_irq_count++;
     uint8_t status = inb(0x64);
-    if ((status & 0x20) == 0) {
-        outb(0xA0, 0x20);
-        outb(0x20, 0x20);
+    if ((status & 0x21u) != 0x21u) {
+        irq_eoi(12u);
         return;
     }
 
     uint8_t b = inb(0x60);
     g_mouse_bytes[g_mouse_cycle++] = b;
     if (g_mouse_cycle < g_mouse_packet_len) {
-        outb(0xA0, 0x20);
-        outb(0x20, 0x20);
+        irq_eoi(12u);
         return;
     }
     g_mouse_cycle = 0;
 
     /* Byte 0 bit 3 is the sync bit; drop unsynchronized packets. */
     if ((g_mouse_bytes[0] & 0x08) == 0 || (g_mouse_bytes[0] & 0xC0) != 0) {
-        outb(0xA0, 0x20);
-        outb(0x20, 0x20);
+        irq_eoi(12u);
         return;
     }
 
@@ -2743,8 +2871,7 @@ void irq12_c_handler(void) {
         mouse_push(EVT_MOUSE_RELEASE, (uint16_t)g_mouse_x, (uint16_t)g_mouse_y, 3);
     g_mouse_last_btn = cur_btn;
 
-    outb(0xA0, 0x20);
-    outb(0x20, 0x20);
+    irq_eoi(12u);
 }
 
 /* --- 12x19 Arrow Cursor Overlay --- */
@@ -2988,11 +3115,13 @@ static int storage_try_mount_writable(DimonSystem *vm, Dimon64BlockDevice *dev) 
         lba += chunk;
         remaining -= chunk;
     }
+    dimonfs_lock();
     vm->disk_data = g_data_disk;
     vm->disk_sectors = total;
     vm->disk_writable = 1;
     vm->storage_mode = DIMON_STORAGE_WRITABLE;
     vm_block_bind((DimonDisk *)vm, dev);
+    dimonfs_unlock();
     char label[12];
     for (int i = 0; i < 11; i++) label[i] = (char)g_probe_sector[43 + i];
     label[11] = '\0';
@@ -3729,14 +3858,12 @@ static void selftest_elf(void) {
     /* Phase 3: Deterministic mutation fuzzer (64 mutated variants of valid static PIE). */
     Dimon64DirEnt ent;
     memset(&ent, 0, sizeof(ent));
-    uintptr_t fl = irq_save();
     int st_rc = g_root_disk ? dimonfs_stat(g_root_disk, "/BIN/SPAWNER.ELF", &ent) : DFS_ERR_NODISK;
     uint8_t *orig = (st_rc == DFS_OK && ent.size >= 64u && ent.size <= ELF_MAX_FILE_SIZE)
-                    ? (uint8_t *)kmalloc(ent.size) : NULL;
-    uint8_t *mut  = orig ? (uint8_t *)kmalloc(ent.size) : NULL;
+                    ? (uint8_t *)kmalloc_irqsafe(ent.size) : NULL;
+    uint8_t *mut  = orig ? (uint8_t *)kmalloc_irqsafe(ent.size) : NULL;
     uint32_t actual = 0;
     int rd_rc = (orig && mut) ? dimonfs_read(g_root_disk, "/BIN/SPAWNER.ELF", 0, orig, ent.size, &actual) : -1;
-    irq_restore(fl);
     if (!orig || !mut || rd_rc < 0 || actual != ent.size) {
         selftest_fail("elf", "failed to load /BIN/SPAWNER.ELF for mutation fuzzer");
     }
@@ -3834,10 +3961,8 @@ static void selftest_elf(void) {
         }
     }
 
-    fl = irq_save();
-    kfree(mut);
-    kfree(orig);
-    irq_restore(fl);
+    kfree_irqsafe(mut);
+    kfree_irqsafe(orig);
 
     if (pmm_free_frames() != free_before) {
         selftest_fail("elf", "frame leak after mutation fuzzer cleanup");
@@ -4105,6 +4230,601 @@ static void selftest_fpu(void) {
                   (unsigned)fpu_save_size(),
                   (unsigned long long)free_before);
 }
+
+static int g_fake_rng_calls_a = 0;
+static int g_fake_rng_calls_b = 0;
+
+static int fake_rng_always_zero(uint64_t *out) {
+    g_fake_rng_calls_a++;
+    *out = 0ULL;
+    return 1;
+}
+
+static int fake_rng_always_ones(uint64_t *out) {
+    g_fake_rng_calls_a++;
+    *out = ~0ULL;
+    return 1;
+}
+
+static int fake_rng_always_zero_b(uint64_t *out) {
+    g_fake_rng_calls_b++;
+    *out = 0ULL;
+    return 1;
+}
+
+static int fake_rng_good_b(uint64_t *out) {
+    g_fake_rng_calls_b++;
+    *out = 0x123456789ABCDEF0ULL;
+    return 1;
+}
+
+static int fake_rng_retry_then_good(uint64_t *out) {
+    g_fake_rng_calls_a++;
+    if (g_fake_rng_calls_a == 1 || g_fake_rng_calls_a == 2) {
+        *out = ~0ULL;
+        return 1;
+    }
+    if (g_fake_rng_calls_a == 3) {
+        *out = 0ULL;
+        return 1;
+    }
+    *out = 0xCAFEBABE11223344ULL;
+    return 1;
+}
+
+static void selftest_step0(DimonSystem *vm) {
+    /* Part 1: Verify arch_random_u64 rejects 0 and ~0ULL (AMD erratum) and falls back cleanly. */
+    int saved_warned = g_hw_rng_fallback_warned;
+    g_hw_rng_fallback_warned = 0;
+
+    /* 1a. RDSEED returns 0 (all 16 retries rejected) -> falls through to valid RDRAND. */
+    g_fake_rng_calls_a = 0;
+    g_fake_rng_calls_b = 0;
+    int used_fb = 1;
+    uint64_t v1 = arch_random_u64_with_ops(fake_rng_always_zero, fake_rng_good_b, &used_fb);
+    if (g_fake_rng_calls_a != 16 || g_fake_rng_calls_b != 1 || used_fb != 0 ||
+        v1 != 0x123456789ABCDEF0ULL) {
+        selftest_fail("step0", "RDSEED=0 rejection or RDRAND fallthrough failed");
+    }
+
+    /* 1b. RDSEED returns ~0ULL and RDRAND returns 0 -> both rejected 16x -> weak PRNG fallback. */
+    g_fake_rng_calls_a = 0;
+    g_fake_rng_calls_b = 0;
+    used_fb = 0;
+    uint64_t v2 = arch_random_u64_with_ops(fake_rng_always_ones, fake_rng_always_zero_b, &used_fb);
+    uint64_t v3 = arch_random_u64_with_ops(fake_rng_always_ones, fake_rng_always_zero_b, &used_fb);
+    if (g_fake_rng_calls_a != 32 || g_fake_rng_calls_b != 32 || used_fb != 1 ||
+        !g_hw_rng_fallback_warned || v2 == v3) {
+        selftest_fail("step0", "RDSEED=~0/RDRAND=0 rejection or weak PRNG fallback failed");
+    }
+
+    /* 1c. Transient ~0ULL and 0ULL retries succeed once valid hardware entropy arrives. */
+    g_fake_rng_calls_a = 0;
+    used_fb = 1;
+    uint64_t v4 = arch_random_u64_with_ops(fake_rng_retry_then_good, NULL, &used_fb);
+    if (g_fake_rng_calls_a != 4 || used_fb != 0 || v4 != 0xCAFEBABE11223344ULL) {
+        selftest_fail("step0", "RDSEED transient bad-value retry failed");
+    }
+
+    g_hw_rng_fallback_warned = saved_warned;
+    serial_puts("[TEST] rng_erratum PASS (reject_0=OK reject_all1=OK retry=OK fallback=OK)\n");
+
+    /* Part 2: Concurrent desktop dimonfs writes/mkdir/remove/list/stat/ATA-flush while
+     * Ring 3 user processes repeatedly spawn /BIN/WORKERA.ELF (0 corruption, 0 leaks). */
+    if (!vm || !vm->disk_writable) {
+        selftest_fail("step0", "writable ATA disk required for concurrent dimonfs race test");
+    }
+
+    uint64_t free_before = pmm_free_frames();
+    uint64_t acq_before  = g_fs_lock_acquires;
+    DimonDisk *dk = (DimonDisk *)vm;
+
+    static uint8_t tx0[700];
+    static uint8_t tx1[1100];
+    static uint8_t rx[1200];
+
+    int mrc = dimonfs_mkdir(dk, "/RACE");
+    if (mrc != DFS_OK && mrc != DFS_ERR_EXISTS) {
+        selftest_fail("step0", "dimonfs_mkdir /RACE failed");
+    }
+
+    int sp1 = process_spawn_elf_fs("/BIN/FSPAWNR.ELF", 0);
+    int sp2 = process_spawn_elf_fs("/BIN/FSPAWNR.ELF", 0);
+    if (sp1 <= 0 || sp2 <= 0) {
+        selftest_fail("step0", "failed to spawn /BIN/FSPAWNR.ELF workers");
+    }
+
+    uint32_t writes = 0;
+    uint32_t start_ms = g_ticks_ms;
+    while (writes < 16u || selftest_user_count() > 0) {
+        if (g_ticks_ms - start_ms > 20000u) {
+            selftest_fail("step0", "timeout during concurrent desktop writes + ELF spawn");
+        }
+        uint8_t tag = (uint8_t)(0x21u + (writes & 0x3Fu));
+        for (size_t i = 0; i < sizeof(tx0); i++) tx0[i] = (uint8_t)(tag ^ (i * 5u));
+        for (size_t i = 0; i < sizeof(tx1); i++) tx1[i] = (uint8_t)((tag + 0x5Au) ^ (i * 3u));
+
+        if (dimonfs_write(dk, "/RACE/F0.TXT", tx0, (uint32_t)sizeof(tx0), 1, 1) != DFS_OK) {
+            selftest_fail("step0", "concurrent dimonfs_write /RACE/F0.TXT failed");
+        }
+        thread_yield();
+        if (dimonfs_write(dk, "/RACE/F1.TXT", tx1, (uint32_t)sizeof(tx1), 1, 1) != DFS_OK) {
+            selftest_fail("step0", "concurrent dimonfs_write /RACE/F1.TXT failed");
+        }
+        if (dimonfs_write(dk, "/RACE/TMP.TXT", tx0, 128u, 1, 1) != DFS_OK) {
+            selftest_fail("step0", "concurrent dimonfs_write /RACE/TMP.TXT failed");
+        }
+
+        Dimon64DirEnt ent;
+        if (dimonfs_stat(dk, "/RACE/F0.TXT", &ent) != DFS_OK || ent.size != sizeof(tx0)) {
+            selftest_fail("step0", "concurrent dimonfs_stat /RACE/F0.TXT mismatch");
+        }
+        int listed = 0;
+        for (uint32_t idx = 0; idx < 16u; idx++) {
+            if (dimonfs_list(dk, "/RACE", idx, &ent) != DFS_OK) break;
+            listed++;
+        }
+        if (listed < 3) {
+            selftest_fail("step0", "concurrent dimonfs_list /RACE missing entries");
+        }
+
+        uint32_t sz = 0;
+        memset(rx, 0, sizeof(rx));
+        if (dimonfs_read(dk, "/RACE/F0.TXT", 0, rx, sizeof(tx0), &sz) != (int)sizeof(tx0) ||
+            sz != sizeof(tx0) || memcmp(rx, tx0, sizeof(tx0)) != 0) {
+            selftest_fail("step0", "data corruption detected in /RACE/F0.TXT");
+        }
+        memset(rx, 0, sizeof(rx));
+        if (dimonfs_read(dk, "/RACE/F1.TXT", 0, rx, sizeof(tx1), &sz) != (int)sizeof(tx1) ||
+            sz != sizeof(tx1) || memcmp(rx, tx1, sizeof(tx1)) != 0) {
+            selftest_fail("step0", "data corruption detected in /RACE/F1.TXT");
+        }
+        if (dimonfs_remove(dk, "/RACE/TMP.TXT") != DFS_OK) {
+            selftest_fail("step0", "concurrent dimonfs_remove /RACE/TMP.TXT failed");
+        }
+        if (dimonfs_sync(dk) != DFS_OK) {
+            selftest_fail("step0", "concurrent dimonfs_sync failed");
+        }
+        writes++;
+        thread_yield();
+    }
+
+    selftest_wait_users("timeout waiting for step0 spawners to finish");
+
+    /* Final readback verification after all concurrent user processes exited. */
+    uint32_t fsz = 0;
+    if (dimonfs_read(dk, "/RACE/F0.TXT", 0, rx, sizeof(tx0), &fsz) != (int)sizeof(tx0) ||
+        memcmp(rx, tx0, sizeof(tx0)) != 0) {
+        selftest_fail("step0", "final readback mismatch in /RACE/F0.TXT");
+    }
+    if (dimonfs_read(dk, "/RACE/F1.TXT", 0, rx, sizeof(tx1), &fsz) != (int)sizeof(tx1) ||
+        memcmp(rx, tx1, sizeof(tx1)) != 0) {
+        selftest_fail("step0", "final readback mismatch in /RACE/F1.TXT");
+    }
+    if (dimonfs_remove(dk, "/RACE/F0.TXT") != DFS_OK ||
+        dimonfs_remove(dk, "/RACE/F1.TXT") != DFS_OK ||
+        dimonfs_remove(dk, "/RACE") != DFS_OK) {
+        selftest_fail("step0", "cleanup of /RACE directory failed");
+    }
+
+    if (selftest_user_count() != 0 || g_user_proc_count != 0 || mm_user_global_pages() != 0) {
+        selftest_fail("step0", "stray user process or budget leak after step0");
+    }
+    if (pmm_free_frames() != free_before) {
+        serial_printf("[TEST] step0 FAIL: frame leak before=%llu after=%llu\n",
+                      (unsigned long long)free_before, (unsigned long long)pmm_free_frames());
+        selftest_fail("step0", "frame leak after step0");
+    }
+    uint64_t acq_delta = g_fs_lock_acquires - acq_before;
+    if (acq_delta < 100ULL) {
+        selftest_fail("step0", "dimonfs_lock acquisition count unexpectedly low");
+    }
+    serial_printf("[TEST] step0 PASS: rng=OK fs_race=OK writes=%u lock_acquires=%llu contentions=%llu leak=0 free_restored=%llu\n",
+                  (unsigned)writes,
+                  (unsigned long long)acq_delta,
+                  (unsigned long long)g_fs_lock_contentions,
+                  (unsigned long long)free_before);
+}
+
+static void st_wr16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void st_wr32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void st_wr64(uint8_t *p, uint64_t v) {
+    st_wr32(p, (uint32_t)(v & 0xFFFFFFFFULL));
+    st_wr32(p + 4, (uint32_t)(v >> 32));
+}
+
+static void st_fix_csum(uint8_t *buf, size_t len, size_t csum_off) {
+    buf[csum_off] = 0u;
+    uint8_t sum = 0u;
+    for (size_t i = 0; i < len; i++) sum = (uint8_t)(sum + buf[i]);
+    buf[csum_off] = (uint8_t)(0u - sum);
+}
+
+static void selftest_acpi_apic(void) {
+    static uint8_t  buf[256];
+    static AcpiInfo parsed;
+    static uint64_t addrs[16];
+    AcpiRsdpInfo    rsdp;
+    uint32_t        neg_ok = 0;
+
+    /* 1. MMIO policy, IA32_PAT MSR, RAM-only HHDM, and vmm_map_mmio checks. */
+    if (vmm_pat_supported()) {
+        if (vmm_pat_msr_value() != MSR_IA32_PAT_VALUE) {
+            selftest_fail("acpi_apic", "IA32_PAT MSR value mismatch");
+        }
+    }
+    uint64_t lfb_pte = vmm_query_pte(g_lfb_virt);
+    if (!(lfb_pte & PTE_PRESENT) || !(lfb_pte & PTE_WRITABLE) ||
+        !(lfb_pte & PTE_NX) || (lfb_pte & PTE_USER)) {
+        selftest_fail("acpi_apic", "LFB PTE missing RW+NX or has PTE_USER");
+    }
+    if (vmm_pat_supported()) {
+        if (!(lfb_pte & PTE_PAT) || (lfb_pte & (PTE_PCD | PTE_PWT))) {
+            selftest_fail("acpi_apic", "LFB PTE is not PAT[4]=WC");
+        }
+    }
+    if (vmm_phys_to_hhdm(0xFEE00000ULL) != NULL ||
+        vmm_phys_to_hhdm(0xFEC00000ULL) != NULL ||
+        vmm_phys_to_hhdm(0xFED00000ULL) != NULL ||
+        vmm_hhdm_range_mapped(0xFEE00000ULL, PAGE_SIZE) != 0 ||
+        vmm_query_pte((uintptr_t)(HHDM_VIRT_BASE + 0xFEE00000ULL)) != 0ULL) {
+        selftest_fail("acpi_apic", "MMIO hole unexpectedly mapped in HHDM");
+    }
+    if (vmm_map_mmio(0xFEE00000ULL, 0u, VMM_CACHE_UC) != NULL)
+        selftest_fail("acpi_apic", "vmm_map_mmio accepted size=0");
+    neg_ok++;
+    if (vmm_map_mmio(0xFEE00000ULL, (size_t)(MMIO_MAX_SINGLE + PAGE_SIZE), VMM_CACHE_UC) != NULL)
+        selftest_fail("acpi_apic", "vmm_map_mmio accepted size > MMIO_MAX_SINGLE");
+    neg_ok++;
+    if (vmm_map_mmio(UINT64_MAX - 0x100ULL, PAGE_SIZE, VMM_CACHE_UC) != NULL)
+        selftest_fail("acpi_apic", "vmm_map_mmio accepted phys+size overflow");
+    neg_ok++;
+    if (vmm_map_mmio(0x0010000000000000ULL, PAGE_SIZE, VMM_CACHE_UC) != NULL)
+        selftest_fail("acpi_apic", "vmm_map_mmio accepted physical address > PTE_ADDR_MASK");
+    neg_ok++;
+    if (vmm_map_mmio(0xFEE00000ULL, PAGE_SIZE, (VmmCacheType)99) != NULL)
+        selftest_fail("acpi_apic", "vmm_map_mmio accepted invalid cache_type");
+    neg_ok++;
+
+    void *test_mmio = vmm_map_mmio(0xFEE00000ULL, PAGE_SIZE, VMM_CACHE_UC);
+    if (!test_mmio) selftest_fail("acpi_apic", "vmm_map_mmio UC test mapping failed");
+    uintptr_t test_va = (uintptr_t)test_mmio;
+    if (test_va < MMIO_VIRT_BASE || test_va >= MMIO_VIRT_BASE + MMIO_VIRT_SIZE) {
+        selftest_fail("acpi_apic", "vmm_map_mmio returned VA outside MMIO window");
+    }
+    uint64_t mm_pte = vmm_query_pte(test_va);
+    if (!(mm_pte & PTE_PRESENT) || !(mm_pte & PTE_WRITABLE) || !(mm_pte & PTE_NX) ||
+        (mm_pte & PTE_USER) || !(mm_pte & PTE_PCD) || !(mm_pte & PTE_PWT) || (mm_pte & PTE_PAT)) {
+        selftest_fail("acpi_apic", "vmm_map_mmio UC PTE flags incorrect");
+    }
+    if (vmm_query_pte(test_va + PAGE_SIZE) != 0ULL) {
+        selftest_fail("acpi_apic", "vmm_map_mmio trailing guard page is not unmapped");
+    }
+
+    /* 2. Hostile crafted RSDP validation tests. */
+    memset(buf, 0, 64u);
+    memcpy(buf, "RSD PTR ", 8u);
+    buf[15] = 0u; /* ACPI 1.0 */
+    st_wr32(buf + 16, 0x000F0000u);
+    st_fix_csum(buf, 20u, 8u);
+    if (acpi_validate_rsdp(buf, 20u, &rsdp) != ACPI_OK || rsdp.use_xsdt != 0 || rsdp.rsdt_phys != 0xF0000ULL)
+        selftest_fail("acpi_apic", "valid ACPI 1.0 RSDP rejected");
+    if (acpi_validate_rsdp(buf, 19u, &rsdp) != ACPI_ERR_TRUNCATED)
+        selftest_fail("acpi_apic", "truncated RSDP not rejected");
+    neg_ok++;
+    buf[7] = 'X';
+    if (acpi_validate_rsdp(buf, 20u, &rsdp) != ACPI_ERR_SIG)
+        selftest_fail("acpi_apic", "bad RSDP signature not rejected");
+    neg_ok++;
+    buf[7] = ' ';
+    buf[8] ^= 1u;
+    if (acpi_validate_rsdp(buf, 20u, &rsdp) != ACPI_ERR_CHECKSUM)
+        selftest_fail("acpi_apic", "bad RSDP v1 checksum not rejected");
+    neg_ok++;
+    buf[15] = 1u; /* undefined rev 1 */
+    st_fix_csum(buf, 20u, 8u);
+    if (acpi_validate_rsdp(buf, 36u, &rsdp) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "RSDP rev=1 not rejected");
+    neg_ok++;
+
+    /* Valid ACPI 2.0 RSDP + hostile mutations. */
+    memset(buf, 0, 64u);
+    memcpy(buf, "RSD PTR ", 8u);
+    buf[15] = 2u;
+    st_wr32(buf + 16, 0x000F0000u);
+    st_wr32(buf + 20, 36u);
+    st_wr64(buf + 24, 0x000000000F77D000ULL);
+    st_fix_csum(buf, 20u, 8u);
+    st_fix_csum(buf, 36u, 32u);
+    if (acpi_validate_rsdp(buf, 36u, &rsdp) != ACPI_OK || rsdp.use_xsdt != 1 || rsdp.xsdt_phys != 0xF77D000ULL)
+        selftest_fail("acpi_apic", "valid ACPI 2.0 RSDP rejected");
+    if (acpi_validate_rsdp(buf, 35u, &rsdp) != ACPI_ERR_TRUNCATED)
+        selftest_fail("acpi_apic", "truncated ACPI 2.0 RSDP not rejected");
+    neg_ok++;
+    buf[32] ^= 1u;
+    if (acpi_validate_rsdp(buf, 36u, &rsdp) != ACPI_ERR_CHECKSUM)
+        selftest_fail("acpi_apic", "bad ACPI 2.0 extended checksum not rejected");
+    neg_ok++;
+    st_wr32(buf + 20, 64u); /* length > avail_len */
+    st_fix_csum(buf, 20u, 8u);
+    st_fix_csum(buf, 64u, 32u);
+    if (acpi_validate_rsdp(buf, 36u, &rsdp) != ACPI_ERR_LENGTH)
+        selftest_fail("acpi_apic", "RSDP length overflow not rejected");
+    neg_ok++;
+    st_wr32(buf + 20, 20u); /* length < 36 */
+    st_fix_csum(buf, 20u, 8u);
+    if (acpi_validate_rsdp(buf, 36u, &rsdp) != ACPI_ERR_LENGTH)
+        selftest_fail("acpi_apic", "RSDP length < 36 not rejected");
+    neg_ok++;
+    st_wr32(buf + 20, 36u);
+    st_wr32(buf + 16, 0u);
+    st_wr64(buf + 24, 0ULL);
+    st_fix_csum(buf, 20u, 8u);
+    st_fix_csum(buf, 36u, 32u);
+    if (acpi_validate_rsdp(buf, 36u, &rsdp) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "RSDP with zero XSDT and RSDT not rejected");
+    neg_ok++;
+
+    /* 3. Hostile crafted XSDT / RSDT tests. */
+    uint32_t cnt = 0;
+    memset(buf, 0, 64u);
+    memcpy(buf, "XSDT", 4u);
+    st_wr32(buf + 4, 52u); /* 36 + 2 * 8 */
+    st_wr64(buf + 36, 0x00100000ULL);
+    st_wr64(buf + 44, 0x00200000ULL);
+    st_fix_csum(buf, 52u, 9u);
+    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_OK || cnt != 2u)
+        selftest_fail("acpi_apic", "valid crafted XSDT rejected");
+    buf[0] = 'F';
+    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_ERR_SIG)
+        selftest_fail("acpi_apic", "bad XSDT signature not rejected");
+    neg_ok++;
+    buf[0] = 'X';
+    buf[9] ^= 1u;
+    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_ERR_CHECKSUM)
+        selftest_fail("acpi_apic", "bad XSDT checksum not rejected");
+    neg_ok++;
+    st_wr32(buf + 4, 128u); /* length > buf_len */
+    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_ERR_LENGTH)
+        selftest_fail("acpi_apic", "XSDT length overflow not rejected");
+    neg_ok++;
+    st_wr32(buf + 4, 41u); /* 36 + 5 trailing partial bytes */
+    st_fix_csum(buf, 41u, 9u);
+    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_ERR_TRUNCATED)
+        selftest_fail("acpi_apic", "XSDT trailing partial entry not rejected");
+    neg_ok++;
+    st_wr32(buf + 4, 52u);
+    st_wr64(buf + 36, 0x00100000ULL);
+    st_wr64(buf + 44, 0x00100000ULL); /* duplicate child pointer */
+    st_fix_csum(buf, 52u, 9u);
+    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_ERR_OVERLAP)
+        selftest_fail("acpi_apic", "XSDT duplicate child table pointer not rejected");
+    neg_ok++;
+    st_wr64(buf + 44, 0ULL); /* null child pointer */
+    st_fix_csum(buf, 52u, 9u);
+    if (acpi_parse_root_sdt(buf, 52u, 1, addrs, 16u, &cnt) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "XSDT null child pointer not rejected");
+    neg_ok++;
+
+    /* 4. Hostile crafted MADT tests + positive x2APIC Type 9/10 + Type 5 test. */
+    memset(buf, 0, 256u);
+    memcpy(buf, "APIC", 4u);
+    st_wr32(buf + 36, 0xFEE00000u);
+    st_wr32(buf + 40, 1u);
+    uint32_t off = 44u;
+    /* Type 0 (LAPIC, 8 B) */
+    buf[off + 0] = 0u; buf[off + 1] = 8u; buf[off + 2] = 0u; buf[off + 3] = 0u; st_wr32(buf + off + 4, 1u);
+    off += 8u;
+    /* Type 1 (IOAPIC, 12 B) */
+    buf[off + 0] = 1u; buf[off + 1] = 12u; buf[off + 2] = 0u; st_wr32(buf + off + 4, 0xFEC00000u); st_wr32(buf + off + 8, 0u);
+    off += 12u;
+    /* Type 2 (ISO IRQ 0 -> GSI 2, 10 B) */
+    buf[off + 0] = 2u; buf[off + 1] = 10u; buf[off + 2] = 0u; buf[off + 3] = 0u; st_wr32(buf + off + 4, 2u); st_wr16(buf + off + 8, 0u);
+    off += 10u;
+    /* Type 4 (LAPIC NMI LINT1, 6 B) */
+    buf[off + 0] = 4u; buf[off + 1] = 6u; buf[off + 2] = 0xFFu; st_wr16(buf + off + 3, 5u); buf[off + 5] = 1u;
+    off += 6u;
+    /* Type 5 (LAPIC 64-bit address override, 12 B) */
+    buf[off + 0] = 5u; buf[off + 1] = 12u; st_wr64(buf + off + 4, 0x00000000FEE01000ULL);
+    off += 12u;
+    /* Type 9 (x2APIC CPU, 16 B) */
+    buf[off + 0] = 9u; buf[off + 1] = 16u; st_wr32(buf + off + 4, 0x102u); st_wr32(buf + off + 8, 1u); st_wr32(buf + off + 12, 7u);
+    off += 16u;
+    /* Type 10 (x2APIC NMI LINT1, 12 B) */
+    buf[off + 0] = 10u; buf[off + 1] = 12u; st_wr16(buf + off + 2, 5u); st_wr32(buf + off + 4, 0xFFFFFFFFu); buf[off + 8] = 1u;
+    off += 12u;
+    /* Unknown future type 0x7F (6 B) -> must be safely skipped */
+    buf[off + 0] = 0x7Fu; buf[off + 1] = 6u;
+    off += 6u;
+    st_wr32(buf + 4, off);
+    st_fix_csum(buf, off, 9u);
+
+    memset(&parsed, 0, sizeof(parsed));
+    if (acpi_parse_madt(buf, off, &parsed) != ACPI_OK ||
+        parsed.lapic_phys != 0xFEE01000ULL || parsed.cpu_count != 2u ||
+        parsed.cpus[1].is_x2apic != 1u || parsed.cpus[1].apic_id != 0x102u ||
+        parsed.ioapic_count != 1u || parsed.iso_count != 1u || parsed.nmi_count != 2u ||
+        parsed.nmis[1].is_x2apic != 1u) {
+        selftest_fail("acpi_apic", "valid crafted MADT (with Type 5/9/10) rejected or misparsed");
+    }
+
+    /* Hostile MADT mutations: */
+    if (acpi_parse_madt(buf, 43u, &parsed) != ACPI_ERR_TRUNCATED)
+        selftest_fail("acpi_apic", "truncated MADT header not rejected");
+    neg_ok++;
+    buf[3] = 'X';
+    if (acpi_parse_madt(buf, off, &parsed) != ACPI_ERR_SIG)
+        selftest_fail("acpi_apic", "bad MADT signature not rejected");
+    neg_ok++;
+    buf[3] = 'C';
+    buf[9] ^= 1u;
+    if (acpi_parse_madt(buf, off, &parsed) != ACPI_ERR_CHECKSUM)
+        selftest_fail("acpi_apic", "bad MADT checksum not rejected");
+    neg_ok++;
+    st_wr32(buf + 4, off + 64u); /* length overflow > buf_len */
+    if (acpi_parse_madt(buf, off, &parsed) != ACPI_ERR_LENGTH)
+        selftest_fail("acpi_apic", "MADT length overflow not rejected");
+    neg_ok++;
+    st_wr32(buf + 4, 0xFFFFFFFFu); /* 32-bit length overflow */
+    if (acpi_parse_madt(buf, off, &parsed) != ACPI_ERR_LENGTH)
+        selftest_fail("acpi_apic", "MADT 0xFFFFFFFF length not rejected");
+    neg_ok++;
+
+    /* Zero-length MADT entry (must not infinite-loop!) */
+    memset(buf, 0, 96u);
+    memcpy(buf, "APIC", 4u);
+    st_wr32(buf + 4, 48u);
+    st_wr32(buf + 36, 0xFEE00000u);
+    buf[44] = 0u; buf[45] = 0u; /* rec_len == 0 */
+    st_fix_csum(buf, 48u, 9u);
+    if (acpi_parse_madt(buf, 48u, &parsed) != ACPI_ERR_TRUNCATED)
+        selftest_fail("acpi_apic", "MADT zero-length entry not rejected");
+    neg_ok++;
+
+    /* Truncated MADT entry (rec_len extends beyond tbl_len) */
+    buf[44] = 1u; buf[45] = 12u; /* claims 12 bytes, only 4 bytes left */
+    st_fix_csum(buf, 48u, 9u);
+    if (acpi_parse_madt(buf, 48u, &parsed) != ACPI_ERR_TRUNCATED)
+        selftest_fail("acpi_apic", "MADT truncated entry not rejected");
+    neg_ok++;
+
+    /* Wrong record length for known type (IOAPIC rec_len=10 != 12) */
+    st_wr32(buf + 4, 54u);
+    buf[44] = 1u; buf[45] = 10u;
+    st_fix_csum(buf, 54u, 9u);
+    if (acpi_parse_madt(buf, 54u, &parsed) != ACPI_ERR_LENGTH)
+        selftest_fail("acpi_apic", "MADT wrong IOAPIC record length not rejected");
+    neg_ok++;
+
+    /* Invalid IOAPIC address (unaligned) */
+    st_wr32(buf + 4, 56u);
+    buf[44] = 1u; buf[45] = 12u; st_wr32(buf + 48, 0xFEC00001u); st_wr32(buf + 52, 0u);
+    st_fix_csum(buf, 56u, 9u);
+    if (acpi_parse_madt(buf, 56u, &parsed) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "MADT unaligned IOAPIC address not rejected");
+    neg_ok++;
+
+    /* Duplicate IOAPIC MMIO/GSI overlap */
+    st_wr32(buf + 4, 68u);
+    buf[44] = 1u; buf[45] = 12u; st_wr32(buf + 48, 0xFEC00000u); st_wr32(buf + 52, 0u);
+    buf[56] = 1u; buf[57] = 12u; st_wr32(buf + 60, 0xFEC00000u); st_wr32(buf + 64, 24u);
+    st_fix_csum(buf, 68u, 9u);
+    if (acpi_parse_madt(buf, 68u, &parsed) != ACPI_ERR_OVERLAP)
+        selftest_fail("acpi_apic", "MADT duplicate IOAPIC MMIO not rejected");
+    neg_ok++;
+
+    /* Invalid ISO reserved flags (polarity=2) */
+    st_wr32(buf + 4, 66u);
+    buf[44] = 1u; buf[45] = 12u; st_wr32(buf + 48, 0xFEC00000u); st_wr32(buf + 52, 0u);
+    buf[56] = 2u; buf[57] = 10u; buf[58] = 0u; buf[59] = 1u; st_wr32(buf + 60, 1u); st_wr16(buf + 64, 2u);
+    st_fix_csum(buf, 66u, 9u);
+    if (acpi_parse_madt(buf, 66u, &parsed) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "MADT ISO reserved polarity flag not rejected");
+    neg_ok++;
+
+    /* Conflicting duplicate ISO */
+    st_wr32(buf + 4, 76u);
+    buf[56] = 2u; buf[57] = 10u; buf[58] = 0u; buf[59] = 0u; st_wr32(buf + 60, 2u); st_wr16(buf + 64, 0u);
+    buf[66] = 2u; buf[67] = 10u; buf[68] = 0u; buf[69] = 0u; st_wr32(buf + 70, 3u); st_wr16(buf + 74, 0u);
+    st_fix_csum(buf, 76u, 9u);
+    if (acpi_parse_madt(buf, 76u, &parsed) != ACPI_ERR_OVERLAP)
+        selftest_fail("acpi_apic", "MADT conflicting duplicate ISO not rejected");
+    neg_ok++;
+
+    /* Invalid LINT >= 2 on Type 4 */
+    st_wr32(buf + 4, 62u);
+    buf[56] = 4u; buf[57] = 6u; buf[58] = 0xFFu; st_wr16(buf + 59, 0u); buf[61] = 2u;
+    st_fix_csum(buf, 62u, 9u);
+    if (acpi_parse_madt(buf, 62u, &parsed) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "MADT invalid LINT=2 not rejected");
+    neg_ok++;
+
+    /* 5. Hostile crafted HPET tests. */
+    memset(buf, 0, 64u);
+    memcpy(buf, "HPET", 4u);
+    st_wr32(buf + 4, 56u);
+    buf[40] = 0u; /* System Memory GAS */
+    st_wr64(buf + 44, 0xFED00000ULL);
+    st_fix_csum(buf, 56u, 9u);
+    memset(&parsed, 0, sizeof(parsed));
+    if (acpi_parse_hpet(buf, 56u, &parsed) != ACPI_OK || !parsed.has_hpet || parsed.hpet_phys != 0xFED00000ULL)
+        selftest_fail("acpi_apic", "valid crafted HPET rejected");
+    if (acpi_parse_hpet(buf, 55u, &parsed) != ACPI_ERR_TRUNCATED)
+        selftest_fail("acpi_apic", "truncated HPET not rejected");
+    neg_ok++;
+    buf[9] ^= 1u;
+    if (acpi_parse_hpet(buf, 56u, &parsed) != ACPI_ERR_CHECKSUM)
+        selftest_fail("acpi_apic", "bad HPET checksum not rejected");
+    neg_ok++;
+    st_wr32(buf + 4, 128u);
+    if (acpi_parse_hpet(buf, 56u, &parsed) != ACPI_ERR_LENGTH)
+        selftest_fail("acpi_apic", "HPET length overflow not rejected");
+    neg_ok++;
+    st_wr32(buf + 4, 56u);
+    buf[40] = 1u; /* System I/O GAS -> rejected */
+    st_fix_csum(buf, 56u, 9u);
+    if (acpi_parse_hpet(buf, 56u, &parsed) != ACPI_ERR_INVALID)
+        selftest_fail("acpi_apic", "HPET non-memory GAS not rejected");
+    neg_ok++;
+
+    /* 6. x2APIC MSR mapping helper + live APIC/PIC/LAPIC-timer/scheduler checks. */
+    if (apic_x2apic_msr_for_reg(LAPIC_REG_ID)        != 0x802u ||
+        apic_x2apic_msr_for_reg(LAPIC_REG_EOI)       != 0x80Bu ||
+        apic_x2apic_msr_for_reg(LAPIC_REG_SVR)       != 0x80Fu ||
+        apic_x2apic_msr_for_reg(LAPIC_REG_LVT_TIMER) != 0x832u ||
+        apic_x2apic_msr_for_reg(LAPIC_REG_TMR_ICR)   != 0x838u ||
+        apic_x2apic_msr_for_reg(LAPIC_REG_TMR_DCR)   != 0x83Eu) {
+        selftest_fail("acpi_apic", "x2APIC MSR index calculation mismatch");
+    }
+    if (!apic_is_active()) {
+        selftest_fail("acpi_apic", "APIC is not active");
+    }
+    uint8_t pic1_mask = inb(0x21);
+    uint8_t pic2_mask = inb(0xA1);
+    if (pic1_mask != 0xFFu || pic2_mask != 0xFFu) {
+        selftest_fail("acpi_apic", "8259 PICs are not completely masked (0xFF/0xFF)");
+    }
+    if (g_pit_irq0_ticks != 0ULL) {
+        selftest_fail("acpi_apic", "PIT IRQ0 unexpectedly fired in APIC mode");
+    }
+
+    /* Prove LAPIC timer drives preemptive scheduling without cooperative yield. */
+    uint64_t t0 = g_lapic_timer_ticks;
+    uint32_t w0 = g_threads[1].ticks;
+    for (uint64_t spin = 0; spin < 200000000ULL; spin++) {
+        if (g_lapic_timer_ticks >= t0 + 50ULL && g_threads[1].ticks > w0) break;
+        __asm__ volatile("pause");
+    }
+    uint64_t t_delta = g_lapic_timer_ticks - t0;
+    uint32_t w_delta = g_threads[1].ticks - w0;
+    if (t_delta < 50ULL) {
+        selftest_fail("acpi_apic", "LAPIC timer did not advance 50 ticks");
+    }
+    if (w_delta == 0u) {
+        selftest_fail("acpi_apic", "background worker was not preemptively scheduled by LAPIC timer");
+    }
+    if (g_pit_irq0_ticks != 0ULL) {
+        selftest_fail("acpi_apic", "PIT IRQ0 fired during LAPIC timer test");
+    }
+
+    serial_printf("[TEST] acpi_apic PASS: mmio_pat=OK acpi_neg=%u acpi_x2apic_madt=OK x2apic_msr=OK pic_masked=0xFF/0xFF lapic_mode=%s calib=%s ticks_ms=%u timer_delta=%llu pit_irq0=0 sched_worker_delta=%u\n",
+                  (unsigned)neg_ok,
+                  apic_is_x2apic() ? "x2APIC" : "xAPIC",
+                  apic_timer_calib_source(),
+                  (unsigned)apic_timer_ticks_per_ms(),
+                  (unsigned long long)t_delta,
+                  (unsigned)w_delta);
+}
 #endif
 
 /* --- Kernel Main --- */
@@ -4147,16 +4867,27 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
         (uintptr_t)g_ist4_mc.guard
     };
     vmm_init(g_lfb_base, lfb_bytes, guard_pages, 5, &g_lfb_virt);
+    acpi_init(g_mb2_acpi2_len ? g_mb2_acpi2_rsdp : NULL, g_mb2_acpi2_len,
+              g_mb2_acpi1_len ? g_mb2_acpi1_rsdp : NULL, g_mb2_acpi1_len);
     syscall_init();
 
-    /* Initialize Hardware IRQs (IDT/TSS already loaded above) */
-    pic_remap();
-    pit_init();
+    /* Initialize Hardware IRQs (IDT/TSS already loaded above).
+     * Always remap and mask both 8259 PICs first, configure PS/2 mouse while
+     * all external IRQs are masked, then bring up BSP LAPIC + IOAPIC + calibrated
+     * 1000 Hz LAPIC timer when MADT is present (8259 PIC + PIT is fallback only). */
+    pic_remap_masked();
     mouse_init();
-
-    /* Enable Interrupts */
-    sti();
-    serial_puts("[DimonOS] Hardware initialized (PIC, IDT, PIT 1000Hz, PS/2 Kbd, PS/2 Mouse 800x600).\n");
+    if (apic_init(acpi_get_info()) == 0) {
+        sti();
+        serial_printf("[DimonOS] Hardware initialized (%s + IOAPIC, IDT, LAPIC Timer 1000Hz [%s], PS/2 Kbd, PS/2 Mouse 800x600).\n",
+                      apic_is_x2apic() ? "x2APIC" : "xAPIC",
+                      apic_timer_calib_source());
+    } else {
+        pic_unmask_legacy();
+        pit_init();
+        sti();
+        serial_puts("[DimonOS] Hardware initialized (PIC fallback, IDT, PIT 1000Hz, PS/2 Kbd, PS/2 Mouse 800x600).\n");
+    }
 
 #ifdef DIMON_SELFTEST
     /* Deliberate exception self-tests (only built when DIMON_SELFTEST is set). */
@@ -4253,6 +4984,9 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     static Dimon64BlockDevice ata_device;
     int ata_rc = ata_detect(&ata_device);
     if (ata_rc == 0) {
+        if (apic_is_active()) {
+            ata_enable_irq();
+        }
         if (!storage_try_mount_writable(&vm, &ata_device)) {
             serial_puts("[STORAGE] Active volume: READ-ONLY embedded disk.\n");
             if (vm.storage_mode != DIMON_STORAGE_READONLY && vm.storage_mode != DIMON_STORAGE_NODISK)
@@ -4292,6 +5026,12 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     if (cmdline_has_token("test=fpu")) {
         selftest_fpu();
     }
+    if (cmdline_has_token("test=step0")) {
+        selftest_step0(&vm);
+    }
+    if (cmdline_has_token("test=acpi_apic")) {
+        selftest_acpi_apic();
+    }
     if (cmdline_has_token("test=napp")) {
         int nrc = desktop_selftest_napp(&vm, "/SNAKE.APP");
         serial_printf("[TEST] NAPP64 /SNAKE.APP 64-bit PIC selftest rc=%d\n", nrc);
@@ -4305,6 +5045,15 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
 
     /* desktop_run returns after a clean Exit OS request. */
     on_baremetal_gui_flush(&vm);
+    serial_printf("[APIC] IRQ summary: active=%d mode=%s lapic_timer=%llu pit_irq0=%llu kbd=%llu mouse=%llu ata=%llu spurious=%llu\n",
+                  apic_is_active(),
+                  apic_is_active() ? (apic_is_x2apic() ? "x2APIC" : "xAPIC") : "PIC",
+                  (unsigned long long)g_lapic_timer_ticks,
+                  (unsigned long long)g_pit_irq0_ticks,
+                  (unsigned long long)g_kbd_irq_count,
+                  (unsigned long long)g_mouse_irq_count,
+                  (unsigned long long)g_ata_irq_count,
+                  (unsigned long long)g_spurious_irq_count);
     serial_puts("[DimonOS] Shutdown requested; final frame flushed.\n");
     serial_puts("[DimonOS] Requesting QEMU ACPI power-off.\n");
     outw(0x604, 0x2000);  /* QEMU PIIX4/ICH9 ACPI S5 (SeaBIOS) */
