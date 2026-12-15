@@ -592,6 +592,148 @@ copy_user_raw_asm:
     retq
 EX_TABLE_ENTRY .Lcur_copy, .Lcur_fault
 
+# --- Ring 3 Entry & Fast Syscall (syscall/sysret + CVE-2012-0217 iretq fallback) ---
+.extern syscall_c_dispatch
+.extern user_iretq_fault_c_handler
+
+# void enter_usermode_trampoline(uint64_t entry_rip, uint64_t user_rsp);
+# Drops into Ring 3 (CS=0x23, SS=0x1B, RFLAGS=0x202) with all GPRs zeroed and GS swapped.
+.global enter_usermode_trampoline
+.type enter_usermode_trampoline, @function
+enter_usermode_trampoline:
+    cli
+    mov $0x1B, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+
+    pushq $0x1B                # SS = User Data (0x18 | RPL 3)
+    pushq %rsi                 # RSP = initial user stack pointer
+    pushq $0x202               # RFLAGS = IF=1 | bit1 (AC=0, IOPL=0)
+    pushq $0x23                # CS = User Code 64 (0x20 | RPL 3)
+    pushq %rdi                 # RIP = user entry point
+
+    xorq %rax, %rax
+    xorq %rbx, %rbx
+    xorq %rcx, %rcx
+    xorq %rdx, %rdx
+    xorq %rsi, %rsi
+    xorq %rdi, %rdi
+    xorq %rbp, %rbp
+    xorq %r8,  %r8
+    xorq %r9,  %r9
+    xorq %r10, %r10
+    xorq %r11, %r11
+    xorq %r12, %r12
+    xorq %r13, %r13
+    xorq %r14, %r14
+    xorq %r15, %r15
+
+    swapgs                     # GS_BASE -> user (0), KERNEL_GS_BASE -> &g_cpu0
+    iretq
+
+.global syscall_entry
+.type syscall_entry, @function
+syscall_entry:
+    # FMASK cleared TF, IF, DF, AC atomically before jumping here.
+    swapgs                     # GS_BASE = &g_cpu0, KERNEL_GS_BASE = user GS
+    movq %rsp, %gs:8           # CpuLocal.user_rsp = user RSP
+    movq %gs:0, %rsp           # RSP = current thread kernel stack top (16-byte aligned)
+
+    # Push 18 qwords (144 bytes, 16-byte aligned) matching struct syscall_frame.
+    # The top 5 qwords form a ready-to-use Ring 3 iretq frame for CVE-2012-0217 fallback.
+    pushq $0x1B                # 136(%rsp): ss (User Data)
+    pushq %gs:8                # 128(%rsp): user_rsp
+    pushq %r11                 # 120(%rsp): rflags (saved by syscall)
+    pushq $0x23                # 112(%rsp): cs (User Code 64)
+    pushq %rcx                 # 104(%rsp): rip (saved by syscall)
+    pushq %rax                 #  96(%rsp): rax (syscall nr / return value)
+    pushq %rbx                 #  88(%rsp): rbx
+    pushq %rdx                 #  80(%rsp): rdx (arg3)
+    pushq %rsi                 #  72(%rsp): rsi (arg2)
+    pushq %rdi                 #  64(%rsp): rdi (arg1)
+    pushq %rbp                 #  56(%rsp): rbp
+    pushq %r8                  #  48(%rsp): r8  (arg5)
+    pushq %r9                  #  40(%rsp): r9  (arg6)
+    pushq %r10                 #  32(%rsp): r10 (arg4)
+    pushq %r12                 #  24(%rsp): r12
+    pushq %r13                 #  16(%rsp): r13
+    pushq %r14                 #   8(%rsp): r14
+    pushq %r15                 #   0(%rsp): r15
+
+    cld
+    movq %rsp, %rdi            # arg1 = struct syscall_frame *
+    sti                        # enable IRQs/preemption while executing syscall handler
+    call syscall_c_dispatch
+    cli                        # mask IRQs before exit validation, stack restore, and swapgs
+
+    # Sanitize user RFLAGS: preserve arithmetic/status flags + IF(bit9) + bit1, strip IOPL/TF/AC/NT/RF/VM.
+    movq 120(%rsp), %r11
+    andq $0x0000000000000CD5, %r11
+    orq  $0x0000000000000202, %r11
+    movq %r11, 120(%rsp)
+
+    # CVE-2012-0217 mitigation: check return RIP is canonical and in lower user half ((rip >> 47) == 0).
+    # Non-canonical or kernel-half return RIPs must use iretq on the kernel stack instead of sysretq.
+    movq 104(%rsp), %rcx
+    movq %rcx, %rax
+    shrq $47, %rax
+    testq %rax, %rax
+    jnz .Lsyscall_use_iretq
+
+    # Fast sysretq return path
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rbp
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rbx
+    popq %rax                  # syscall return value
+    popq %rcx                  # canonical user RIP
+    addq $8, %rsp              # skip CS slot
+    popq %r11                  # sanitized user RFLAGS
+    popq %rsp                  # restore user RSP
+    swapgs                     # GS_BASE -> user, KERNEL_GS_BASE -> &g_cpu0
+    sysretq
+
+.Lsyscall_use_iretq:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rbp
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rbx
+    popq %rax
+    movq 0(%rsp), %rcx
+    movq 16(%rsp), %r11
+    swapgs
+.Lsyscall_iretq:
+    iretq
+
+.Lsyscall_iretq_fault:
+    # #GP on Ring 3 iretq (non-canonical return RIP): restore kernel GS and kill current user process.
+    swapgs
+    movq %gs:0, %rsp
+    cld
+    call user_iretq_fault_c_handler
+    cli
+9:
+    hlt
+    jmp 9b
+EX_TABLE_ENTRY .Lsyscall_iretq, .Lsyscall_iretq_fault
+
 # --- 64-bit Interrupt / Exception Stubs ---
 .extern irq0_c_handler
 .extern irq1_c_handler

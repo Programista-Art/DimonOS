@@ -1098,6 +1098,8 @@ void default_isr_c_handler(void) {
 void thread_tick(void);   /* defined below */
 static const char *thread_current_name(void);
 static int thread_current_pid(void);
+static void user_kill_current_locked(int64_t exit_code) __attribute__((noreturn));
+static int thread_current_is_user(void);
 
 static uint64_t ex_table_lookup(uint64_t fault_rip) {
     for (const struct ex_table_entry *e = _ex_table_start; e < _ex_table_end; e++) {
@@ -1115,6 +1117,21 @@ void exception_c_handler(struct isr_frame *f) {
             f->rflags &= ~(1ULL << 18); /* Always clear EFLAGS.AC on fixup return */
             return;
         }
+    }
+
+    /* Ring 3 fault containment: kill only the faulting user process, keep kernel & desktop alive. */
+    if ((f->cs & 3ULL) == 3ULL && thread_current_is_user()) {
+        cli();
+        uint64_t cr2 = 0;
+        __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+        const char *name = (f->vector < 32) ? g_exc_names[f->vector] : "Unknown Exception";
+        serial_printf("[USER] Process pid=%d (%s) killed by exception %llu (%s) Err=0x%llX RIP=0x%llX CR2=0x%llX\n",
+                      thread_current_pid(), thread_current_name(),
+                      (unsigned long long)f->vector, name,
+                      (unsigned long long)f->err_code,
+                      (unsigned long long)f->rip,
+                      (unsigned long long)cr2);
+        user_kill_current_locked(-(int64_t)f->vector);
     }
 
     cli();
@@ -1258,6 +1275,10 @@ static const char *thread_current_name(void) {
 
 static int thread_current_pid(void) {
     return g_current ? g_current->pid : -1;
+}
+
+static int thread_current_is_user(void) {
+    return (g_current && g_current->is_user) ? 1 : 0;
 }
 
 static void reap_zombies_locked(void) {
@@ -1485,6 +1506,381 @@ void thread_yield(void) {
     g_slice = TH_TICK_SLICE;
     schedule_locked();
     irq_restore(flags);
+}
+
+/* --- User-Mode Process Lifecycle & Syscall ABI v1 --- */
+extern void enter_usermode_trampoline(uint64_t entry_rip, uint64_t user_rsp) __attribute__((noreturn));
+extern void syscall_entry(void);
+
+struct syscall_frame {
+    uint64_t r15, r14, r13, r12, r10, r9, r8, rbp;
+    uint64_t rdi, rsi, rdx, rbx, rax;
+    uint64_t rip;      /* saved user RIP (rcx) */
+    uint64_t cs;       /* 0x23 */
+    uint64_t rflags;   /* saved user RFLAGS (r11) */
+    uint64_t user_rsp;
+    uint64_t ss;       /* 0x1B */
+};
+
+_Static_assert(sizeof(struct syscall_frame) == 144, "syscall_frame must be 144 bytes");
+_Static_assert(offsetof(struct syscall_frame, rax) == 96, "syscall_frame.rax offset mismatch");
+_Static_assert(offsetof(struct syscall_frame, rip) == 104, "syscall_frame.rip offset mismatch");
+_Static_assert(offsetof(struct syscall_frame, rflags) == 120, "syscall_frame.rflags offset mismatch");
+_Static_assert(offsetof(struct syscall_frame, user_rsp) == 128, "syscall_frame.user_rsp offset mismatch");
+
+static void syscall_init(void) {
+    /* Enable IA32_EFER.SCE (bit 0) for syscall/sysret. */
+    uint64_t efer = rdmsr(MSR_IA32_EFER);
+    efer |= 1ULL;
+    wrmsr(MSR_IA32_EFER, efer);
+
+    /* STAR[47:32] = 0x0008 -> syscall: CS=0x08, SS=0x10.
+     * STAR[63:48] = 0x0010 -> sysretq: SS=(0x10+8)|3=0x1B (UDATA), CS=(0x10+16)|3=0x23 (UCODE64). */
+    uint64_t star = (0x0010ULL << 48) | (0x0008ULL << 32);
+    wrmsr(MSR_IA32_STAR, star);
+
+    wrmsr(MSR_IA32_LSTAR, (uint64_t)(uintptr_t)syscall_entry);
+
+    /* Clear TF(8), IF(9), DF(10), and AC(18) atomically on syscall entry. */
+    uint64_t fmask = (1ULL << 8) | (1ULL << 9) | (1ULL << 10) | (1ULL << 18);
+    wrmsr(MSR_IA32_FMASK, fmask);
+
+    serial_printf("[DimonOS] Syscall ABI v%u active (EFER.SCE=1, STAR=0x%llX, LSTAR=%p, FMASK=0x%llX)\n",
+                  DIMON_SYSCALL_ABI_VERSION,
+                  (unsigned long long)star,
+                  (void *)(uintptr_t)syscall_entry,
+                  (unsigned long long)fmask);
+}
+
+/* Must be called with interrupts disabled (cli). */
+static void user_kill_current_locked(int64_t exit_code) {
+    if (!g_current || !g_current->is_user) {
+        serial_puts("[PANIC] user_kill_current_locked called on non-user thread!\nSystem halted.\n");
+        for (;;) { cli(); hlt(); }
+    }
+    g_current->exit_code = exit_code;
+    g_current->state = TH_ZOMBIE;
+    vmm_as_switch(vmm_kernel_as());
+    schedule_locked();
+    for (;;) {
+        cli();
+        hlt();
+    }
+}
+
+void user_iretq_fault_c_handler(void) {
+    cli();
+    serial_printf("[USER] Process pid=%d (%s) killed: non-canonical syscall return RIP (CVE-2012-0217 iretq #GP)\n",
+                  thread_current_pid(), thread_current_name());
+    user_kill_current_locked(-13);
+}
+
+static int find_free_user_va_range(VmmAddressSpace *as, uint64_t start_hint,
+                                   uint64_t len, uint64_t *out_base) {
+    uint64_t start = start_hint;
+    if (start < USER_MMAP_BASE || start >= USER_MMAP_END || (start & (PAGE_SIZE - 1ULL)) != 0) {
+        start = USER_MMAP_BASE;
+    }
+    uint64_t pages_needed = len / PAGE_SIZE;
+    for (int pass = 0; pass < 2; pass++) {
+        uint64_t cur = (pass == 0) ? start : USER_MMAP_BASE;
+        uint64_t lim = (pass == 0) ? USER_MMAP_END : start;
+        if (lim <= cur || lim - cur < len) continue;
+        while (cur <= lim - len) {
+            uint64_t conflict = 0;
+            for (uint64_t i = 0; i < pages_needed; i++) {
+                if (vmm_as_query_pte(as, (uintptr_t)(cur + i * PAGE_SIZE)) != 0) {
+                    conflict = cur + (i + 1ULL) * PAGE_SIZE;
+                    break;
+                }
+            }
+            if (conflict == 0) {
+                *out_base = cur;
+                return 0;
+            }
+            if (conflict <= cur) break;
+            cur = conflict;
+        }
+    }
+    return -1;
+}
+
+static int64_t sys_debug_write(uint64_t ubuf, uint64_t len) {
+    if (len == 0) return 0;
+    if (len > DIMON_DEBUG_WRITE_MAX) return -DIMON_EINVAL;
+
+    char kbuf[DIMON_DEBUG_WRITE_MAX + 1];
+    if (copy_from_user(kbuf, (const void *)(uintptr_t)ubuf, (size_t)len) != 0) {
+        return -DIMON_EFAULT;
+    }
+    for (size_t i = 0; i < (size_t)len; i++) {
+        uint8_t c = (uint8_t)kbuf[i];
+        if ((c < 0x20u && c != '\n' && c != '\r' && c != '\t') || c >= 0x7Fu) {
+            kbuf[i] = '.';
+        }
+    }
+    kbuf[len] = '\0';
+    serial_puts(kbuf);
+    return (int64_t)len;
+}
+
+static int64_t sys_mem_map_anon(uint64_t hint, uint64_t len, uint64_t prot) {
+    if (!g_current || !g_current->is_user || !g_current->as) return -DIMON_EPERM;
+    if (len == 0 || (len & (PAGE_SIZE - 1ULL)) != 0 || len > DIMON_MMAP_MAX_BYTES) {
+        return -DIMON_EINVAL;
+    }
+    if ((prot & ~DIMON_PROT_ALL) != 0 || !(prot & DIMON_PROT_READ)) {
+        return -DIMON_EINVAL;
+    }
+    /* Strict W^X: reject writable + executable anonymous mappings. */
+    if ((prot & DIMON_PROT_WRITE) && (prot & DIMON_PROT_EXEC)) {
+        return -DIMON_EACCES;
+    }
+
+    VmmAddressSpace *as = g_current->as;
+    uint64_t pages = len / PAGE_SIZE;
+    uint64_t base = 0;
+
+    if (hint != 0) {
+        if ((hint & (PAGE_SIZE - 1ULL)) != 0) return -DIMON_EINVAL;
+        if (hint < USER_MMAP_BASE || hint >= USER_MMAP_END || len > USER_MMAP_END - hint) {
+            return -DIMON_EINVAL;
+        }
+        for (uint64_t i = 0; i < pages; i++) {
+            if (vmm_as_query_pte(as, (uintptr_t)(hint + i * PAGE_SIZE)) != 0) {
+                return -DIMON_EEXIST;
+            }
+        }
+        base = hint;
+    } else {
+        if (find_free_user_va_range(as, g_current->mmap_next, len, &base) != 0) {
+            return -DIMON_ENOMEM;
+        }
+    }
+
+    uint64_t pte_flags = PTE_OWNED;
+    if (prot & DIMON_PROT_WRITE) pte_flags |= PTE_WRITABLE;
+    if (!(prot & DIMON_PROT_EXEC)) pte_flags |= PTE_NX;
+
+    uint64_t mapped = 0;
+    for (uint64_t i = 0; i < pages; i++) {
+        uint64_t pa = pmm_alloc_frame();
+        if (!pa) goto oom;
+        void *hh = vmm_phys_to_hhdm(pa);
+        if (!hh) {
+            pmm_free_frame(pa);
+            goto oom;
+        }
+        memset(hh, 0, PAGE_SIZE);
+        if (vmm_as_map_user_page(as, (uintptr_t)(base + i * PAGE_SIZE), pa, pte_flags) != 0) {
+            pmm_free_frame(pa);
+            goto oom;
+        }
+        mapped++;
+    }
+
+    if (hint == 0) {
+        uint64_t next = base + len;
+        g_current->mmap_next = (next >= USER_MMAP_END || next < USER_MMAP_BASE) ? USER_MMAP_BASE : next;
+    }
+    return (int64_t)base;
+
+oom:
+    for (uint64_t i = 0; i < mapped; i++) {
+        uint64_t pa = 0;
+        if (vmm_as_unmap_user_page(as, (uintptr_t)(base + i * PAGE_SIZE), &pa) == 0 && pa != 0) {
+            pmm_free_frame(pa);
+        }
+    }
+    return -DIMON_ENOMEM;
+}
+
+static int64_t sys_mem_unmap(uint64_t addr, uint64_t len) {
+    if (!g_current || !g_current->is_user || !g_current->as) return -DIMON_EPERM;
+    if (len == 0 || (addr & (PAGE_SIZE - 1ULL)) != 0 || (len & (PAGE_SIZE - 1ULL)) != 0 ||
+        len > DIMON_MMAP_MAX_BYTES) {
+        return -DIMON_EINVAL;
+    }
+    if (addr < USER_MMAP_BASE || addr >= USER_MMAP_END || len > USER_MMAP_END - addr) {
+        return -DIMON_EINVAL;
+    }
+
+    VmmAddressSpace *as = g_current->as;
+    uint64_t pages = len / PAGE_SIZE;
+
+    /* Pre-verify entire range is mapped and owned before modifying any PTE. */
+    for (uint64_t i = 0; i < pages; i++) {
+        uint64_t pte = vmm_as_query_pte(as, (uintptr_t)(addr + i * PAGE_SIZE));
+        if (!(pte & PTE_PRESENT) || !(pte & PTE_USER) || !(pte & PTE_OWNED)) {
+            return -DIMON_EINVAL;
+        }
+    }
+    for (uint64_t i = 0; i < pages; i++) {
+        uint64_t pa = 0;
+        if (vmm_as_unmap_user_page(as, (uintptr_t)(addr + i * PAGE_SIZE), &pa) == 0 && pa != 0) {
+            pmm_free_frame(pa);
+        }
+    }
+    return 0;
+}
+
+void syscall_c_dispatch(struct syscall_frame *f) {
+    if (!f || !g_current || !g_current->is_user) {
+        if (f) f->rax = (uint64_t)(int64_t)(-DIMON_EPERM);
+        return;
+    }
+
+    int64_t ret = -DIMON_ENOSYS;
+    switch (f->rax) {
+    case DIMON_SYS_EXIT: {
+        int64_t code = (int64_t)f->rdi;
+        serial_printf("[USER] Process pid=%d (%s) exited (code=%lld)\n",
+                      g_current->pid, g_current->name, (long long)code);
+        cli();
+        user_kill_current_locked(code);
+        break;
+    }
+    case DIMON_SYS_DEBUG_WRITE:
+        ret = sys_debug_write(f->rdi, f->rsi);
+        break;
+    case DIMON_SYS_YIELD:
+        thread_yield();
+        ret = 0;
+        break;
+    case DIMON_SYS_GET_PID:
+        ret = (int64_t)g_current->pid;
+        break;
+    case DIMON_SYS_MEM_MAP_ANON:
+        ret = sys_mem_map_anon(f->rdi, f->rsi, f->rdx);
+        break;
+    case DIMON_SYS_MEM_UNMAP:
+        ret = sys_mem_unmap(f->rdi, f->rsi);
+        break;
+    default:
+        ret = -DIMON_ENOSYS;
+        break;
+    }
+
+    f->rax = (uint64_t)ret;
+}
+
+static void user_thread_trampoline(void) {
+    reap_zombies_locked();
+    uint64_t entry = g_current->user_entry;
+    uint64_t ursp  = g_current->user_rsp;
+    enter_usermode_trampoline(entry, ursp);
+}
+
+int process_spawn_flat(const char *name, const uint8_t *image, size_t code_bytes, size_t total_bytes) {
+    if (!image || code_bytes == 0 || (code_bytes & (PAGE_SIZE - 1ULL)) != 0 ||
+        total_bytes < code_bytes || total_bytes > 256u * 1024u) {
+        return -1;
+    }
+
+    uintptr_t flags = irq_save();
+    reap_zombies_locked();
+
+    int slot = -1;
+    for (int i = 1; i < MAX_THREADS; i++) {
+        if (g_threads[i].state == TH_FREE) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        irq_restore(flags);
+        return -1;
+    }
+
+    Thread *t = &g_threads[slot];
+    uintptr_t *stk = (uintptr_t *)vmm_alloc_thread_stack(slot, TH_STACK_BYTES);
+    if (!stk) {
+        irq_restore(flags);
+        return -1;
+    }
+    if (vmm_as_create(&t->as_storage) != 0) {
+        vmm_free_thread_stack(slot);
+        irq_restore(flags);
+        return -1;
+    }
+
+    /* Map flat position-independent image at USER_IMAGE_BASE with exact W^X permissions:
+     * code pages R-X | PTE_OWNED, trailing data/BSS pages RW- | PTE_OWNED. */
+    size_t total_pages = (total_bytes + PAGE_SIZE - 1ULL) / PAGE_SIZE;
+    size_t code_pages  = code_bytes / PAGE_SIZE;
+    for (size_t p = 0; p < total_pages; p++) {
+        uint64_t pa = pmm_alloc_frame();
+        void *hh = pa ? vmm_phys_to_hhdm(pa) : NULL;
+        if (!pa || !hh) {
+            if (pa) pmm_free_frame(pa);
+            goto spawn_fail;
+        }
+        memset(hh, 0, PAGE_SIZE);
+        size_t off = p * PAGE_SIZE;
+        size_t copy_n = total_bytes - off;
+        if (copy_n > PAGE_SIZE) copy_n = PAGE_SIZE;
+        memcpy(hh, image + off, copy_n);
+
+        uint64_t pte_flags = (p < code_pages)
+                             ? PTE_OWNED                      /* R-X user code */
+                             : (PTE_WRITABLE | PTE_NX | PTE_OWNED); /* RW- user data */
+        if (vmm_as_map_user_page(&t->as_storage, (uintptr_t)(USER_IMAGE_BASE + off), pa, pte_flags) != 0) {
+            pmm_free_frame(pa);
+            goto spawn_fail;
+        }
+    }
+
+    /* Map 16 KiB user stack [USER_STACK_BASE..USER_STACK_TOP) RW- | PTE_OWNED,
+     * leaving USER_STACK_GUARD below and USER_STACK_TOP above unmapped. */
+    size_t stack_pages = USER_STACK_SIZE / PAGE_SIZE;
+    for (size_t p = 0; p < stack_pages; p++) {
+        uint64_t pa = pmm_alloc_frame();
+        void *hh = pa ? vmm_phys_to_hhdm(pa) : NULL;
+        if (!pa || !hh) {
+            if (pa) pmm_free_frame(pa);
+            goto spawn_fail;
+        }
+        memset(hh, 0, PAGE_SIZE);
+        if (vmm_as_map_user_page(&t->as_storage,
+                                 (uintptr_t)(USER_STACK_BASE + p * PAGE_SIZE),
+                                 pa, PTE_WRITABLE | PTE_NX | PTE_OWNED) != 0) {
+            pmm_free_frame(pa);
+            goto spawn_fail;
+        }
+    }
+
+    t->pid = slot;
+    t->state = TH_READY;
+    t->is_user = 1;
+    t->exit_code = 0;
+    t->ticks = 0;
+    t->entry = NULL;
+    t->as = &t->as_storage;
+    t->stack = stk;
+    uintptr_t stack_top = (uintptr_t)(t->stack + TH_STACK_WORDS) & ~(uintptr_t)15u;
+    t->kstack_top = (uint64_t)stack_top;
+    t->user_entry = USER_IMAGE_BASE;
+    t->user_rsp = USER_STACK_TOP - 16ULL;
+    t->mmap_next = USER_MMAP_BASE;
+    snprintf(t->name, sizeof(t->name), "%s", name ? name : "user");
+
+    struct thread_ctx *ctx = (struct thread_ctx *)(stack_top - sizeof(struct thread_ctx));
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->rip = (uint64_t)(uintptr_t)user_thread_trampoline;
+    t->rsp = (uintptr_t *)ctx;
+
+    int pid = t->pid;
+    irq_restore(flags);
+    return pid;
+
+spawn_fail:
+    vmm_as_destroy(&t->as_storage);
+    vmm_free_thread_stack(slot);
+    memset(t, 0, sizeof(*t));
+    t->pid = -1;
+    t->state = TH_FREE;
+    irq_restore(flags);
+    return -1;
 }
 
 /* Test background worker: advances a 1 Hz uptime counter to prove preemption. */
@@ -2436,6 +2832,7 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
         (uintptr_t)g_ist2_nmi.guard
     };
     vmm_init(g_lfb_base, lfb_bytes, guard_pages, 3, &g_lfb_virt);
+    syscall_init();
 
     /* Initialize Hardware IRQs (IDT/TSS already loaded above) */
     pic_remap();

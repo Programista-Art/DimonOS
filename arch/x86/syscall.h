@@ -41,4 +41,9 @@
 #define DIMON_EINVAL      22
 #define DIMON_ENOSYS      38
 
+#ifdef BAREMETAL
+#include <stddef.h>
+int process_spawn_flat(const char *name, const uint8_t *image, size_t code_bytes, size_t total_bytes);
+#endif
+
 #endif /* ARCH_X86_SYSCALL_H */
