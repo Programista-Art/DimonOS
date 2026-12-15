@@ -155,7 +155,7 @@ In `exception_c_handler(struct isr_frame *f)`:
 
 ## 7. Flat PIC User Test Programs (1B Temporary Loader)
 
-Until Milestone 1C introduces the ELF64 PIE loader, user test binaries (`user/*.c` linked with `user/uapp.ld`, freestanding `-fpie -mno-red-zone -mgeneral-regs-only`) are compiled to flat binary images in `$(REG_BUILD)/user/` and embedded via `.incbin` only when `DIMON_SELFTEST` is defined (keeping the release `dimon-kernel.elf` free of test binaries and selftest symbols). `process_spawn_flat()` maps the page-aligned code prefix as `R-X | PTE_OWNED`, any trailing data pages as `RW- | PTE_OWNED`, and the 16 KiB guarded user stack as `RW- | PTE_OWNED`.
+In Milestone 1B, user test binaries were temporarily loaded as flat images embedded via `.incbin`. In Milestone 1C, the flat loader was removed and replaced by the static PIE ELF64 loader from the FAT16 filesystem (`docs/PHASE1C_ELF_LOADER_DESIGN.md`).
 
 ---
 

@@ -30,7 +30,6 @@
 #define DIMON_PROC_MAX_PAGES  512ULL /* 2 MiB default per-process page limit (image + stack + anon) */
 #endif
 
-#define USER_IMAGE_BASE   0x0000000000400000ULL
 #define USER_PIE_BIAS_MIN 0x0000000010000000ULL
 #define USER_PIE_BIAS_MAX 0x0000000050000000ULL
 #define USER_MMAP_BASE    0x0000001000000000ULL
@@ -55,7 +54,6 @@
 
 #ifdef BAREMETAL
 #include <stddef.h>
-int process_spawn_flat(const char *name, const uint8_t *image, size_t code_bytes, size_t total_bytes);
 int process_spawn_elf_buf(const char *name, const char *argv0, const uint8_t *buf, size_t len);
 int process_spawn_elf_fs(const char *path);
 #endif

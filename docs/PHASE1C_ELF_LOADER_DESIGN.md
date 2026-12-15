@@ -55,7 +55,7 @@ Every ELF file read from disk or passed to `elf64_load_image()` is treated as co
    - For `ET_DYN` (static PIE): choose a 4 KiB-aligned `load_bias` inside `[USER_PIE_BIAS_MIN, USER_PIE_BIAS_MAX)` (`[0x0000000010000000, 0x0000000050000000)`), varied per spawn using an RDTSC + monotonic counter mix so independent PIE instances sit at non-zero randomized bases well above the NULL guard page and well below `USER_MMAP_BASE`.
 
 3. **Per-`PT_LOAD` Validation:**
-   - Reject `p_memsz == 0` or `p_filesz > p_memsz` (`-DIMON_ENOEXEC`).
+   - Reject `p_filesz > p_memsz` (`-DIMON_ENOEXEC`). Empty `p_filesz == 0 && p_memsz == 0` `PT_LOAD` headers (emitted by GNU `ld` for empty read-only sections such as `.eh_frame`) still undergo full flag, congruence, and user VA checks, then map zero pages.
    - Overflow-free file range check: `p_offset <= buf_len && p_filesz <= buf_len - p_offset` (`-DIMON_ENOEXEC`).
    - Page alignment & congruence:
      - `(p_offset & 0xFFFULL) == (p_vaddr & 0xFFFULL)` is mandatory (`-DIMON_ENOEXEC`).

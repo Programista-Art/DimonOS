@@ -133,8 +133,8 @@ static uint64_t elf64_choose_pie_bias(void) {
     mix ^= mix >> 33;
     mix *= 0xFF51AFD7ED558CCDULL;
     mix ^= mix >> 33;
-    /* 262,144 page-aligned slots in [USER_PIE_BIAS_MIN, USER_PIE_BIAS_MAX). */
-    return USER_PIE_BIAS_MIN + ((mix & 0x3FFFFULL) * PAGE_SIZE);
+    /* 131,072 page-aligned slots in [0x10000000, 0x30000000), leaving generous headroom below USER_PIE_BIAS_MAX. */
+    return USER_PIE_BIAS_MIN + ((mix & 0x1FFFFULL) * PAGE_SIZE);
 }
 
 static int is_allowed_phdr_type(uint32_t t) {
@@ -378,7 +378,7 @@ static int elf64_parse_validate(const uint8_t *buf, size_t buf_len,
         if (plan->seg_count >= ELF_MAX_LOAD_SEGS) {
             return -DIMON_ENOEXEC;
         }
-        if (ph.p_memsz == 0 || ph.p_filesz > ph.p_memsz) {
+        if (ph.p_filesz > ph.p_memsz) {
             return -DIMON_ENOEXEC;
         }
         if (ph.p_offset > buf_len || ph.p_filesz > buf_len - ph.p_offset) {
@@ -414,6 +414,14 @@ static int elf64_parse_validate(const uint8_t *buf, size_t buf_len,
             return -DIMON_EINVAL;
         }
         uint64_t vaddr = plan->load_bias + ph.p_vaddr;
+        if (ph.p_memsz == 0) {
+            /* GNU ld can emit an empty 0-byte PT_LOAD (e.g. empty .rodata/.eh_frame).
+             * Flags, congruence, and user VA bounds are still validated above; skip mapping 0 pages. */
+            if (vaddr < USER_VA_MIN || vaddr > USER_IMAGE_MAX) {
+                return -DIMON_EINVAL;
+            }
+            continue;
+        }
         if (ph.p_memsz > UINT64_MAX - vaddr) {
             return -DIMON_EINVAL;
         }

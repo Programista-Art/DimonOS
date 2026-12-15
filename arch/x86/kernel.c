@@ -1937,131 +1937,6 @@ static void user_thread_trampoline(void) {
     enter_usermode_trampoline(entry, ursp);
 }
 
-int process_spawn_flat(const char *name, const uint8_t *image, size_t code_bytes, size_t total_bytes) {
-    if (g_require_smep_smap && (!g_cpu_smep || !g_cpu_smap)) {
-        serial_printf("[SEC] Refusing to start user process '%s': require_smep_smap=1 set but SMEP=%s SMAP=%s\n",
-                      name ? name : "user",
-                      g_cpu_smep ? "ON" : "OFF",
-                      g_cpu_smap ? "ON" : "OFF");
-        return -DIMON_EPERM;
-    }
-    if (!image || code_bytes == 0 || (code_bytes & (PAGE_SIZE - 1ULL)) != 0 ||
-        total_bytes < code_bytes || total_bytes > 256u * 1024u) {
-        return -DIMON_EINVAL;
-    }
-    size_t total_pages = (total_bytes + PAGE_SIZE - 1ULL) / PAGE_SIZE;
-    size_t stack_pages = USER_STACK_SIZE / PAGE_SIZE;
-    if ((uint64_t)(total_pages + stack_pages) > g_proc_max_pages) {
-        return -DIMON_ENOMEM;
-    }
-
-    uintptr_t flags = irq_save();
-    reap_zombies_locked();
-
-    int slot = -1;
-    for (int i = 1; i < MAX_THREADS; i++) {
-        if (g_threads[i].state == TH_FREE) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0) {
-        irq_restore(flags);
-        return -1;
-    }
-
-    Thread *t = &g_threads[slot];
-    uintptr_t *stk = (uintptr_t *)vmm_alloc_thread_stack(slot, TH_STACK_BYTES);
-    if (!stk) {
-        irq_restore(flags);
-        return -1;
-    }
-    if (vmm_as_create(&t->as_storage) != 0) {
-        vmm_free_thread_stack(slot);
-        irq_restore(flags);
-        return -1;
-    }
-
-    /* Map flat position-independent image at USER_IMAGE_BASE with exact W^X permissions:
-     * code pages R-X | PTE_OWNED, trailing data/BSS pages RW- | PTE_OWNED. */
-    size_t code_pages  = code_bytes / PAGE_SIZE;
-    for (size_t p = 0; p < total_pages; p++) {
-        uint64_t pa = pmm_alloc_frame();
-        void *hh = pa ? vmm_phys_to_hhdm(pa) : NULL;
-        if (!pa || !hh) {
-            if (pa) pmm_free_frame(pa);
-            goto spawn_fail;
-        }
-        memset(hh, 0, PAGE_SIZE);
-        size_t off = p * PAGE_SIZE;
-        size_t copy_n = total_bytes - off;
-        if (copy_n > PAGE_SIZE) copy_n = PAGE_SIZE;
-        memcpy(hh, image + off, copy_n);
-
-        uint64_t pte_flags = (p < code_pages)
-                             ? PTE_OWNED                      /* R-X user code */
-                             : (PTE_WRITABLE | PTE_NX | PTE_OWNED); /* RW- user data */
-        if (vmm_as_map_user_page(&t->as_storage, (uintptr_t)(USER_IMAGE_BASE + off), pa, pte_flags) != 0) {
-            pmm_free_frame(pa);
-            goto spawn_fail;
-        }
-    }
-
-    /* Map 16 KiB user stack [USER_STACK_BASE..USER_STACK_TOP) RW- | PTE_OWNED,
-     * leaving USER_STACK_GUARD below and USER_STACK_TOP above unmapped. */
-    for (size_t p = 0; p < stack_pages; p++) {
-        uint64_t pa = pmm_alloc_frame();
-        void *hh = pa ? vmm_phys_to_hhdm(pa) : NULL;
-        if (!pa || !hh) {
-            if (pa) pmm_free_frame(pa);
-            goto spawn_fail;
-        }
-        memset(hh, 0, PAGE_SIZE);
-        if (vmm_as_map_user_page(&t->as_storage,
-                                 (uintptr_t)(USER_STACK_BASE + p * PAGE_SIZE),
-                                 pa, PTE_WRITABLE | PTE_NX | PTE_OWNED) != 0) {
-            pmm_free_frame(pa);
-            goto spawn_fail;
-        }
-    }
-
-    t->pid = slot;
-    t->state = TH_READY;
-    t->is_user = 1;
-    t->kill_pending = 0;
-    t->kill_code = 0;
-    t->in_syscall = 0;
-    t->exit_code = 0;
-    t->ticks = 0;
-    t->entry = NULL;
-    t->as = &t->as_storage;
-    t->stack = stk;
-    uintptr_t stack_top = (uintptr_t)(t->stack + TH_STACK_WORDS) & ~(uintptr_t)15u;
-    t->kstack_top = (uint64_t)stack_top;
-    t->user_entry = USER_IMAGE_BASE;
-    t->user_rsp = USER_STACK_TOP - 16ULL;
-    t->mmap_next = USER_MMAP_BASE;
-    snprintf(t->name, sizeof(t->name), "%s", name ? name : "user");
-
-    struct thread_ctx *ctx = (struct thread_ctx *)(stack_top - sizeof(struct thread_ctx));
-    memset(ctx, 0, sizeof(*ctx));
-    ctx->rip = (uint64_t)(uintptr_t)user_thread_trampoline;
-    t->rsp = (uintptr_t *)ctx;
-
-    int pid = t->pid;
-    irq_restore(flags);
-    return pid;
-
-spawn_fail:
-    vmm_as_destroy(&t->as_storage);
-    vmm_free_thread_stack(slot);
-    memset(t, 0, sizeof(*t));
-    t->pid = -1;
-    t->state = TH_FREE;
-    irq_restore(flags);
-    return -1;
-}
-
 int process_spawn_elf_buf(const char *name, const char *argv0, const uint8_t *buf, size_t len) {
     if (g_require_smep_smap && (!g_cpu_smep || !g_cpu_smap)) {
         serial_printf("[SEC] Refusing to start user process '%s': require_smep_smap=1 set but SMEP=%s SMAP=%s\n",
@@ -3152,19 +3027,6 @@ static void selftest_smap(void) {
     selftest_fail("smap", "SMAP violation did not fault");
 }
 
-extern const uint8_t _user_bin_worker_a_start[],         _user_bin_worker_a_end[];
-extern const uint8_t _user_bin_worker_b_start[],         _user_bin_worker_b_end[];
-extern const uint8_t _user_bin_syscall_neg_start[],      _user_bin_syscall_neg_end[];
-extern const uint8_t _user_bin_crash_null_start[],       _user_bin_crash_null_end[];
-extern const uint8_t _user_bin_crash_code_write_start[], _user_bin_crash_code_write_end[];
-extern const uint8_t _user_bin_crash_kern_read_start[],  _user_bin_crash_kern_read_end[];
-extern const uint8_t _user_bin_crash_priv_start[],       _user_bin_crash_priv_end[];
-extern const uint8_t _user_bin_crash_ud2_start[],        _user_bin_crash_ud2_end[];
-extern const uint8_t _user_bin_crash_div0_start[],       _user_bin_crash_div0_end[];
-extern const uint8_t _user_bin_nmi_spin_start[],         _user_bin_nmi_spin_end[];
-extern const uint8_t _user_bin_mem_hog_start[],          _user_bin_mem_hog_end[];
-extern const uint8_t _user_bin_kill_victim_start[],      _user_bin_kill_victim_end[];
-
 static int selftest_user_count(void) {
     uintptr_t flags = irq_save();
     reap_zombies_locked();
@@ -3277,76 +3139,62 @@ fail:
 static void selftest_usermode(void) {
     uint64_t free_before = pmm_free_frames();
 
-    /* Batch 1: two concurrent user processes interleaving debug_write, yield, and mem_map_anon. */
-    int pa = process_spawn_flat("worker_a", _user_bin_worker_a_start, PAGE_SIZE,
-                                (size_t)(_user_bin_worker_a_end - _user_bin_worker_a_start));
-    int pb = process_spawn_flat("worker_b", _user_bin_worker_b_start, PAGE_SIZE,
-                                (size_t)(_user_bin_worker_b_end - _user_bin_worker_b_start));
-    if (pa <= 0 || pb <= 0) selftest_fail("usermode", "failed to spawn worker_a/worker_b");
-    selftest_wait_users("timeout waiting for worker_a/worker_b");
+    /* Batch 1: two concurrent static PIE ELF64 user processes from FAT16 disk. */
+    int pa = process_spawn_elf_fs("/BIN/WORKERA.ELF");
+    int pb = process_spawn_elf_fs("/BIN/WORKERB.ELF");
+    if (pa <= 0 || pb <= 0) selftest_fail("usermode", "failed to spawn /BIN/WORKERA.ELF or /BIN/WORKERB.ELF");
+    selftest_wait_users("timeout waiting for WORKERA.ELF/WORKERB.ELF");
 
     /* Batch 2: hostile syscall argument negative test suite. */
-    int pn = process_spawn_flat("syscall_neg", _user_bin_syscall_neg_start, PAGE_SIZE,
-                                (size_t)(_user_bin_syscall_neg_end - _user_bin_syscall_neg_start));
-    if (pn <= 0) selftest_fail("usermode", "failed to spawn syscall_neg");
-    selftest_wait_users("timeout waiting for syscall_neg");
+    int pn = process_spawn_elf_fs("/BIN/SYSNEG.ELF");
+    if (pn <= 0) selftest_fail("usermode", "failed to spawn /BIN/SYSNEG.ELF");
+    selftest_wait_users("timeout waiting for SYSNEG.ELF");
 
     /* Batch 3: crash containment (null, code write, kernel read, privileged insn) with healthy survivor. */
-    if (process_spawn_flat("survivor_a", _user_bin_worker_a_start, PAGE_SIZE,
-                           (size_t)(_user_bin_worker_a_end - _user_bin_worker_a_start)) <= 0 ||
-        process_spawn_flat("crash_null", _user_bin_crash_null_start, PAGE_SIZE,
-                           (size_t)(_user_bin_crash_null_end - _user_bin_crash_null_start)) <= 0 ||
-        process_spawn_flat("crash_codewr", _user_bin_crash_code_write_start, PAGE_SIZE,
-                           (size_t)(_user_bin_crash_code_write_end - _user_bin_crash_code_write_start)) <= 0 ||
-        process_spawn_flat("crash_kread", _user_bin_crash_kern_read_start, PAGE_SIZE,
-                           (size_t)(_user_bin_crash_kern_read_end - _user_bin_crash_kern_read_start)) <= 0 ||
-        process_spawn_flat("crash_priv", _user_bin_crash_priv_start, PAGE_SIZE,
-                           (size_t)(_user_bin_crash_priv_end - _user_bin_crash_priv_start)) <= 0) {
-        selftest_fail("usermode", "failed to spawn batch 3 crashers");
+    if (process_spawn_elf_fs("/BIN/WORKERA.ELF") <= 0 ||
+        process_spawn_elf_fs("/BIN/CNULL.ELF") <= 0 ||
+        process_spawn_elf_fs("/BIN/CCODEWR.ELF") <= 0 ||
+        process_spawn_elf_fs("/BIN/CKREAD.ELF") <= 0 ||
+        process_spawn_elf_fs("/BIN/CPRIV.ELF") <= 0) {
+        selftest_fail("usermode", "failed to spawn batch 3 ELF crashers");
     }
-    selftest_wait_users("timeout waiting for batch 3 crashers + survivor_a");
+    selftest_wait_users("timeout waiting for batch 3 crashers + WORKERA.ELF");
 
     /* Batch 4: crash containment (#UD, #DE, CVE-2012-0217 non-canonical sysret) with healthy survivor. */
     uint64_t fb_before = g_syscall_iretq_fallbacks;
-    if (process_spawn_flat("survivor_b", _user_bin_worker_b_start, PAGE_SIZE,
-                           (size_t)(_user_bin_worker_b_end - _user_bin_worker_b_start)) <= 0 ||
-        process_spawn_flat("crash_ud2", _user_bin_crash_ud2_start, PAGE_SIZE,
-                           (size_t)(_user_bin_crash_ud2_end - _user_bin_crash_ud2_start)) <= 0 ||
-        process_spawn_flat("crash_div0", _user_bin_crash_div0_start, PAGE_SIZE,
-                           (size_t)(_user_bin_crash_div0_end - _user_bin_crash_div0_start)) <= 0 ||
+    if (process_spawn_elf_fs("/BIN/WORKERB.ELF") <= 0 ||
+        process_spawn_elf_fs("/BIN/CUD2.ELF") <= 0 ||
+        process_spawn_elf_fs("/BIN/CDIV0.ELF") <= 0 ||
         selftest_spawn_noncanon_sysret() <= 0) {
-        selftest_fail("usermode", "failed to spawn batch 4 crashers");
+        selftest_fail("usermode", "failed to spawn batch 4 ELF crashers");
     }
-    selftest_wait_users("timeout waiting for batch 4 crashers + survivor_b");
+    selftest_wait_users("timeout waiting for batch 4 crashers + WORKERB.ELF");
     uint64_t fb_delta = g_syscall_iretq_fallbacks - fb_before;
     if (fb_delta != 1ULL) {
         selftest_fail("usermode", "non-canonical return RIP did not trigger syscall iretq fallback");
     }
 
-    /* Batch 5: Per-process memory limit (mem_hog + healthy sibling worker_a). */
-    if (process_spawn_flat("mem_hog", _user_bin_mem_hog_start, PAGE_SIZE,
-                           (size_t)(_user_bin_mem_hog_end - _user_bin_mem_hog_start)) <= 0 ||
-        process_spawn_flat("hog_sibling", _user_bin_worker_a_start, PAGE_SIZE,
-                           (size_t)(_user_bin_worker_a_end - _user_bin_worker_a_start)) <= 0) {
-        selftest_fail("usermode", "failed to spawn batch 5 mem_hog + sibling");
+    /* Batch 5: Per-process memory limit (MEMHOG.ELF + healthy sibling WORKERA.ELF). */
+    if (process_spawn_elf_fs("/BIN/MEMHOG.ELF") <= 0 ||
+        process_spawn_elf_fs("/BIN/WORKERA.ELF") <= 0) {
+        selftest_fail("usermode", "failed to spawn batch 5 MEMHOG.ELF + sibling");
     }
-    selftest_wait_users("timeout waiting for mem_hog + sibling");
+    selftest_wait_users("timeout waiting for MEMHOG.ELF + sibling");
 
     /* Batch 6: Deferred kill while victim is suspended inside SYS_YIELD (in_syscall == 1). */
-    int vpid = process_spawn_flat("kill_victim", _user_bin_kill_victim_start, PAGE_SIZE,
-                                  (size_t)(_user_bin_kill_victim_end - _user_bin_kill_victim_start));
-    if (vpid <= 0) selftest_fail("usermode", "failed to spawn kill_victim");
+    int vpid = process_spawn_elf_fs("/BIN/KILLVIC.ELF");
+    if (vpid <= 0) selftest_fail("usermode", "failed to spawn /BIN/KILLVIC.ELF");
     uint32_t tk0 = g_ticks_ms;
     while (!g_threads[vpid].in_syscall) {
-        if (g_ticks_ms - tk0 > 5000u) selftest_fail("usermode", "kill_victim never entered syscall");
+        if (g_ticks_ms - tk0 > 5000u) selftest_fail("usermode", "KILLVIC.ELF never entered syscall");
         thread_yield();
     }
-    if (thread_kill(vpid) != 0) selftest_fail("usermode", "thread_kill(kill_victim) failed");
+    if (thread_kill(vpid) != 0) selftest_fail("usermode", "thread_kill(KILLVIC.ELF) failed");
     if (g_threads[vpid].state == TH_FREE || g_threads[vpid].state == TH_ZOMBIE ||
         !g_threads[vpid].kill_pending) {
         selftest_fail("usermode", "deferred kill reaped mid-syscall instead of deferring");
     }
-    selftest_wait_users("timeout waiting for deferred kill of kill_victim");
+    selftest_wait_users("timeout waiting for deferred kill of KILLVIC.ELF");
 
     /* Ensure final reap and verify exact 0 physical frame leaks across all user processes. */
     if (selftest_user_count() != 0) selftest_fail("usermode", "user processes still active");
@@ -3362,8 +3210,7 @@ static void selftest_usermode(void) {
 
 static void selftest_strict_smep(void) {
     uint64_t free_before = pmm_free_frames();
-    int rc = process_spawn_flat("blocked_user", _user_bin_worker_a_start, PAGE_SIZE,
-                                (size_t)(_user_bin_worker_a_end - _user_bin_worker_a_start));
+    int rc = process_spawn_elf_fs("/BIN/WORKERA.ELF");
     if (rc != -DIMON_EPERM) {
         selftest_fail("strict_smep", "expected -DIMON_EPERM when SMEP/SMAP missing with require_smep_smap=1");
     }
@@ -3371,6 +3218,204 @@ static void selftest_strict_smep(void) {
         selftest_fail("strict_smep", "unexpected active process or frame leak");
     }
     serial_printf("[TEST] strict_smep PASS (refused user process rc=%d leak=0)\n", rc);
+}
+
+static uint64_t selftest_xorshift64(uint64_t *state) {
+    uint64_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    return x;
+}
+
+static void selftest_drain_fuzz_users(uint32_t max_ms) {
+    uint32_t t0 = g_ticks_ms;
+    while (selftest_user_count() > 0 && (g_ticks_ms - t0) < max_ms) {
+        thread_yield();
+    }
+    if (selftest_user_count() > 0) {
+        for (int i = 1; i < MAX_THREADS; i++) {
+            if (g_threads[i].is_user && g_threads[i].state != TH_FREE && g_threads[i].state != TH_ZOMBIE) {
+                thread_kill(i);
+            }
+        }
+        selftest_wait_users("timeout draining fuzz user process");
+    }
+}
+
+static void selftest_elf(void) {
+    uint64_t free_before = pmm_free_frames();
+
+    /* Phase 1: Spawn static PIE /BIN/SPAWNER.ELF from FAT16 disk.
+     * Exercises R_X86_64_RELATIVE relocation, SysV stack argc/argv/auxv, BSS zeroing,
+     * hostile Ring 3 DIMON_SYS_SPAWN checks, and concurrent spawning of WORKERA + WORKERB. */
+    int spid = process_spawn_elf_fs("/BIN/SPAWNER.ELF");
+    if (spid <= 0) selftest_fail("elf", "failed to spawn /BIN/SPAWNER.ELF");
+    selftest_wait_users("timeout waiting for SPAWNER.ELF and its children");
+    if (pmm_free_frames() != free_before) {
+        selftest_fail("elf", "frame leak after SPAWNER.ELF + concurrent children");
+    }
+
+    /* Phase 2: Malformed ELF64 corpus (14 hostile files under /BAD). */
+    static const struct {
+        const char *path;
+        int         expect_rc;
+    } corpus[] = {
+        { "/BAD/TRUNC.ELF",   -DIMON_ENOEXEC },
+        { "/BAD/MAGIC.ELF",   -DIMON_ENOEXEC },
+        { "/BAD/CLASS32.ELF", -DIMON_ENOEXEC },
+        { "/BAD/MACH.ELF",    -DIMON_ENOEXEC },
+        { "/BAD/OVERLAP.ELF", -DIMON_ENOEXEC },
+        { "/BAD/WXSEG.ELF",   -DIMON_EACCES  },
+        { "/BAD/FILESZ.ELF",  -DIMON_ENOEXEC },
+        { "/BAD/OFFOVF.ELF",  -DIMON_ENOEXEC },
+        { "/BAD/KERNVA.ELF",  -DIMON_EINVAL  },
+        { "/BAD/BADREL.ELF",  -DIMON_ENOEXEC },
+        { "/BAD/INTERP.ELF",  -DIMON_ENOEXEC },
+        { "/BAD/XSTACK.ELF",  -DIMON_EACCES  },
+        { "/BAD/RELROWR.ELF", -DIMON_EACCES  },
+        { "/BAD/NEEDED.ELF",  -DIMON_ENOEXEC },
+    };
+    const size_t corpus_n = sizeof(corpus) / sizeof(corpus[0]);
+    for (size_t i = 0; i < corpus_n; i++) {
+        int rc = process_spawn_elf_fs(corpus[i].path);
+        if (rc != corpus[i].expect_rc) {
+            serial_printf("[TEST] elf FAIL: %s returned %d, expected %d\n",
+                          corpus[i].path, rc, corpus[i].expect_rc);
+            selftest_fail("elf", "malformed ELF corpus returned wrong error");
+        }
+        if (selftest_user_count() != 0 || pmm_free_frames() != free_before) {
+            serial_printf("[TEST] elf FAIL: leak or stray proc after %s (before=%llu after=%llu)\n",
+                          corpus[i].path, (unsigned long long)free_before,
+                          (unsigned long long)pmm_free_frames());
+            selftest_fail("elf", "malformed ELF corpus leaked frames");
+        }
+    }
+    serial_printf("[TEST] elf_corpus PASS (%u/%u rejected with expected errno, leak=0)\n",
+                  (unsigned)corpus_n, (unsigned)corpus_n);
+
+    /* Phase 3: Deterministic mutation fuzzer (64 mutated variants of valid static PIE). */
+    Dimon64DirEnt ent;
+    memset(&ent, 0, sizeof(ent));
+    uintptr_t fl = irq_save();
+    int st_rc = g_root_disk ? dimonfs_stat(g_root_disk, "/BIN/SPAWNER.ELF", &ent) : DFS_ERR_NODISK;
+    uint8_t *orig = (st_rc == DFS_OK && ent.size >= 64u && ent.size <= ELF_MAX_FILE_SIZE)
+                    ? (uint8_t *)kmalloc(ent.size) : NULL;
+    uint8_t *mut  = orig ? (uint8_t *)kmalloc(ent.size) : NULL;
+    uint32_t actual = 0;
+    int rd_rc = (orig && mut) ? dimonfs_read(g_root_disk, "/BIN/SPAWNER.ELF", 0, orig, ent.size, &actual) : -1;
+    irq_restore(fl);
+    if (!orig || !mut || rd_rc < 0 || actual != ent.size) {
+        selftest_fail("elf", "failed to load /BIN/SPAWNER.ELF for mutation fuzzer");
+    }
+
+    uint64_t free_fuzz = pmm_free_frames();
+    uint64_t rng = 0xD1A0E1F64C0DE001ULL;
+    const uint32_t fuzz_iters = 64u;
+    uint32_t rejected = 0u, accepted = 0u;
+    static const uint64_t extreme_vals[4] = {
+        0ULL,
+        0x0000800000000000ULL,
+        0xFFFFFFFF80200000ULL,
+        0xFFFFFFFFFFFFF000ULL
+    };
+
+    for (uint32_t it = 0; it < fuzz_iters; it++) {
+        memcpy(mut, orig, actual);
+        size_t mlen = actual;
+        uint32_t mode = it & 7u;
+
+        if (mode == 0u) {
+            /* Flip 1..4 bytes in ELF64 header [0..63]. */
+            uint32_t n = 1u + (uint32_t)(selftest_xorshift64(&rng) & 3u);
+            for (uint32_t k = 0; k < n; k++) {
+                size_t pos = (size_t)(selftest_xorshift64(&rng) % 64u);
+                mut[pos] ^= (uint8_t)(1u << (selftest_xorshift64(&rng) & 7u));
+            }
+        } else if (mode == 1u) {
+            /* Flip 1..4 bytes in program header table [64..min(actual, 512)). */
+            size_t lim = (actual < 512u) ? actual : 512u;
+            uint32_t n = 1u + (uint32_t)(selftest_xorshift64(&rng) & 3u);
+            for (uint32_t k = 0; k < n; k++) {
+                size_t pos = 64u + (size_t)(selftest_xorshift64(&rng) % (lim - 64u));
+                mut[pos] ^= (uint8_t)(0xFFu & (selftest_xorshift64(&rng) | 1u));
+            }
+        } else if (mode == 2u) {
+            /* Overwrite an 8-byte field inside program headers with extreme boundary values. */
+            size_t lim = (actual < 448u) ? actual : 448u;
+            if (lim > 72u) {
+                size_t pos = 64u + ((size_t)(selftest_xorshift64(&rng) % ((lim - 72u) / 8u))) * 8u;
+                uint64_t v = extreme_vals[selftest_xorshift64(&rng) & 3u];
+                memcpy(mut + pos, &v, sizeof(v));
+            }
+        } else if (mode == 3u) {
+            /* Truncate ELF file to random length [0..actual-1]. */
+            mlen = (size_t)(selftest_xorshift64(&rng) % actual);
+        } else if (mode == 4u) {
+            /* Flip 1..8 bytes anywhere in the image (including PT_DYNAMIC / .rela.dyn). */
+            uint32_t n = 1u + (uint32_t)(selftest_xorshift64(&rng) & 7u);
+            for (uint32_t k = 0; k < n; k++) {
+                size_t pos = (size_t)(selftest_xorshift64(&rng) % actual);
+                mut[pos] ^= (uint8_t)(0xFFu & (selftest_xorshift64(&rng) | 1u));
+            }
+        } else if (mode == 5u) {
+            /* Corrupt p_type or p_flags of a random phdr. */
+            size_t ph_idx = (size_t)(selftest_xorshift64(&rng) % 6u);
+            size_t off = 64u + ph_idx * 56u + ((selftest_xorshift64(&rng) & 1u) ? 4u : 0u);
+            if (off + 4u <= actual) {
+                uint32_t v = (uint32_t)selftest_xorshift64(&rng);
+                memcpy(mut + off, &v, sizeof(v));
+            }
+        } else if (mode == 6u) {
+            /* Corrupt e_entry, e_phoff, e_ehsize, e_phentsize, or e_phnum. */
+            size_t hdr_offs[5] = { 24u, 32u, 52u, 54u, 56u };
+            size_t off = hdr_offs[selftest_xorshift64(&rng) % 5u];
+            if (off == 24u || off == 32u) {
+                uint64_t v = extreme_vals[selftest_xorshift64(&rng) & 3u];
+                memcpy(mut + off, &v, sizeof(v));
+            } else {
+                uint16_t v = (uint16_t)selftest_xorshift64(&rng);
+                memcpy(mut + off, &v, sizeof(v));
+            }
+        } else {
+            /* Mutate bytes in the upper data/dynamic/reloc region. */
+            size_t base = (actual > 512u) ? 512u : 64u;
+            uint32_t n = 1u + (uint32_t)(selftest_xorshift64(&rng) & 3u);
+            for (uint32_t k = 0; k < n; k++) {
+                size_t pos = base + (size_t)(selftest_xorshift64(&rng) % (actual - base));
+                mut[pos] ^= (uint8_t)(0xFFu & (selftest_xorshift64(&rng) | 1u));
+            }
+        }
+
+        int rc = process_spawn_elf_buf("fuzz_elf", "/BIN/FUZZ.ELF", mut, mlen);
+        if (rc > 0) {
+            accepted++;
+            selftest_drain_fuzz_users(300u);
+        } else {
+            rejected++;
+        }
+
+        if (pmm_free_frames() != free_fuzz) {
+            serial_printf("[TEST] elf FAIL: fuzz iter=%u leaked frames (before=%llu after=%llu)\n",
+                          (unsigned)it, (unsigned long long)free_fuzz, (unsigned long long)pmm_free_frames());
+            selftest_fail("elf", "mutation fuzzer leaked frames");
+        }
+    }
+
+    fl = irq_save();
+    kfree(mut);
+    kfree(orig);
+    irq_restore(fl);
+
+    if (pmm_free_frames() != free_before) {
+        selftest_fail("elf", "frame leak after mutation fuzzer cleanup");
+    }
+    serial_printf("[TEST] elf_fuzz PASS (iters=%u rejected=%u accepted=%u leak=0)\n",
+                  (unsigned)fuzz_iters, (unsigned)rejected, (unsigned)accepted);
+    serial_printf("[TEST] elf PASS: spawner=OK corpus=%u/%u fuzz=%u leak=0 free_restored=%llu\n",
+                  (unsigned)corpus_n, (unsigned)corpus_n, (unsigned)fuzz_iters,
+                  (unsigned long long)free_before);
 }
 
 static void selftest_nmi(void) {
@@ -3429,9 +3474,9 @@ static void selftest_nmi(void) {
     serial_printf("[TEST] nmi_copy PASS (nmi=%llu iters=%llu)\n",
                   (unsigned long long)(g_nmi_count - nmi0), (unsigned long long)iters);
 
-    /* Phase 2: NMI during an actively running Ring 3 user process.
-     * Map a read-only flag page at 0x50000000 so nmi_spin stays in Ring 3 until
-     * the HMP NMI arrives (zero timing flake on fast or slow TCG hosts). */
+    /* Phase 2: NMI during an actively running Ring 3 ELF64 user process.
+     * Map a read-only flag page at 0x80000000 (above PIE bias range) so NMISPIN.ELF
+     * stays in Ring 3 until the HMP NMI arrives (zero timing flake on any TCG host). */
     uint64_t nmi1 = g_nmi_count;
     uint64_t flag_pa = pmm_alloc_frame();
     volatile uint64_t *flag_hh = flag_pa ? (volatile uint64_t *)vmm_phys_to_hhdm(flag_pa) : NULL;
@@ -3439,12 +3484,11 @@ static void selftest_nmi(void) {
     memset((void *)(uintptr_t)flag_hh, 0, PAGE_SIZE);
 
     uintptr_t fl = irq_save();
-    int pid = process_spawn_flat("nmi_spin", _user_bin_nmi_spin_start, PAGE_SIZE,
-                                 (size_t)(_user_bin_nmi_spin_end - _user_bin_nmi_spin_start));
-    if (pid <= 0 || vmm_as_map_user_page(g_threads[pid].as, (uintptr_t)0x0000000050000000ULL,
+    int pid = process_spawn_elf_fs("/BIN/NMISPIN.ELF");
+    if (pid <= 0 || vmm_as_map_user_page(g_threads[pid].as, (uintptr_t)0x0000000080000000ULL,
                                          flag_pa, PTE_NX | PTE_OWNED) != 0) {
         irq_restore(fl);
-        selftest_fail("nmi", "failed to spawn/map nmi_spin");
+        selftest_fail("nmi", "failed to spawn/map /BIN/NMISPIN.ELF");
     }
     irq_restore(fl);
 
@@ -3563,17 +3607,6 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     thread_init();
     thread_start_workers();
     serial_puts("[DimonOS] Thread scheduler online (round-robin, 10ms quantum).\n");
-#ifdef DIMON_SELFTEST
-    if (cmdline_has_token("test=usermode")) {
-        selftest_usermode();
-    }
-    if (cmdline_has_token("test=nmi")) {
-        selftest_nmi();
-    }
-    if (cmdline_has_token("test=strict_smep")) {
-        selftest_strict_smep();
-    }
-#endif
 
     /* Initialize DimonSystem state and allocate paged VRAM back-buffer via kmalloc */
     static DimonSystem vm;
@@ -3644,6 +3677,18 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     /* Launch the native C desktop (Window Manager + 7 apps).
      * No os.bin / vm_step: all guest logic lives in desktop.c. */
 #ifdef DIMON_SELFTEST
+    if (cmdline_has_token("test=usermode")) {
+        selftest_usermode();
+    }
+    if (cmdline_has_token("test=nmi")) {
+        selftest_nmi();
+    }
+    if (cmdline_has_token("test=strict_smep")) {
+        selftest_strict_smep();
+    }
+    if (cmdline_has_token("test=elf")) {
+        selftest_elf();
+    }
     if (cmdline_has_token("test=napp")) {
         int nrc = desktop_selftest_napp(&vm, "/SNAKE.APP");
         serial_printf("[TEST] NAPP64 /SNAKE.APP 64-bit PIC selftest rc=%d\n", nrc);

@@ -8,6 +8,8 @@ BM_LD   = ld -m elf_x86_64 -z noexecstack -z max-page-size=0x1000
 APP_CC  = gcc -m64
 APP_CFLAGS = -std=c11 -Wall -Wextra -Werror -march=x86-64 -ffreestanding -nostdlib -fno-builtin -fno-tree-loop-distribute-patterns -fpie -fvisibility=hidden -mno-red-zone -mgeneral-regs-only -mno-mmx -mno-sse -mno-sse2 -mno-avx -mno-80387 -fno-stack-protector -fno-stack-clash-protection -fcf-protection=none -O2
 APP_LD  = ld -m elf_x86_64 -z noexecstack --emit-relocs
+USER_CFLAGS = -std=c11 -Wall -Wextra -Werror -march=x86-64 -ffreestanding -nostdlib -fno-builtin -fno-tree-loop-distribute-patterns -fpie -mno-red-zone -mgeneral-regs-only -mno-mmx -mno-sse -mno-sse2 -mno-avx -mno-80387 -fno-stack-protector -fno-stack-clash-protection -fcf-protection=none -fno-asynchronous-unwind-tables -O2
+USER_LDFLAGS = -nostdlib -static-pie -s -Wl,-z,noexecstack,-z,max-page-size=0x1000,--build-id=none
 
 REG_BUILD ?= build/regression
 REG_DISK  = $(REG_BUILD)/test-disk.img
@@ -112,7 +114,7 @@ test: dimon-mkiso apps dimon-disk.img
 	python3 tests/fs_unit_test.py
 	@echo "=== FS unit tests passed ==="
 
-regression: test test-mknapp regression-qemu regression-selftest regression-mm1a regression-usermode regression-persistent regression-uefi
+regression: test test-mknapp regression-qemu regression-selftest regression-mm1a regression-usermode regression-elf regression-persistent regression-uefi
 
 test-mknapp: apps $(REG_BUILD)/apps/BIGCODE.APP
 	python3 tests/mknapp_test.py --build-dir $(REG_BUILD)
@@ -127,92 +129,111 @@ $(REG_BUILD)/apps/BIGCODE.APP: apps/bigcode.c apps/napp.ld napp.h tools/mknapp.p
 	objcopy -O binary $(REG_BUILD)/apps/bigcode.elf $(REG_BUILD)/apps/bigcode.bin
 	python3 tools/mknapp.py $(REG_BUILD)/apps/bigcode.elf $(REG_BUILD)/apps/bigcode.bin $@ BIGCODE
 
-$(REG_DISK): dimon-mkiso apps $(REG_BUILD)/apps/BIGCODE.APP | $(REG_BUILD)
+REG_USER_ELFS = \
+	$(REG_BUILD)/user/WORKERA.ELF \
+	$(REG_BUILD)/user/WORKERB.ELF \
+	$(REG_BUILD)/user/SYSNEG.ELF \
+	$(REG_BUILD)/user/CNULL.ELF \
+	$(REG_BUILD)/user/CCODEWR.ELF \
+	$(REG_BUILD)/user/CKREAD.ELF \
+	$(REG_BUILD)/user/CPRIV.ELF \
+	$(REG_BUILD)/user/CUD2.ELF \
+	$(REG_BUILD)/user/CDIV0.ELF \
+	$(REG_BUILD)/user/NMISPIN.ELF \
+	$(REG_BUILD)/user/MEMHOG.ELF \
+	$(REG_BUILD)/user/KILLVIC.ELF \
+	$(REG_BUILD)/user/SPAWNER.ELF
+
+REG_BAD_ELFS = \
+	TRUNC.ELF MAGIC.ELF CLASS32.ELF MACH.ELF OVERLAP.ELF WXSEG.ELF \
+	FILESZ.ELF OFFOVF.ELF KERNVA.ELF BADREL.ELF INTERP.ELF XSTACK.ELF \
+	RELROWR.ELF NEEDED.ELF
+
+$(REG_BUILD)/user: | $(REG_BUILD)
+	mkdir -p $(REG_BUILD)/user
+
+$(REG_BUILD)/user/crt0.o: user/crt0.S | $(REG_BUILD)/user
+	$(APP_CC) -c -o $@ user/crt0.S
+
+$(REG_BUILD)/user/libdimon.o: user/libdimon.c user/libdimon.h arch/x86/syscall.h | $(REG_BUILD)/user
+	$(APP_CC) $(USER_CFLAGS) -c -o $@ user/libdimon.c
+
+USER_RUNTIME_OBJS = $(REG_BUILD)/user/crt0.o $(REG_BUILD)/user/libdimon.o
+
+$(REG_BUILD)/user/WORKERA.ELF: user/worker.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -DWORKER_TAG=\'A\' -c user/worker.c -o $(REG_BUILD)/user/worker_a.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/worker_a.o
+
+$(REG_BUILD)/user/WORKERB.ELF: user/worker.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -DWORKER_TAG=\'B\' -c user/worker.c -o $(REG_BUILD)/user/worker_b.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/worker_b.o
+
+$(REG_BUILD)/user/SYSNEG.ELF: user/syscall_neg.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -c user/syscall_neg.c -o $(REG_BUILD)/user/syscall_neg.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/syscall_neg.o
+
+$(REG_BUILD)/user/CNULL.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -DCRASH_MODE=1 -c user/crasher.c -o $(REG_BUILD)/user/crash_null.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/crash_null.o
+
+$(REG_BUILD)/user/CCODEWR.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -DCRASH_MODE=2 -c user/crasher.c -o $(REG_BUILD)/user/crash_code_write.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/crash_code_write.o
+
+$(REG_BUILD)/user/CKREAD.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -DCRASH_MODE=3 -c user/crasher.c -o $(REG_BUILD)/user/crash_kern_read.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/crash_kern_read.o
+
+$(REG_BUILD)/user/CPRIV.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -DCRASH_MODE=4 -c user/crasher.c -o $(REG_BUILD)/user/crash_priv.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/crash_priv.o
+
+$(REG_BUILD)/user/CUD2.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -DCRASH_MODE=5 -c user/crasher.c -o $(REG_BUILD)/user/crash_ud2.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/crash_ud2.o
+
+$(REG_BUILD)/user/CDIV0.ELF: user/crasher.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -DCRASH_MODE=6 -c user/crasher.c -o $(REG_BUILD)/user/crash_div0.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/crash_div0.o
+
+$(REG_BUILD)/user/NMISPIN.ELF: user/nmi_spin.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -c user/nmi_spin.c -o $(REG_BUILD)/user/nmi_spin.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/nmi_spin.o
+
+$(REG_BUILD)/user/MEMHOG.ELF: user/mem_hog.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -c user/mem_hog.c -o $(REG_BUILD)/user/mem_hog.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/mem_hog.o
+
+$(REG_BUILD)/user/KILLVIC.ELF: user/kill_victim.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -c user/kill_victim.c -o $(REG_BUILD)/user/kill_victim.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/kill_victim.o
+
+$(REG_BUILD)/user/SPAWNER.ELF: user/spawner.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -c user/spawner.c -o $(REG_BUILD)/user/spawner.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/spawner.o
+
+$(REG_BUILD)/badelf/.stamp: $(REG_BUILD)/user/SPAWNER.ELF tools/mkbadelf.py | $(REG_BUILD)
+	python3 tools/mkbadelf.py --ref-pie $(REG_BUILD)/user/SPAWNER.ELF --out-dir $(REG_BUILD)/badelf
+	touch $@
+
+$(REG_DISK): dimon-mkiso apps $(REG_BUILD)/apps/BIGCODE.APP $(REG_USER_ELFS) $(REG_BUILD)/badelf/.stamp | $(REG_BUILD)
 	mkdir -p $(REG_BUILD)/fixtures
 	python3 -c "import struct; open('$(REG_BUILD)/fixtures/LARGE.TXT','wb').write(b'A'*4500); open('$(REG_BUILD)/fixtures/BADENC.BIN','wb').write(bytes([0xFF, 0xFE, 0xFD, 0xFC, 0x80, 0x81, 0xC0, 0xAF, 0xE0, 0x80])); open('$(REG_BUILD)/fixtures/sub_notes.txt','w').write('Subdirectory notes content\n'); h=bytearray(56); h[0:7]=b'NAPP64\0'; struct.pack_into('<I',h,8,1); struct.pack_into('<I',h,28,4096); struct.pack_into('<I',h,32,4096); h[40:46]=b'OLDVER'; open('$(REG_BUILD)/fixtures/OLDVER.APP','wb').write(bytes(h)+b'\x90'*4096)"
 	./dimon-mkiso -o $@ build/apps/SNAKE.APP:SNAKE.APP $(REG_BUILD)/apps/BIGCODE.APP:BIGCODE.APP $(REG_BUILD)/fixtures/OLDVER.APP:OLDVER.APP $(REG_BUILD)/fixtures/LARGE.TXT:LARGE.TXT $(REG_BUILD)/fixtures/BADENC.BIN:BADENC.BIN --force > $(REG_BUILD)/mkiso.log
 	./dimon-mkiso --mkdir $@ /DOCS >> $(REG_BUILD)/mkiso.log
 	./dimon-mkiso --add $@ $(REG_BUILD)/fixtures/sub_notes.txt:/DOCS/NOTES.TXT >> $(REG_BUILD)/mkiso.log
+	./dimon-mkiso --mkdir $@ /BIN >> $(REG_BUILD)/mkiso.log
+	@for f in $(REG_USER_ELFS); do \
+		base=$$(basename "$$f"); \
+		./dimon-mkiso --add $@ "$$f:/BIN/$$base" >> $(REG_BUILD)/mkiso.log || exit 1; \
+	done
+	./dimon-mkiso --mkdir $@ /BAD >> $(REG_BUILD)/mkiso.log
+	@for name in $(REG_BAD_ELFS); do \
+		./dimon-mkiso --add $@ "$(REG_BUILD)/badelf/$$name:/BAD/$$name" >> $(REG_BUILD)/mkiso.log || exit 1; \
+	done
 
-REG_USER_BINS = \
-	$(REG_BUILD)/user/worker_a.bin \
-	$(REG_BUILD)/user/worker_b.bin \
-	$(REG_BUILD)/user/syscall_neg.bin \
-	$(REG_BUILD)/user/crash_null.bin \
-	$(REG_BUILD)/user/crash_code_write.bin \
-	$(REG_BUILD)/user/crash_kern_read.bin \
-	$(REG_BUILD)/user/crash_priv.bin \
-	$(REG_BUILD)/user/crash_ud2.bin \
-	$(REG_BUILD)/user/crash_div0.bin \
-	$(REG_BUILD)/user/nmi_spin.bin \
-	$(REG_BUILD)/user/mem_hog.bin \
-	$(REG_BUILD)/user/kill_victim.bin
-
-$(REG_BUILD)/user: | $(REG_BUILD)
-	mkdir -p $(REG_BUILD)/user
-
-$(REG_BUILD)/user/worker_a.bin: user/worker.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
-	$(APP_CC) $(APP_CFLAGS) -DWORKER_TAG=\'A\' -c user/worker.c -o $(REG_BUILD)/user/worker_a.o
-	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/worker_a.elf $(REG_BUILD)/user/worker_a.o
-	objcopy -O binary $(REG_BUILD)/user/worker_a.elf $@
-
-$(REG_BUILD)/user/worker_b.bin: user/worker.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
-	$(APP_CC) $(APP_CFLAGS) -DWORKER_TAG=\'B\' -c user/worker.c -o $(REG_BUILD)/user/worker_b.o
-	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/worker_b.elf $(REG_BUILD)/user/worker_b.o
-	objcopy -O binary $(REG_BUILD)/user/worker_b.elf $@
-
-$(REG_BUILD)/user/syscall_neg.bin: user/syscall_neg.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
-	$(APP_CC) $(APP_CFLAGS) -c user/syscall_neg.c -o $(REG_BUILD)/user/syscall_neg.o
-	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/syscall_neg.elf $(REG_BUILD)/user/syscall_neg.o
-	objcopy -O binary $(REG_BUILD)/user/syscall_neg.elf $@
-
-$(REG_BUILD)/user/crash_null.bin: user/crasher.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
-	$(APP_CC) $(APP_CFLAGS) -DCRASH_MODE=1 -c user/crasher.c -o $(REG_BUILD)/user/crash_null.o
-	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/crash_null.elf $(REG_BUILD)/user/crash_null.o
-	objcopy -O binary $(REG_BUILD)/user/crash_null.elf $@
-
-$(REG_BUILD)/user/crash_code_write.bin: user/crasher.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
-	$(APP_CC) $(APP_CFLAGS) -DCRASH_MODE=2 -c user/crasher.c -o $(REG_BUILD)/user/crash_code_write.o
-	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/crash_code_write.elf $(REG_BUILD)/user/crash_code_write.o
-	objcopy -O binary $(REG_BUILD)/user/crash_code_write.elf $@
-
-$(REG_BUILD)/user/crash_kern_read.bin: user/crasher.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
-	$(APP_CC) $(APP_CFLAGS) -DCRASH_MODE=3 -c user/crasher.c -o $(REG_BUILD)/user/crash_kern_read.o
-	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/crash_kern_read.elf $(REG_BUILD)/user/crash_kern_read.o
-	objcopy -O binary $(REG_BUILD)/user/crash_kern_read.elf $@
-
-$(REG_BUILD)/user/crash_priv.bin: user/crasher.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
-	$(APP_CC) $(APP_CFLAGS) -DCRASH_MODE=4 -c user/crasher.c -o $(REG_BUILD)/user/crash_priv.o
-	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/crash_priv.elf $(REG_BUILD)/user/crash_priv.o
-	objcopy -O binary $(REG_BUILD)/user/crash_priv.elf $@
-
-$(REG_BUILD)/user/crash_ud2.bin: user/crasher.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
-	$(APP_CC) $(APP_CFLAGS) -DCRASH_MODE=5 -c user/crasher.c -o $(REG_BUILD)/user/crash_ud2.o
-	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/crash_ud2.elf $(REG_BUILD)/user/crash_ud2.o
-	objcopy -O binary $(REG_BUILD)/user/crash_ud2.elf $@
-
-$(REG_BUILD)/user/crash_div0.bin: user/crasher.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
-	$(APP_CC) $(APP_CFLAGS) -DCRASH_MODE=6 -c user/crasher.c -o $(REG_BUILD)/user/crash_div0.o
-	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/crash_div0.elf $(REG_BUILD)/user/crash_div0.o
-	objcopy -O binary $(REG_BUILD)/user/crash_div0.elf $@
-
-$(REG_BUILD)/user/nmi_spin.bin: user/nmi_spin.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
-	$(APP_CC) $(APP_CFLAGS) -c user/nmi_spin.c -o $(REG_BUILD)/user/nmi_spin.o
-	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/nmi_spin.elf $(REG_BUILD)/user/nmi_spin.o
-	objcopy -O binary $(REG_BUILD)/user/nmi_spin.elf $@
-
-$(REG_BUILD)/user/mem_hog.bin: user/mem_hog.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
-	$(APP_CC) $(APP_CFLAGS) -c user/mem_hog.c -o $(REG_BUILD)/user/mem_hog.o
-	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/mem_hog.elf $(REG_BUILD)/user/mem_hog.o
-	objcopy -O binary $(REG_BUILD)/user/mem_hog.elf $@
-
-$(REG_BUILD)/user/kill_victim.bin: user/kill_victim.c user/user_syscall.h user/uapp.ld arch/x86/syscall.h | $(REG_BUILD)/user
-	$(APP_CC) $(APP_CFLAGS) -c user/kill_victim.c -o $(REG_BUILD)/user/kill_victim.o
-	ld -m elf_x86_64 -z noexecstack -T user/uapp.ld -nostdlib -o $(REG_BUILD)/user/kill_victim.elf $(REG_BUILD)/user/kill_victim.o
-	objcopy -O binary $(REG_BUILD)/user/kill_victim.elf $@
-
-$(REG_BUILD)/boot.o: arch/x86/boot.S $(REG_DISK) $(REG_USER_BINS) | $(REG_BUILD)
-	$(BM_CC) -DDIMON_SELFTEST -DDISK_IMAGE_PATH='"$(abspath $(REG_DISK))"' -Wa,-I,$(abspath $(REG_BUILD)/user) -c -o $@ arch/x86/boot.S
+$(REG_BUILD)/boot.o: arch/x86/boot.S $(REG_DISK) | $(REG_BUILD)
+	$(BM_CC) -DDIMON_SELFTEST -DDISK_IMAGE_PATH='"$(abspath $(REG_DISK))"' -c -o $@ arch/x86/boot.S
 
 $(REG_BUILD)/kernel.o: arch/x86/kernel.c arch/x86/mm.h arch/x86/syscall.h arch/x86/elf.h | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ arch/x86/kernel.c
@@ -261,6 +282,9 @@ regression-mm1a: regression-artifacts
 regression-usermode: regression-artifacts
 	python3 tests/qemu_usermode_test.py --build-dir $(REG_BUILD)
 
+regression-elf: regression-artifacts
+	python3 tests/qemu_elf_test.py --build-dir $(REG_BUILD)
+
 regression-persistent: regression-artifacts
 	python3 tests/qemu_persistent_regression.py --build-dir $(REG_BUILD)
 
@@ -288,5 +312,5 @@ help:
 	@echo "  make run-qemu-persistent  boot ISO + IDE data disk"
 
 .PHONY: all apps disk-new reset-disk baremetal baremetal-iso qemu kill-qemu run-qemu-persistent \
-        test test-mknapp regression regression-artifacts regression-qemu regression-selftest regression-mm1a regression-usermode regression-persistent regression-uefi \
+        test test-mknapp regression regression-artifacts regression-qemu regression-selftest regression-mm1a regression-usermode regression-elf regression-persistent regression-uefi \
         data-disk-new data-disk-new-force data-disk-list clean help

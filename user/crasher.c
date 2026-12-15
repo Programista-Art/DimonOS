@@ -1,4 +1,4 @@
-#include "user_syscall.h"
+#include "libdimon.h"
 
 #define CRASH_NULL       1
 #define CRASH_CODE_WRITE 2
@@ -11,13 +11,12 @@
 #define CRASH_MODE CRASH_NULL
 #endif
 
-__attribute__((section(".text.entry"), noreturn))
-void _start(void) {
+int main(void) {
 #if CRASH_MODE == CRASH_NULL
     volatile uint64_t *p = (volatile uint64_t *)0ULL;
     *p = 0xDEADBEEFULL;
 #elif CRASH_MODE == CRASH_CODE_WRITE
-    volatile uint8_t *code = (volatile uint8_t *)(uintptr_t)_start;
+    volatile uint8_t *code = (volatile uint8_t *)(uintptr_t)&main;
     *code = 0x90;
 #elif CRASH_MODE == CRASH_KERN_READ
     volatile uint64_t *kern = (volatile uint64_t *)0xFFFFFFFF8020C000ULL;
@@ -36,5 +35,5 @@ void _start(void) {
 #error "Unknown CRASH_MODE"
 #endif
     /* Must never be reached; exit with error code if fault did not fire. */
-    u_exit(99);
+    return 99;
 }
