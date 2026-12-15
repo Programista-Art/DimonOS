@@ -486,11 +486,68 @@ def run_smp_fail_ap_nmi_case(root, kernel_elf, grub_cfg, out):
     print(f"PASS {label} (failed_ap1_parked_via_INIT=OK online={online}/4 min_nmi={min_nmi} total_nmi={total_nmi} no_triple_fault=OK desktop=OK)")
 
 
+def run_panic_smp_case(root, kernel_elf, grub_cfg, out):
+    """S0.6: Trigger panic on AP 1 while BSP + APs 2..3 spin busy; verify 1 report,
+    all CPUs halted with IF=0, red panic FB drawn, and survival of subsequent NMIs."""
+    label = "panic_smp_q35_4cpu"
+    iso = make_test_iso(kernel_elf, grub_cfg, out / "iso_build", "test=panic_smp")
+    proc, log_f, serial, monitor, qemu_log = launch_qemu(
+        root, iso, out, machine="q35", cpu="qemu64,+smep,+smap", smp="4",
+        ovmf=False, wait_marker="System halted.",
+    )
+    hmp = HMP(monitor)
+    try:
+        time.sleep(0.3)
+        # Deliver additional NMIs after panic stop to verify stopped CPUs survive cleanly.
+        hmp.cmd("nmi")
+        time.sleep(0.1)
+        hmp.cmd("nmi")
+        time.sleep(0.1)
+        regs = hmp.cmd("info registers -a")
+        # Verify panic red framebuffer background (0x7F, 0x1D, 0x1D) was rendered.
+        ppm = hmp.screenshot(out / "panic.ppm")
+        bg_px = pixel(ppm, 10, 10)
+        assert bg_px == (0x7F, 0x1D, 0x1D), f"[{label}] expected red panic FB pixel, got {bg_px}"
+        hmp.cmd("quit")
+    finally:
+        hmp.close()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=3)
+        log_f.close()
+
+    serial_text = serial.read_text(errors="replace")
+    assert serial_text.count("*** KERNEL PANIC") == 1, f"[{label}] expected exactly 1 panic banner:\n{serial_text}"
+    assert serial_text.count("System halted.") == 1, f"[{label}] expected exactly 1 'System halted.':\n{serial_text}"
+    assert "CPU    : index=1 apic_id=1 (stopped 3/3 other online CPUs)" in serial_text, serial_text
+    assert "selftest panic_smp triggered on AP cpu=1 apic_id=1" in serial_text, serial_text
+
+    # Verify all 4 vCPUs are halted with IF=0 in QEMU HMP register dump.
+    cpu_blocks = re.split(r"(?=CPU#\d+)", regs)
+    checked = 0
+    for blk in cpu_blocks:
+        cm = re.match(r"CPU#(\d+)", blk)
+        if not cm:
+            continue
+        checked += 1
+        assert "HLT=1" in blk, f"[{label}] CPU#{cm.group(1)} is NOT halted:\n{blk}"
+        em = re.search(r"[ER]FL=([0-9a-fA-F]+)", blk)
+        assert em, f"[{label}] could not parse RFL/EFL for CPU#{cm.group(1)}:\n{blk}"
+        efl = int(em.group(1), 16)
+        assert (efl & 0x200) == 0, f"[{label}] CPU#{cm.group(1)} still has IF=1 (RFL=0x{efl:X})"
+    assert checked == 4, f"[{label}] expected 4 CPUs in info registers -a, found {checked}:\n{regs}"
+    print(f"PASS {label} (reports=1 stopped=3/3 all_4_cpus_HLT_IF0=OK post_panic_nmi=OK panic_fb=OK)")
+
+
 def run_release_smp_checks(root, grub_cfg, out):
     rel_elf = root / "dimon-kernel.elf"
     assert rel_elf.exists(), f"missing release kernel {rel_elf}"
     nm = subprocess.run(["nm", str(rel_elf)], capture_output=True, text=True, check=True)
-    for forbidden in ("selftest_smp", "selftest_smp_nmi", "smp_test_unresponsive_ap", "smp_set_selftest_fail_ap"):
+    for forbidden in ("selftest_smp", "selftest_smp_nmi", "selftest_panic_smp",
+                      "smp_test_unresponsive_ap", "smp_set_selftest_fail_ap",
+                      "smp_trigger_selftest_panic"):
         assert forbidden not in nm.stdout, f"release ELF contains selftest symbol {forbidden}"
 
     for label, cmdline, expect_online in [
@@ -584,6 +641,9 @@ def main():
 
     # 5b. S0.1: Failed AP parity rejection -> parked via INIT -> HMP NMI to all CPUs survives cleanly.
     run_smp_fail_ap_nmi_case(root, kernel_elf, grub_cfg, out_base / "smp_fail_ap_nmi")
+
+    # 5c. S0.6: SMP-safe panic triggered on AP 1 while BSP + APs 2..3 spin busy.
+    run_panic_smp_case(root, kernel_elf, grub_cfg, out_base / "panic_smp")
 
     # 6. x2APIC SMP (-smp 4 +x2apic) on q35 BIOS and q35 OVMF.
     for ovmf in (False, True):

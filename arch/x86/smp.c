@@ -117,8 +117,19 @@ static uint32_t          g_online_cap_cnt  = 0;
 static int               g_ipi_pong_en     = 0;
 static SmpEnumCpu        g_enum_scratch[SMP_MAX_CPUS];
 #ifdef DIMON_SELFTEST
-static int               g_selftest_fail_ap_idx = -1;
+static int               g_selftest_fail_ap_idx    = -1;
+static uint32_t          g_selftest_panic_cpu      = 0u;
+static uint64_t          g_selftest_busy_mask      = 0ULL;
+static uint32_t          g_selftest_busy_entered   = 0u;
 void smp_set_selftest_fail_ap(int cpu_idx) { g_selftest_fail_ap_idx = cpu_idx; }
+uint32_t smp_selftest_busy_entered(void) {
+    return __atomic_load_n(&g_selftest_busy_entered, __ATOMIC_ACQUIRE);
+}
+void smp_trigger_selftest_panic(uint32_t target_cpu, uint64_t busy_mask) {
+    __atomic_store_n(&g_selftest_busy_entered, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_selftest_busy_mask, busy_mask, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_selftest_panic_cpu, target_cpu, __ATOMIC_RELEASE);
+}
 #endif
 
 static inline uint64_t smp_rdmsr(uint32_t msr) {
@@ -882,6 +893,23 @@ void ipi_ping_c_handler(void) {
     }
     /* Clear ISR while IF=0 (interrupt gate), then reply to BSP if requested. */
     lapic_eoi();
+#ifdef DIMON_SELFTEST
+    if (cpu && cpu->self == cpu && !cpu->is_bsp) {
+        uint32_t ptarget = __atomic_load_n(&g_selftest_panic_cpu, __ATOMIC_ACQUIRE);
+        if (ptarget != 0u && cpu->cpu_index == ptarget) {
+            kernel_panic("selftest panic_smp triggered on AP cpu=%u apic_id=%u",
+                         (unsigned)cpu->cpu_index, (unsigned)cpu->apic_id);
+        }
+        uint64_t bmask = __atomic_load_n(&g_selftest_busy_mask, __ATOMIC_ACQUIRE);
+        if ((bmask & (1ULL << cpu->cpu_index)) != 0ULL) {
+            __atomic_add_fetch(&g_selftest_busy_entered, 1u, __ATOMIC_RELEASE);
+            for (uint64_t k = 0; ; k++) {
+                __atomic_store_n(&cpu->idle_halts, k, __ATOMIC_RELAXED);
+                __asm__ volatile("pause" : : : "memory");
+            }
+        }
+    }
+#endif
     if (reply_to_bsp) {
         (void)apic_send_ipi(g_bsp_apic_id, APIC_VEC_IPI_PING);
     }

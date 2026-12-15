@@ -421,6 +421,8 @@ static uint32_t  g_lfb_pitch  = 0;
 static uint32_t  g_lfb_width  = 0;
 static uint32_t  g_lfb_height = 0;
 static uint8_t   g_lfb_bpp    = 0;
+static int       g_fb_flushing   = 0;
+static int       g_fb_panic_mode = 0;
 static char      g_cmdline[256];
 
 /* Saved Multiboot2 memory map for PMM initialization */
@@ -1284,6 +1286,11 @@ static void panic_fb_puts(int x, int y, const char *s, uint32_t fg, uint32_t bg)
     }
 }
 
+static void fb_force_unlock_for_panic(void) {
+    __atomic_store_n(&g_fb_panic_mode, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fb_flushing, 0, __ATOMIC_RELEASE);
+}
+
 static void idt_set_gate(int num, uintptr_t base, uint16_t sel, uint8_t ist, uint8_t flags) {
     g_idt[num].offset_low  = (uint16_t)(base & 0xFFFFu);
     g_idt[num].selector    = sel;
@@ -1388,20 +1395,147 @@ static int thread_current_is_user(void);
 extern void user_kill_on_kstack(uint64_t kstack_top, uint64_t vector,
                                 uint64_t err_code, uint64_t rip, uint64_t cr2) __attribute__((noreturn));
 
-static volatile uint64_t g_nmi_count = 0;
-static volatile uint64_t g_nmi_logged = 0;
-static volatile uint64_t g_nmi_last_rip = 0;
-static volatile uint64_t g_nmi_last_cs = 0;
+static uint64_t g_nmi_count = 0;
+static uint64_t g_nmi_logged = 0;
+static uint64_t g_nmi_last_rip = 0;
+static uint64_t g_nmi_last_cs = 0;
+static uint32_t g_nmi_nest_logged_pending = 0u;
+
+/* S0.6: SMP-safe panic coordination (first CPU wins atomic flag; all others stop via NMI). */
+static int      g_panic_claimed        = 0;
+static int      g_panic_stop_requested = 0;
+static uint32_t g_panic_owner_cpu      = 0xFFFFFFFFu;
+
+static CpuLocal *panic_safe_this_cpu(void) {
+    uint64_t gs = rdmsr(MSR_IA32_GS_BASE);
+    if (gs < 0xFFFF800000000000ULL) return NULL;
+    CpuLocal *cpu = (CpuLocal *)(uintptr_t)gs;
+    return (cpu->self == cpu) ? cpu : NULL;
+}
+
+static void panic_claim_and_stop_others(uint32_t *out_cpu_idx, uint32_t *out_apic_id,
+                                        uint32_t *out_stopped, uint32_t *out_expected) {
+    cli();
+    CpuLocal *self = panic_safe_this_cpu();
+    uint32_t self_idx = self ? self->cpu_index : 0u;
+    uint32_t self_apic = self ? self->apic_id : 0u;
+
+    int expected_flag = 0;
+    if (!__atomic_compare_exchange_n(&g_panic_claimed, &expected_flag, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        /* Another CPU already owns the panic report: acknowledge stop and halt forever. */
+        if (self) {
+            __atomic_store_n(&self->stop_ack, 1u, __ATOMIC_RELEASE);
+        }
+        for (;;) {
+            cli();
+            hlt();
+        }
+    }
+
+    __atomic_store_n(&g_panic_owner_cpu, self_idx, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_panic_stop_requested, 1, __ATOMIC_RELEASE);
+
+    uint64_t targets = smp_online_mask();
+    if (self_idx < SMP_MAX_CPUS) {
+        targets &= ~(1ULL << self_idx);
+    }
+
+    uint32_t expected_other = 0u;
+    for (uint32_t i = 0; i < SMP_MAX_CPUS; i++) {
+        if ((targets & (1ULL << i)) != 0ULL) expected_other++;
+    }
+
+    uint32_t stopped = 0u;
+    if (targets != 0ULL && apic_is_active()) {
+        (void)smp_send_nmi_mask(targets);
+        for (uint32_t waited = 0u; waited < 2000u; waited++) {
+            stopped = 0u;
+            for (uint32_t i = 0; i < SMP_MAX_CPUS; i++) {
+                if ((targets & (1ULL << i)) == 0ULL) continue;
+                if (__atomic_load_n(&g_cpus[i].stop_ack, __ATOMIC_ACQUIRE) != 0u) {
+                    stopped++;
+                }
+            }
+            if (stopped >= expected_other) break;
+            apic_delay_us(100u);
+        }
+    }
+
+    serial_force_unlock_for_panic();
+    fb_force_unlock_for_panic();
+    speaker_stop();
+
+    if (out_cpu_idx)  *out_cpu_idx  = self_idx;
+    if (out_apic_id)  *out_apic_id  = self_apic;
+    if (out_stopped)  *out_stopped  = stopped;
+    if (out_expected) *out_expected = expected_other;
+}
+
+void kernel_panic(const char *fmt, ...) {
+    uint32_t cpu_idx = 0u, apic_id = 0u, stopped = 0u, expected = 0u;
+    panic_claim_and_stop_others(&cpu_idx, &apic_id, &stopped, &expected);
+
+    static char msg[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt ? fmt : "(no reason)", ap);
+    va_end(ap);
+
+    int tpid = (cpu_idx == 0u) ? thread_current_pid() : -1;
+    const char *tname = (cpu_idx == 0u) ? thread_current_name() : "(ap-idle)";
+
+    serial_puts("\n=======================================================\n");
+    serial_puts("  *** KERNEL PANIC ***\n");
+    serial_puts("=======================================================\n");
+    serial_printf("CPU    : index=%u apic_id=%u (stopped %u/%u other online CPUs)\n",
+                  (unsigned)cpu_idx, (unsigned)apic_id,
+                  (unsigned)stopped, (unsigned)expected);
+    serial_printf("Reason : %s\n", msg);
+    serial_printf("Thread : pid=%d name=%s\n", tpid, tname);
+    serial_puts("System halted.\n");
+
+    const uint32_t bg = 0xFF7F1D1Du;
+    const uint32_t fg = 0xFFFFFFFFu;
+    const uint32_t hi = 0xFFFDE047u;
+    panic_fb_clear(bg);
+    static char line[128];
+    int y = 24;
+    panic_fb_puts(24, y, "*** KERNEL PANIC (x86_64) ***", hi, bg); y += 28;
+    snprintf(line, sizeof(line), "CPU   : index=%u apic_id=%u (stopped %u/%u others)",
+             (unsigned)cpu_idx, (unsigned)apic_id, (unsigned)stopped, (unsigned)expected);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "Reason: %.110s", msg);
+    panic_fb_puts(24, y, line, fg, bg); y += 20;
+    snprintf(line, sizeof(line), "Thread: pid=%d name=%s", tpid, tname);
+    panic_fb_puts(24, y, line, fg, bg); y += 28;
+    panic_fb_puts(24, y, "System halted.", hi, bg);
+
+    for (;;) {
+        cli();
+        hlt();
+    }
+}
 
 /* Deferred NMI logger — always called outside NMI context (never touches UART in NMI). */
 static void nmi_flush_log(void) {
+    if (__atomic_exchange_n(&g_nmi_nest_logged_pending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        uint32_t n = cpu_count_total();
+        for (uint32_t i = 0; i < n; i++) {
+            uint64_t v = __atomic_load_n(&g_cpus[i].nmi_nest_violations, __ATOMIC_ACQUIRE);
+            if (v != 0ULL) {
+                serial_printf("[ERROR] NMI: nested NMI violation detected on cpu=%u (count=%llu)\n",
+                              (unsigned)i, (unsigned long long)v);
+            }
+        }
+    }
     uint64_t count = __atomic_load_n(&g_nmi_count, __ATOMIC_ACQUIRE);
     if (count == g_nmi_logged) return;
     uintptr_t flags = irq_save();
     count = __atomic_load_n(&g_nmi_count, __ATOMIC_ACQUIRE);
     if (count != g_nmi_logged) {
-        uint64_t rip = g_nmi_last_rip;
-        uint64_t cs  = g_nmi_last_cs;
+        uint64_t rip = __atomic_load_n(&g_nmi_last_rip, __ATOMIC_RELAXED);
+        uint64_t cs  = __atomic_load_n(&g_nmi_last_cs,  __ATOMIC_RELAXED);
         g_nmi_logged = count;
         irq_restore(flags);
         serial_printf("[NMI] Received NMI #%llu (CPL=%u RIP=0x%llX CS=0x%llX); deferred log (resumed).\n",
@@ -1427,20 +1561,53 @@ static uint64_t ex_table_lookup(uint64_t fault_rip) {
  * isr_paranoid_common_stub, which validates IA32_GS_BASE against the per-CPU
  * pointer stored at the top of the IST stack before calling here. */
 void exception_c_handler(struct isr_frame *f) {
-    /* NMI (vector 2) is an asynchronous kernel event: never log or touch UART/locks
-     * in NMI context, never trigger a fixup, never kill a user process, and never panic.
-     * Only update this CPU's lock-free per-CPU NMI counters and resume cleanly. */
+    /* NMI (vector 2) runs on IST2 and MUST NEVER fault, touch UART/locks, invoke
+     * ex_table fixups, or execute iretq early (doing so unblocks NMIs and allows a
+     * second NMI to overwrite the active IST2 frame). */
     if (f->vector == 2ULL) {
         CpuLocal *cpu = this_cpu();
+
+        /* S0.6: Directed stop-CPU NMI IPI from kernel_panic() / fatal exception.
+         * Check BEFORE nmi_depth so a stopped CPU survives any further NMIs cleanly. */
+        if (__atomic_load_n(&g_panic_stop_requested, __ATOMIC_ACQUIRE) != 0) {
+            uint32_t owner = __atomic_load_n(&g_panic_owner_cpu, __ATOMIC_ACQUIRE);
+            if (!cpu || cpu->self != cpu || cpu->cpu_index != owner) {
+                if (cpu && cpu->self == cpu) {
+                    __atomic_store_n(&cpu->stop_ack, 1u, __ATOMIC_RELEASE);
+                }
+                for (;;) {
+                    cli();
+                    hlt();
+                }
+            }
+            /* External NMI arrived on the panic-owning CPU while printing: ignore. */
+            return;
+        }
+
         if (cpu && cpu->self == cpu) {
+            /* S0.5: Detect any illegal nested NMI on IST2. */
+            int32_t prev_depth = __atomic_fetch_add(&cpu->nmi_depth, 1, __ATOMIC_ACQ_REL);
+            if (prev_depth != 0) {
+                __atomic_fetch_add(&cpu->nmi_nest_violations, 1ULL, __ATOMIC_ACQ_REL);
+                __atomic_fetch_sub(&cpu->nmi_depth, 1, __ATOMIC_ACQ_REL);
+#ifdef DIMON_SELFTEST
+                kernel_panic("nested NMI on IST2 detected (cpu=%u prev_depth=%d rip=0x%llX)",
+                             (unsigned)cpu->cpu_index, (int)prev_depth,
+                             (unsigned long long)f->rip);
+#else
+                __atomic_store_n(&g_nmi_nest_logged_pending, 1u, __ATOMIC_RELEASE);
+                return;
+#endif
+            }
             __atomic_store_n(&cpu->nmi_gs_ok, 1u, __ATOMIC_RELEASE);
             cpu->nmi_last_rip = f->rip;
             cpu->nmi_last_cs  = f->cs;
             __atomic_add_fetch(&cpu->nmi_count, 1ULL, __ATOMIC_RELEASE);
             if (cpu->is_bsp) {
-                g_nmi_last_rip = f->rip;
-                g_nmi_last_cs  = f->cs;
+                __atomic_store_n(&g_nmi_last_rip, f->rip, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_nmi_last_cs,  f->cs,  __ATOMIC_RELAXED);
             }
+            __atomic_fetch_sub(&cpu->nmi_depth, 1, __ATOMIC_ACQ_REL);
         }
         __atomic_add_fetch(&g_nmi_count, 1ULL, __ATOMIC_RELEASE);
         return;
@@ -1473,22 +1640,23 @@ void exception_c_handler(struct isr_frame *f) {
         }
     }
 
-    cli();
-    serial_force_unlock_for_panic();
-    speaker_stop();
+    uint32_t panic_cpu_idx = 0u, panic_apic_id = 0u, stopped_others = 0u, expected_others = 0u;
+    panic_claim_and_stop_others(&panic_cpu_idx, &panic_apic_id, &stopped_others, &expected_others);
 
     uint64_t cr2 = 0, cr3 = 0;
     __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
-    CpuLocal *panic_cpu = this_cpu();
-    uint32_t panic_cpu_idx = (panic_cpu && panic_cpu->self == panic_cpu) ? panic_cpu->cpu_index : 0u;
-    uint32_t panic_apic_id = (panic_cpu && panic_cpu->self == panic_cpu) ? panic_cpu->apic_id   : 0u;
+
+    int tpid = (panic_cpu_idx == 0u) ? thread_current_pid() : -1;
+    const char *tname = (panic_cpu_idx == 0u) ? thread_current_name() : "(ap-idle)";
 
     const char *name = (f->vector < 32) ? g_exc_names[f->vector] : "Unknown Exception";
     serial_puts("\n=======================================================\n");
     serial_puts("  *** KERNEL PANIC: CPU EXCEPTION ***\n");
     serial_puts("=======================================================\n");
-    serial_printf("CPU    : index=%u apic_id=%u\n", panic_cpu_idx, panic_apic_id);
+    serial_printf("CPU    : index=%u apic_id=%u (stopped %u/%u other online CPUs)\n",
+                  (unsigned)panic_cpu_idx, (unsigned)panic_apic_id,
+                  (unsigned)stopped_others, (unsigned)expected_others);
     serial_printf("Vector : %llu (%s)\n", (unsigned long long)f->vector, name);
     serial_printf("ErrCode: 0x%llX\n", (unsigned long long)f->err_code);
     serial_printf("RIP    : 0x%llX  CS: 0x%llX  RFLAGS: 0x%llX\n",
@@ -1507,14 +1675,14 @@ void exception_c_handler(struct isr_frame *f) {
                   (unsigned long long)f->r12, (unsigned long long)f->r13,
                   (unsigned long long)f->r14, (unsigned long long)f->r15);
     serial_printf("CR2    : 0x%llX  CR3: 0x%llX\n", (unsigned long long)cr2, (unsigned long long)cr3);
-    serial_printf("Thread : pid=%d name=%s\n", thread_current_pid(), thread_current_name());
+    serial_printf("Thread : pid=%d name=%s\n", tpid, tname);
     serial_puts("System halted.\n");
 
     const uint32_t bg = 0xFF7F1D1Du;
     const uint32_t fg = 0xFFFFFFFFu;
     const uint32_t hi = 0xFFFDE047u;
     panic_fb_clear(bg);
-    char line[128];
+    static char line[128];
     int y = 24;
     panic_fb_puts(24, y, "*** KERNEL PANIC: CPU EXCEPTION (x86_64) ***", hi, bg); y += 28;
     snprintf(line, sizeof(line), "Vector : %llu (%s)", (unsigned long long)f->vector, name);
@@ -1539,7 +1707,7 @@ void exception_c_handler(struct isr_frame *f) {
     snprintf(line, sizeof(line), "CR2: 0x%llX  CR3: 0x%llX",
              (unsigned long long)cr2, (unsigned long long)cr3);
     panic_fb_puts(24, y, line, fg, bg); y += 20;
-    snprintf(line, sizeof(line), "Thread: pid=%d name=%s", thread_current_pid(), thread_current_name());
+    snprintf(line, sizeof(line), "Thread: pid=%d name=%s", tpid, tname);
     panic_fb_puts(24, y, line, fg, bg); y += 28;
     panic_fb_puts(24, y, "System halted.", hi, bg);
 
@@ -3057,8 +3225,10 @@ static uint32_t g_present[DIMON64_LFB_WIDTH * DIMON64_LFB_HEIGHT]
     __attribute__((aligned(16)));
 
 static void on_baremetal_gui_flush(void *userdata) {
+    if (__atomic_load_n(&g_fb_panic_mode, __ATOMIC_ACQUIRE) != 0) return;
     VM *vm = (VM *)userdata;
     if (!vm || !vm->mem || !g_lfb_virt) return;
+    __atomic_store_n(&g_fb_flushing, 1, __ATOMIC_RELEASE);
 
     const uint8_t *src = vm->mem;
     int w = DIMON64_LFB_WIDTH;
@@ -3118,6 +3288,7 @@ static void on_baremetal_gui_flush(void *userdata) {
             }
         }
     }
+    __atomic_store_n(&g_fb_flushing, 0, __ATOMIC_RELEASE);
 }
 
 static void on_baremetal_gui_init(void *userdata) {
@@ -5560,8 +5731,10 @@ static void selftest_smp_nmi(void) {
         if (__atomic_load_n(&g_cpus[i].state, __ATOMIC_ACQUIRE) != CPU_ONLINE) continue;
         uint64_t delta = __atomic_load_n(&g_cpus[i].nmi_count, __ATOMIC_ACQUIRE) - nmi_before[i];
         uint8_t  gs_ok = __atomic_load_n(&g_cpus[i].nmi_gs_ok, __ATOMIC_ACQUIRE);
-        if (delta == 0ULL || gs_ok != 1u) {
-            selftest_fail("smp_nmi", "CPU missing NMI count or valid GS after NMI");
+        int32_t  depth = __atomic_load_n(&g_cpus[i].nmi_depth, __ATOMIC_ACQUIRE);
+        uint64_t nests = __atomic_load_n(&g_cpus[i].nmi_nest_violations, __ATOMIC_ACQUIRE);
+        if (delta == 0ULL || gs_ok != 1u || depth != 0 || nests != 0ULL) {
+            selftest_fail("smp_nmi", "CPU missing NMI count, valid GS, or clean nmi_depth after NMI");
         }
         if (delta < min_nmi) min_nmi = delta;
         sum_nmi += delta;
@@ -5584,6 +5757,60 @@ static void selftest_smp_nmi(void) {
     serial_printf("[TEST] smp_nmi PASS: online=%u min_nmi=%llu total_nmi=%llu all_gs_ok=1 post_ipi=OK leak=0 free_restored=%llu\n",
                   (unsigned)online, (unsigned long long)min_nmi, (unsigned long long)sum_nmi,
                   (unsigned long long)free_before);
+}
+
+/* S0.6: Trigger kernel_panic() on AP 1 while BSP and all remaining online APs are
+ * actively busy-spinning; verifies single panic report and directed NMI stop-CPU. */
+static void selftest_panic_smp(void) {
+    uint32_t total  = cpu_count_total();
+    uint32_t online = cpu_count_online();
+    if (online < 2u) {
+        selftest_fail("panic_smp", "expected >= 2 online CPUs for SMP panic test");
+    }
+
+    uint32_t target_ap = 0u;
+    for (uint32_t i = 1u; i < total; i++) {
+        if (__atomic_load_n(&g_cpus[i].state, __ATOMIC_ACQUIRE) == CPU_ONLINE) {
+            target_ap = i;
+            break;
+        }
+    }
+    if (target_ap == 0u) {
+        selftest_fail("panic_smp", "no online AP found");
+    }
+
+    uint64_t busy_mask = smp_online_mask() & ~(1ULL << 0) & ~(1ULL << target_ap);
+    uint32_t expected_busy = 0u;
+    for (uint32_t i = 0; i < SMP_MAX_CPUS; i++) {
+        if ((busy_mask & (1ULL << i)) != 0ULL) expected_busy++;
+    }
+
+    smp_trigger_selftest_panic(target_ap, busy_mask);
+    if (busy_mask != 0ULL) {
+        if (smp_send_ipi_mask(busy_mask, APIC_VEC_IPI_PING) != 0) {
+            selftest_fail("panic_smp", "failed to send busy-spin IPI to other APs");
+        }
+        uint32_t t0 = g_ticks_ms;
+        while (smp_selftest_busy_entered() < expected_busy) {
+            if (g_ticks_ms - t0 > 3000u) {
+                selftest_fail("panic_smp", "timeout waiting for other APs to enter busy spin");
+            }
+            __asm__ volatile("pause");
+        }
+    }
+
+    serial_printf("[TEST] panic_smp armed: triggering panic on AP cpu=%u while BSP + %u other APs spin busy\n",
+                  (unsigned)target_ap, (unsigned)expected_busy);
+    if (apic_send_ipi(g_cpus[target_ap].apic_id, APIC_VEC_IPI_PING) != 0) {
+        selftest_fail("panic_smp", "failed to trigger panic IPI on target AP");
+    }
+
+    /* Actively busy-spin on BSP so BSP is NOT halted when AP 1 stops it via NMI IPI. */
+    CpuLocal *bsp = this_cpu();
+    for (uint64_t k = 0; ; k++) {
+        __atomic_store_n(&bsp->idle_halts, k, __ATOMIC_RELAXED);
+        __asm__ volatile("pause" : : : "memory");
+    }
 }
 #endif
 
@@ -5817,6 +6044,9 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     }
     if (cmdline_has_token("test=smp_nmi")) {
         selftest_smp_nmi();
+    }
+    if (cmdline_has_token("test=panic_smp")) {
+        selftest_panic_smp();
     }
     if (apic_fault_name != NULL) {
         if (apic_is_active()) {

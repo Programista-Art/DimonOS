@@ -65,6 +65,9 @@ int smp_test_unresponsive_ap(uint32_t fake_apic_id, uint64_t *out_elapsed_us);
 /* S0.1 selftest hook: force the given AP cpu_index to fail parity check so BSP
  * parks it back into wait-for-SIPI via INIT. */
 void smp_set_selftest_fail_ap(int cpu_idx);
+/* S0.6 selftest hook: trigger kernel_panic() on target_cpu while busy_mask APs spin. */
+void smp_trigger_selftest_panic(uint32_t target_cpu, uint64_t busy_mask);
+uint32_t smp_selftest_busy_entered(void);
 #endif
 
 #endif /* DIMON_ARCH_X86_SMP_H */

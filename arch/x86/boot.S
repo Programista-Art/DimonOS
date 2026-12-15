@@ -886,6 +886,13 @@ ISR_NOERR          31
 # Never trust CS: compare live IA32_GS_BASE against the expected CpuLocal * stored
 # at 176(%rsp) (top of this CPU's IST stack), establish kernel GS safely, and
 # restore the exact prior GS state on exit.
+#
+# S0.5 Nested NMI invariant (IST2):
+#   On vector 2 (NMI), neither this stub nor exception_c_handler() may ever fault
+#   (#PF/#GP/#DB/#BP), acquire locks, touch UART, invoke ex_table fixups, or execute
+#   iretq before returning from exception_c_handler(). Executing iretq early unblocks
+#   NMIs in hardware and lets a second NMI overwrite the live IST2 stack frame.
+#   Every instruction below accesses only mapped IST2 stack slots and canonical MSRs.
 isr_paranoid_common_stub:
     PUSH_ALL_GPRS
     movl $0xC0000101, %ecx     # MSR_IA32_GS_BASE
