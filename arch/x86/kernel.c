@@ -808,30 +808,69 @@ static uint64_t read_tsc_u64(void) {
     return ((uint64_t)hi << 32) | (uint64_t)lo;
 }
 
-uint64_t arch_random_u64(void) {
-    if (g_cpu_rdseed) {
-        for (int tries = 0; tries < 16; tries++) {
-            uint64_t val = 0;
-            uint8_t ok = 0;
-            __asm__ volatile("rdseed %0; setc %1" : "=r"(val), "=qm"(ok) : : "cc");
-            if (ok) return val;
-        }
-    }
-    if (g_cpu_rdrand) {
-        for (int tries = 0; tries < 16; tries++) {
-            uint64_t val = 0;
-            uint8_t ok = 0;
-            __asm__ volatile("rdrand %0; setc %1" : "=r"(val), "=qm"(ok) : : "cc");
-            if (ok) return val;
-        }
-    }
-    /* Weak fallback: SplitMix64 mixed with live TSC (logged as weak at boot). */
+static int g_hw_rng_fallback_warned = 0;
+
+static int hw_rdseed_try(uint64_t *out) {
+    uint64_t val = 0;
+    uint8_t ok = 0;
+    __asm__ volatile("rdseed %0; setc %1" : "=r"(val), "=qm"(ok) : : "cc");
+    *out = val;
+    return ok ? 1 : 0;
+}
+
+static int hw_rdrand_try(uint64_t *out) {
+    uint64_t val = 0;
+    uint8_t ok = 0;
+    __asm__ volatile("rdrand %0; setc %1" : "=r"(val), "=qm"(ok) : : "cc");
+    *out = val;
+    return ok ? 1 : 0;
+}
+
+static uint64_t arch_random_weak_prng(void) {
     uintptr_t fl = irq_save();
     uint64_t z = (g_prng_state += 0x9E3779B97F4A7C15ULL) ^ read_tsc_u64();
     irq_restore(fl);
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
     return z ^ (z >> 31);
+}
+
+/* Reject 0 and 0xFFFFFFFFFFFFFFFF from RDSEED/RDRAND (known AMD erratum) and
+ * fall back to the logged weak TSC-mixed PRNG if hardware RNG keeps failing. */
+static uint64_t arch_random_u64_with_ops(int (*rdseed_fn)(uint64_t *),
+                                         int (*rdrand_fn)(uint64_t *),
+                                         int *out_used_fallback) {
+    if (out_used_fallback) *out_used_fallback = 0;
+    if (rdseed_fn) {
+        for (int tries = 0; tries < 16; tries++) {
+            uint64_t val = 0;
+            if (rdseed_fn(&val) && val != 0ULL && val != ~0ULL) {
+                return val;
+            }
+        }
+    }
+    if (rdrand_fn) {
+        for (int tries = 0; tries < 16; tries++) {
+            uint64_t val = 0;
+            if (rdrand_fn(&val) && val != 0ULL && val != ~0ULL) {
+                return val;
+            }
+        }
+    }
+    if (rdseed_fn || rdrand_fn) {
+        if (!g_hw_rng_fallback_warned) {
+            g_hw_rng_fallback_warned = 1;
+            serial_puts("[WARN] Hardware RNG (RDSEED/RDRAND) failed or returned 0/0xFFFFFFFFFFFFFFFF; falling back to weak TSC-mixed PRNG\n");
+        }
+    }
+    if (out_used_fallback) *out_used_fallback = 1;
+    return arch_random_weak_prng();
+}
+
+uint64_t arch_random_u64(void) {
+    return arch_random_u64_with_ops(g_cpu_rdseed ? hw_rdseed_try : NULL,
+                                    g_cpu_rdrand ? hw_rdrand_try : NULL,
+                                    NULL);
 }
 
 static void cpu_security_init(void) {
@@ -1422,21 +1461,25 @@ static uint32_t g_uptime_secs = 0;   /* advanced by the test worker */
 static uint64_t g_next_proc_gen = 0;
 static uint32_t g_user_proc_count = 0;
 static volatile int g_fs_lock = 0;
+static volatile uint64_t g_fs_lock_acquires = 0;
+static volatile uint64_t g_fs_lock_contentions = 0;
 
-static void fs_lock(void) {
+void dimonfs_lock(void) {
     for (;;) {
         uintptr_t fl = irq_save();
         if (!g_fs_lock) {
             g_fs_lock = 1;
+            g_fs_lock_acquires++;
             irq_restore(fl);
             return;
         }
+        g_fs_lock_contentions++;
         irq_restore(fl);
         thread_yield();
     }
 }
 
-static void fs_unlock(void) {
+void dimonfs_unlock(void) {
     uintptr_t fl = irq_save();
     g_fs_lock = 0;
     irq_restore(fl);
@@ -2371,10 +2414,8 @@ static int process_spawn_elf_fs_internal(const char *path, uint64_t req_max_page
     int mrc = resolve_spawn_max_pages(req_max_pages, from_user, &eff_max_pages);
     if (mrc != 0) return mrc;
 
-    /* Read the executable from FAT16 with interrupts ENABLED (serialized via fs_lock). */
-    fs_lock();
-    if (!g_root_disk || !g_root_disk->disk_data || g_root_disk->disk_sectors == 0) {
-        fs_unlock();
+    /* Read the executable from FAT16 with interrupts ENABLED (serialized inside dimonfs). */
+    if (!g_root_disk) {
         return -DIMON_ENOENT;
     }
 
@@ -2382,29 +2423,24 @@ static int process_spawn_elf_fs_internal(const char *path, uint64_t req_max_page
     memset(&ent, 0, sizeof(ent));
     int drc = dimonfs_stat(g_root_disk, path, &ent);
     if (drc != DFS_OK) {
-        fs_unlock();
-        if (drc == DFS_ERR_NOT_FOUND) return -DIMON_ENOENT;
+        if (drc == DFS_ERR_NODISK || drc == DFS_ERR_NOT_FOUND) return -DIMON_ENOENT;
         if (drc == DFS_ERR_IS_DIR) return -DIMON_EACCES;
         return -DIMON_EINVAL;
     }
     if (ent.attributes & 0x10u) {
-        fs_unlock();
         return -DIMON_EACCES;
     }
     if (ent.size < 64u || ent.size > ELF_MAX_FILE_SIZE) {
-        fs_unlock();
         return -DIMON_ENOEXEC;
     }
 
     uint8_t *buf = (uint8_t *)kmalloc_irqsafe(ent.size);
     if (!buf) {
-        fs_unlock();
         return -DIMON_ENOMEM;
     }
 
     uint32_t actual_size = 0;
     int rrc = dimonfs_read(g_root_disk, path, 0, buf, ent.size, &actual_size);
-    fs_unlock();
 
     if (rrc < 0 || (uint32_t)rrc != ent.size || actual_size != ent.size) {
         kfree_irqsafe(buf);
@@ -2988,11 +3024,13 @@ static int storage_try_mount_writable(DimonSystem *vm, Dimon64BlockDevice *dev) 
         lba += chunk;
         remaining -= chunk;
     }
+    dimonfs_lock();
     vm->disk_data = g_data_disk;
     vm->disk_sectors = total;
     vm->disk_writable = 1;
     vm->storage_mode = DIMON_STORAGE_WRITABLE;
     vm_block_bind((DimonDisk *)vm, dev);
+    dimonfs_unlock();
     char label[12];
     for (int i = 0; i < 11; i++) label[i] = (char)g_probe_sector[43 + i];
     label[11] = '\0';
@@ -3729,14 +3767,12 @@ static void selftest_elf(void) {
     /* Phase 3: Deterministic mutation fuzzer (64 mutated variants of valid static PIE). */
     Dimon64DirEnt ent;
     memset(&ent, 0, sizeof(ent));
-    uintptr_t fl = irq_save();
     int st_rc = g_root_disk ? dimonfs_stat(g_root_disk, "/BIN/SPAWNER.ELF", &ent) : DFS_ERR_NODISK;
     uint8_t *orig = (st_rc == DFS_OK && ent.size >= 64u && ent.size <= ELF_MAX_FILE_SIZE)
-                    ? (uint8_t *)kmalloc(ent.size) : NULL;
-    uint8_t *mut  = orig ? (uint8_t *)kmalloc(ent.size) : NULL;
+                    ? (uint8_t *)kmalloc_irqsafe(ent.size) : NULL;
+    uint8_t *mut  = orig ? (uint8_t *)kmalloc_irqsafe(ent.size) : NULL;
     uint32_t actual = 0;
     int rd_rc = (orig && mut) ? dimonfs_read(g_root_disk, "/BIN/SPAWNER.ELF", 0, orig, ent.size, &actual) : -1;
-    irq_restore(fl);
     if (!orig || !mut || rd_rc < 0 || actual != ent.size) {
         selftest_fail("elf", "failed to load /BIN/SPAWNER.ELF for mutation fuzzer");
     }
@@ -3834,10 +3870,8 @@ static void selftest_elf(void) {
         }
     }
 
-    fl = irq_save();
-    kfree(mut);
-    kfree(orig);
-    irq_restore(fl);
+    kfree_irqsafe(mut);
+    kfree_irqsafe(orig);
 
     if (pmm_free_frames() != free_before) {
         selftest_fail("elf", "frame leak after mutation fuzzer cleanup");
@@ -4105,6 +4139,201 @@ static void selftest_fpu(void) {
                   (unsigned)fpu_save_size(),
                   (unsigned long long)free_before);
 }
+
+static int g_fake_rng_calls_a = 0;
+static int g_fake_rng_calls_b = 0;
+
+static int fake_rng_always_zero(uint64_t *out) {
+    g_fake_rng_calls_a++;
+    *out = 0ULL;
+    return 1;
+}
+
+static int fake_rng_always_ones(uint64_t *out) {
+    g_fake_rng_calls_a++;
+    *out = ~0ULL;
+    return 1;
+}
+
+static int fake_rng_always_zero_b(uint64_t *out) {
+    g_fake_rng_calls_b++;
+    *out = 0ULL;
+    return 1;
+}
+
+static int fake_rng_good_b(uint64_t *out) {
+    g_fake_rng_calls_b++;
+    *out = 0x123456789ABCDEF0ULL;
+    return 1;
+}
+
+static int fake_rng_retry_then_good(uint64_t *out) {
+    g_fake_rng_calls_a++;
+    if (g_fake_rng_calls_a == 1 || g_fake_rng_calls_a == 2) {
+        *out = ~0ULL;
+        return 1;
+    }
+    if (g_fake_rng_calls_a == 3) {
+        *out = 0ULL;
+        return 1;
+    }
+    *out = 0xCAFEBABE11223344ULL;
+    return 1;
+}
+
+static void selftest_step0(DimonSystem *vm) {
+    /* Part 1: Verify arch_random_u64 rejects 0 and ~0ULL (AMD erratum) and falls back cleanly. */
+    int saved_warned = g_hw_rng_fallback_warned;
+    g_hw_rng_fallback_warned = 0;
+
+    /* 1a. RDSEED returns 0 (all 16 retries rejected) -> falls through to valid RDRAND. */
+    g_fake_rng_calls_a = 0;
+    g_fake_rng_calls_b = 0;
+    int used_fb = 1;
+    uint64_t v1 = arch_random_u64_with_ops(fake_rng_always_zero, fake_rng_good_b, &used_fb);
+    if (g_fake_rng_calls_a != 16 || g_fake_rng_calls_b != 1 || used_fb != 0 ||
+        v1 != 0x123456789ABCDEF0ULL) {
+        selftest_fail("step0", "RDSEED=0 rejection or RDRAND fallthrough failed");
+    }
+
+    /* 1b. RDSEED returns ~0ULL and RDRAND returns 0 -> both rejected 16x -> weak PRNG fallback. */
+    g_fake_rng_calls_a = 0;
+    g_fake_rng_calls_b = 0;
+    used_fb = 0;
+    uint64_t v2 = arch_random_u64_with_ops(fake_rng_always_ones, fake_rng_always_zero_b, &used_fb);
+    uint64_t v3 = arch_random_u64_with_ops(fake_rng_always_ones, fake_rng_always_zero_b, &used_fb);
+    if (g_fake_rng_calls_a != 32 || g_fake_rng_calls_b != 32 || used_fb != 1 ||
+        !g_hw_rng_fallback_warned || v2 == v3) {
+        selftest_fail("step0", "RDSEED=~0/RDRAND=0 rejection or weak PRNG fallback failed");
+    }
+
+    /* 1c. Transient ~0ULL and 0ULL retries succeed once valid hardware entropy arrives. */
+    g_fake_rng_calls_a = 0;
+    used_fb = 1;
+    uint64_t v4 = arch_random_u64_with_ops(fake_rng_retry_then_good, NULL, &used_fb);
+    if (g_fake_rng_calls_a != 4 || used_fb != 0 || v4 != 0xCAFEBABE11223344ULL) {
+        selftest_fail("step0", "RDSEED transient bad-value retry failed");
+    }
+
+    g_hw_rng_fallback_warned = saved_warned;
+    serial_puts("[TEST] rng_erratum PASS (reject_0=OK reject_all1=OK retry=OK fallback=OK)\n");
+
+    /* Part 2: Concurrent desktop dimonfs writes/mkdir/remove/list/stat/ATA-flush while
+     * Ring 3 user processes repeatedly spawn /BIN/WORKERA.ELF (0 corruption, 0 leaks). */
+    if (!vm || !vm->disk_writable) {
+        selftest_fail("step0", "writable ATA disk required for concurrent dimonfs race test");
+    }
+
+    uint64_t free_before = pmm_free_frames();
+    uint64_t acq_before  = g_fs_lock_acquires;
+    DimonDisk *dk = (DimonDisk *)vm;
+
+    static uint8_t tx0[700];
+    static uint8_t tx1[1100];
+    static uint8_t rx[1200];
+
+    int mrc = dimonfs_mkdir(dk, "/RACE");
+    if (mrc != DFS_OK && mrc != DFS_ERR_EXISTS) {
+        selftest_fail("step0", "dimonfs_mkdir /RACE failed");
+    }
+
+    int sp1 = process_spawn_elf_fs("/BIN/FSPAWNR.ELF", 0);
+    int sp2 = process_spawn_elf_fs("/BIN/FSPAWNR.ELF", 0);
+    if (sp1 <= 0 || sp2 <= 0) {
+        selftest_fail("step0", "failed to spawn /BIN/FSPAWNR.ELF workers");
+    }
+
+    uint32_t writes = 0;
+    uint32_t start_ms = g_ticks_ms;
+    while (writes < 16u || selftest_user_count() > 0) {
+        if (g_ticks_ms - start_ms > 20000u) {
+            selftest_fail("step0", "timeout during concurrent desktop writes + ELF spawn");
+        }
+        uint8_t tag = (uint8_t)(0x21u + (writes & 0x3Fu));
+        for (size_t i = 0; i < sizeof(tx0); i++) tx0[i] = (uint8_t)(tag ^ (i * 5u));
+        for (size_t i = 0; i < sizeof(tx1); i++) tx1[i] = (uint8_t)((tag + 0x5Au) ^ (i * 3u));
+
+        if (dimonfs_write(dk, "/RACE/F0.TXT", tx0, (uint32_t)sizeof(tx0), 1, 1) != DFS_OK) {
+            selftest_fail("step0", "concurrent dimonfs_write /RACE/F0.TXT failed");
+        }
+        thread_yield();
+        if (dimonfs_write(dk, "/RACE/F1.TXT", tx1, (uint32_t)sizeof(tx1), 1, 1) != DFS_OK) {
+            selftest_fail("step0", "concurrent dimonfs_write /RACE/F1.TXT failed");
+        }
+        if (dimonfs_write(dk, "/RACE/TMP.TXT", tx0, 128u, 1, 1) != DFS_OK) {
+            selftest_fail("step0", "concurrent dimonfs_write /RACE/TMP.TXT failed");
+        }
+
+        Dimon64DirEnt ent;
+        if (dimonfs_stat(dk, "/RACE/F0.TXT", &ent) != DFS_OK || ent.size != sizeof(tx0)) {
+            selftest_fail("step0", "concurrent dimonfs_stat /RACE/F0.TXT mismatch");
+        }
+        int listed = 0;
+        for (uint32_t idx = 0; idx < 16u; idx++) {
+            if (dimonfs_list(dk, "/RACE", idx, &ent) != DFS_OK) break;
+            listed++;
+        }
+        if (listed < 3) {
+            selftest_fail("step0", "concurrent dimonfs_list /RACE missing entries");
+        }
+
+        uint32_t sz = 0;
+        memset(rx, 0, sizeof(rx));
+        if (dimonfs_read(dk, "/RACE/F0.TXT", 0, rx, sizeof(tx0), &sz) != (int)sizeof(tx0) ||
+            sz != sizeof(tx0) || memcmp(rx, tx0, sizeof(tx0)) != 0) {
+            selftest_fail("step0", "data corruption detected in /RACE/F0.TXT");
+        }
+        memset(rx, 0, sizeof(rx));
+        if (dimonfs_read(dk, "/RACE/F1.TXT", 0, rx, sizeof(tx1), &sz) != (int)sizeof(tx1) ||
+            sz != sizeof(tx1) || memcmp(rx, tx1, sizeof(tx1)) != 0) {
+            selftest_fail("step0", "data corruption detected in /RACE/F1.TXT");
+        }
+        if (dimonfs_remove(dk, "/RACE/TMP.TXT") != DFS_OK) {
+            selftest_fail("step0", "concurrent dimonfs_remove /RACE/TMP.TXT failed");
+        }
+        if (dimonfs_sync(dk) != DFS_OK) {
+            selftest_fail("step0", "concurrent dimonfs_sync failed");
+        }
+        writes++;
+        thread_yield();
+    }
+
+    selftest_wait_users("timeout waiting for step0 spawners to finish");
+
+    /* Final readback verification after all concurrent user processes exited. */
+    uint32_t fsz = 0;
+    if (dimonfs_read(dk, "/RACE/F0.TXT", 0, rx, sizeof(tx0), &fsz) != (int)sizeof(tx0) ||
+        memcmp(rx, tx0, sizeof(tx0)) != 0) {
+        selftest_fail("step0", "final readback mismatch in /RACE/F0.TXT");
+    }
+    if (dimonfs_read(dk, "/RACE/F1.TXT", 0, rx, sizeof(tx1), &fsz) != (int)sizeof(tx1) ||
+        memcmp(rx, tx1, sizeof(tx1)) != 0) {
+        selftest_fail("step0", "final readback mismatch in /RACE/F1.TXT");
+    }
+    if (dimonfs_remove(dk, "/RACE/F0.TXT") != DFS_OK ||
+        dimonfs_remove(dk, "/RACE/F1.TXT") != DFS_OK ||
+        dimonfs_remove(dk, "/RACE") != DFS_OK) {
+        selftest_fail("step0", "cleanup of /RACE directory failed");
+    }
+
+    if (selftest_user_count() != 0 || g_user_proc_count != 0 || mm_user_global_pages() != 0) {
+        selftest_fail("step0", "stray user process or budget leak after step0");
+    }
+    if (pmm_free_frames() != free_before) {
+        serial_printf("[TEST] step0 FAIL: frame leak before=%llu after=%llu\n",
+                      (unsigned long long)free_before, (unsigned long long)pmm_free_frames());
+        selftest_fail("step0", "frame leak after step0");
+    }
+    uint64_t acq_delta = g_fs_lock_acquires - acq_before;
+    if (acq_delta < 100ULL) {
+        selftest_fail("step0", "dimonfs_lock acquisition count unexpectedly low");
+    }
+    serial_printf("[TEST] step0 PASS: rng=OK fs_race=OK writes=%u lock_acquires=%llu contentions=%llu leak=0 free_restored=%llu\n",
+                  (unsigned)writes,
+                  (unsigned long long)acq_delta,
+                  (unsigned long long)g_fs_lock_contentions,
+                  (unsigned long long)free_before);
+}
 #endif
 
 /* --- Kernel Main --- */
@@ -4291,6 +4520,9 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     }
     if (cmdline_has_token("test=fpu")) {
         selftest_fpu();
+    }
+    if (cmdline_has_token("test=step0")) {
+        selftest_step0(&vm);
     }
     if (cmdline_has_token("test=napp")) {
         int nrc = desktop_selftest_napp(&vm, "/SNAKE.APP");

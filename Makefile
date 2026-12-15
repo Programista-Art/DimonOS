@@ -117,7 +117,7 @@ test: dimon-mkiso apps dimon-disk.img
 	python3 tests/fs_unit_test.py
 	@echo "=== FS unit tests passed ==="
 
-regression: test test-mknapp regression-qemu regression-selftest regression-mm1a regression-usermode regression-elf regression-fpu regression-persistent regression-uefi
+regression: test test-mknapp regression-qemu regression-selftest regression-mm1a regression-usermode regression-elf regression-fpu regression-step0 regression-persistent regression-uefi
 
 test-mknapp: apps $(REG_BUILD)/apps/BIGCODE.APP
 	python3 tests/mknapp_test.py --build-dir $(REG_BUILD)
@@ -157,7 +157,8 @@ REG_USER_ELFS = \
 	$(REG_BUILD)/user/SPWNCAP.ELF \
 	$(REG_BUILD)/user/FPUA.ELF \
 	$(REG_BUILD)/user/FPUB.ELF \
-	$(REG_BUILD)/user/FPUCLEAN.ELF
+	$(REG_BUILD)/user/FPUCLEAN.ELF \
+	$(REG_BUILD)/user/FSPAWNR.ELF
 
 REG_BAD_ELFS = \
 	TRUNC.ELF MAGIC.ELF CLASS32.ELF MACH.ELF OVERLAP.ELF WXSEG.ELF \
@@ -253,6 +254,10 @@ $(REG_BUILD)/user/FPUB.ELF: user/fpu_worker.c user/libdimon.h arch/x86/syscall.h
 $(REG_BUILD)/user/FPUCLEAN.ELF: user/fpu_clean.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/fpu_asm.o
 	$(APP_CC) $(USER_CFLAGS) -c user/fpu_clean.c -o $(REG_BUILD)/user/fpu_clean.o
 	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/fpu_asm.o $(REG_BUILD)/user/fpu_clean.o
+
+$(REG_BUILD)/user/FSPAWNR.ELF: user/fs_spawner.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -c user/fs_spawner.c -o $(REG_BUILD)/user/fs_spawner.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/fs_spawner.o
 
 $(REG_BUILD)/user/ASLRCHK.ELF: user/aslr_chk.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
 	$(APP_CC) $(USER_CFLAGS) -c user/aslr_chk.c -o $(REG_BUILD)/user/aslr_chk.o
@@ -357,6 +362,9 @@ regression-elf: regression-artifacts
 regression-fpu: regression-artifacts
 	python3 tests/qemu_fpu_test.py --build-dir $(REG_BUILD)
 
+regression-step0: regression-artifacts
+	python3 tests/qemu_step0_test.py --build-dir $(REG_BUILD)
+
 regression-persistent: regression-artifacts
 	python3 tests/qemu_persistent_regression.py --build-dir $(REG_BUILD)
 
@@ -384,5 +392,5 @@ help:
 	@echo "  make run-qemu-persistent  boot ISO + IDE data disk"
 
 .PHONY: all apps disk-new reset-disk baremetal baremetal-iso qemu kill-qemu run-qemu-persistent \
-        test test-mknapp regression regression-artifacts regression-qemu regression-selftest regression-mm1a regression-usermode regression-elf regression-fpu regression-persistent regression-uefi \
+        test test-mknapp regression regression-artifacts regression-qemu regression-selftest regression-mm1a regression-usermode regression-elf regression-fpu regression-step0 regression-persistent regression-uefi \
         data-disk-new data-disk-new-force data-disk-list clean help

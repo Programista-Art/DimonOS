@@ -7,9 +7,13 @@
 
 #ifndef BAREMETAL
 #include <stdio.h>
+#define FS_LOCK()   ((void)0)
+#define FS_UNLOCK() ((void)0)
 #else
 void *kmalloc(size_t size);
 void  kfree(void *ptr);
+#define FS_LOCK()   dimonfs_lock()
+#define FS_UNLOCK() dimonfs_unlock()
 #endif
 
 #define ATTR_DIR 0x10u
@@ -38,9 +42,11 @@ typedef struct { int root; uint16_t cluster; } Dir;
 #define FS_MAX_SECTORS DISK_MAX_SECTORS
 static uint8_t g_dirty[(FS_MAX_SECTORS + 7) / 8];
 
+#ifdef BAREMETAL
 static void dirty_clear(void) {
     memset(g_dirty, 0, sizeof(g_dirty));
 }
+#endif
 
 static void dirty_set(uint32_t lba, uint32_t count) {
     for (uint32_t i = 0; i < count && (lba + i) < FS_MAX_SECTORS; i++) {
@@ -101,7 +107,6 @@ static int mount_fs(DimonDisk *dk, Fat *f) {
     if (!f->clusters || f->clusters > 0xFFEDu ||
         (uint64_t)f->spf * 256ULL < (uint64_t)f->clusters + 2ULL)
         return DFS_ERR_INVALID;
-    dirty_clear();
     return DFS_OK;
 }
 
@@ -317,7 +322,9 @@ static void fill_info(const uint8_t *e, Dimon64DirEnt *out) {
     out->attributes = e[11]; out->first_cluster = rd16(e + 26); out->size = rd32(e + 28);
 }
 
-int dimonfs_stat(DimonDisk *dk, const char *path, Dimon64DirEnt *out) {
+static int dimonfs_sync_locked(DimonDisk *dk);
+
+static int dimonfs_stat_locked(DimonDisk *dk, const char *path, Dimon64DirEnt *out) {
     Fat f; int rc = mount_fs(dk, &f); if (rc) return rc;
     if (!path || !out) return DFS_ERR_INVALID;
     if (!strcmp(path, "/") || !*path) {
@@ -326,7 +333,7 @@ int dimonfs_stat(DimonDisk *dk, const char *path, Dimon64DirEnt *out) {
     Dir d; uint8_t *e; rc = resolve_entry(&f, path, &d, &e); if (!rc) fill_info(e, out); return rc;
 }
 
-int dimonfs_list(DimonDisk *dk, const char *path, uint32_t index, Dimon64DirEnt *out) {
+static int dimonfs_list_locked(DimonDisk *dk, const char *path, uint32_t index, Dimon64DirEnt *out) {
     Fat f; Dir d; int rc = mount_fs(dk, &f); if (rc) return rc;
     if (!out) return DFS_ERR_INVALID;
     rc = resolve_dir(&f, path, &d);
@@ -340,7 +347,7 @@ int dimonfs_list(DimonDisk *dk, const char *path, uint32_t index, Dimon64DirEnt 
     return DFS_ERR_NOT_FOUND;
 }
 
-int dimonfs_read(DimonDisk *dk, const char *path, uint32_t offset, void *buf, uint32_t cap, uint32_t *size) {
+static int dimonfs_read_locked(DimonDisk *dk, const char *path, uint32_t offset, void *buf, uint32_t cap, uint32_t *size) {
     Fat f; Dir d; uint8_t *e; int rc = mount_fs(dk, &f); if (rc) return rc;
     if ((!buf && cap) || !size) return DFS_ERR_INVALID;
     rc = resolve_entry(&f, path, &d, &e); if (rc) return rc;
@@ -363,7 +370,7 @@ int dimonfs_read(DimonDisk *dk, const char *path, uint32_t offset, void *buf, ui
     return (int)done;
 }
 
-int dimonfs_write(DimonDisk *dk, const char *path, const void *buf, uint32_t len, int create, int truncate) {
+static int dimonfs_write_locked(DimonDisk *dk, const char *path, const void *buf, uint32_t len, int create, int truncate) {
     Fat f; Dir d; uint8_t *e = NULL; uint8_t n[11]; int rc = mount_fs(dk, &f); if (rc) return rc;
     if (!dk->disk_writable) return DFS_ERR_READ_ONLY;
     if ((!buf && len) || !truncate) return DFS_ERR_INVALID;
@@ -393,10 +400,10 @@ int dimonfs_write(DimonDisk *dk, const char *path, const void *buf, uint32_t len
         uint32_t chunk = len - done; if (chunk > f.cluster_bytes) chunk = f.cluster_bytes;
         { uint8_t *cp = cluster_ptr(&f, c); memcpy(cp, (const uint8_t *)buf + done, chunk); dirty_ptr(&f, cp, chunk); done += chunk; }
     }
-    wr16(e + 26, first); wr32(e + 28, len); dirty_ptr(&f, e, 32); return dimonfs_sync(dk);
+    wr16(e + 26, first); wr32(e + 28, len); dirty_ptr(&f, e, 32); return dimonfs_sync_locked(dk);
 }
 
-int dimonfs_mkdir(DimonDisk *dk, const char *path) {
+static int dimonfs_mkdir_locked(DimonDisk *dk, const char *path) {
     Fat f; Dir parent; uint8_t n[11], *e; int rc = mount_fs(dk, &f); if (rc) return rc;
     if (!dk->disk_writable) return DFS_ERR_READ_ONLY;
     rc = split_parent(&f, path, &parent, n); if (rc) return rc;
@@ -410,10 +417,10 @@ int dimonfs_mkdir(DimonDisk *dk, const char *path) {
     memset(p, ' ', 11); p[0] = '.'; p[11] = ATTR_DIR; wr16(p + 26, c);
     memset(p + 32, ' ', 11); p[32] = p[33] = '.'; p[43] = ATTR_DIR; wr16(p + 58, parent.root ? 0 : parent.cluster);
     dirty_ptr(&f, p, f.cluster_bytes);
-    return dimonfs_sync(dk);
+    return dimonfs_sync_locked(dk);
 }
 
-int dimonfs_remove(DimonDisk *dk, const char *path) {
+static int dimonfs_remove_locked(DimonDisk *dk, const char *path) {
     Fat f; Dir d; uint8_t *e; int rc = mount_fs(dk, &f); if (rc) return rc;
     if (!dk->disk_writable) return DFS_ERR_READ_ONLY;
     rc = resolve_entry(&f, path, &d, &e); if (rc) return rc;
@@ -428,10 +435,10 @@ int dimonfs_remove(DimonDisk *dk, const char *path) {
     }
     if (c >= 2) free_chain(&f, c);
     e[0] = 0xe5; dirty_ptr(&f, e, 32);
-    return dimonfs_sync(dk);
+    return dimonfs_sync_locked(dk);
 }
 
-int dimonfs_rename(DimonDisk *dk, const char *oldp, const char *newp) {
+static int dimonfs_rename_locked(DimonDisk *dk, const char *oldp, const char *newp) {
     Fat f; Dir olddir, newdir; uint8_t *old, *exists, nn[11]; int rc = mount_fs(dk, &f); if (rc) return rc;
     if (!dk->disk_writable) return DFS_ERR_READ_ONLY;
     rc = resolve_entry(&f, oldp, &olddir, &old); if (rc) return rc;
@@ -467,10 +474,10 @@ int dimonfs_rename(DimonDisk *dk, const char *oldp, const char *newp) {
             if (dir) { wr16(dir + 32 + 26, newdir.root ? 0 : newdir.cluster); dirty_ptr(&f, dir + 32, 32); }
         }
     }
-    return dimonfs_sync(dk);
+    return dimonfs_sync_locked(dk);
 }
 
-int dimonfs_copy(DimonDisk *dk, const char *src, const char *dst) {
+static int dimonfs_copy_locked(DimonDisk *dk, const char *src, const char *dst) {
     Fat f; Dir sd, dd; uint8_t sn[11], dn[11];
     int rc = mount_fs(dk, &f); if (rc) return rc;
     rc = split_parent(&f, src, &sd, sn); if (rc) return rc;
@@ -488,9 +495,9 @@ int dimonfs_copy(DimonDisk *dk, const char *src, const char *dst) {
     uint8_t *buf = (uint8_t *)malloc(len ? len : 1u);
     if (!buf) return DFS_ERR_NO_SPACE;
     uint32_t size = 0;
-    rc = dimonfs_read(dk, src, 0, buf, len, &size);
+    rc = dimonfs_read_locked(dk, src, 0, buf, len, &size);
     if (rc < 0) { free(buf); return rc; }
-    rc = dimonfs_write(dk, dst, buf, size, 1, 1);
+    rc = dimonfs_write_locked(dk, dst, buf, size, 1, 1);
     free(buf);
     return rc;
 #else
@@ -499,15 +506,15 @@ int dimonfs_copy(DimonDisk *dk, const char *src, const char *dst) {
     uint8_t *buf = (uint8_t *)kmalloc(len ? len : 1u);
     if (!buf) return DFS_ERR_NO_SPACE;
     uint32_t size = 0;
-    rc = dimonfs_read(dk, src, 0, buf, len, &size);
+    rc = dimonfs_read_locked(dk, src, 0, buf, len, &size);
     if (rc < 0) { kfree(buf); return rc; }
-    rc = dimonfs_write(dk, dst, buf, size, 1, 1);
+    rc = dimonfs_write_locked(dk, dst, buf, size, 1, 1);
     kfree(buf);
     return rc;
 #endif
 }
 
-int dimonfs_sync(DimonDisk *dk) {
+static int dimonfs_sync_locked(DimonDisk *dk) {
 #ifdef BAREMETAL
     /* Bare-metal write-back of modified (dirty) sectors to the ATA data disk
      * using LBA28 PIO. The in-memory sector cache stays authoritative; only
@@ -561,6 +568,69 @@ int dimonfs_sync(DimonDisk *dk) {
     if (fclose(fp) != 0) ok = 0;
     return ok ? DFS_OK : DFS_ERR_IO;
 #endif
+}
+
+int dimonfs_stat(DimonDisk *dk, const char *path, Dimon64DirEnt *out) {
+    FS_LOCK();
+    int rc = dimonfs_stat_locked(dk, path, out);
+    FS_UNLOCK();
+    return rc;
+}
+
+int dimonfs_list(DimonDisk *dk, const char *path, uint32_t index, Dimon64DirEnt *out) {
+    FS_LOCK();
+    int rc = dimonfs_list_locked(dk, path, index, out);
+    FS_UNLOCK();
+    return rc;
+}
+
+int dimonfs_read(DimonDisk *dk, const char *path, uint32_t offset, void *buf, uint32_t cap, uint32_t *size) {
+    FS_LOCK();
+    int rc = dimonfs_read_locked(dk, path, offset, buf, cap, size);
+    FS_UNLOCK();
+    return rc;
+}
+
+int dimonfs_write(DimonDisk *dk, const char *path, const void *buf, uint32_t len, int create, int truncate) {
+    FS_LOCK();
+    int rc = dimonfs_write_locked(dk, path, buf, len, create, truncate);
+    FS_UNLOCK();
+    return rc;
+}
+
+int dimonfs_mkdir(DimonDisk *dk, const char *path) {
+    FS_LOCK();
+    int rc = dimonfs_mkdir_locked(dk, path);
+    FS_UNLOCK();
+    return rc;
+}
+
+int dimonfs_remove(DimonDisk *dk, const char *path) {
+    FS_LOCK();
+    int rc = dimonfs_remove_locked(dk, path);
+    FS_UNLOCK();
+    return rc;
+}
+
+int dimonfs_rename(DimonDisk *dk, const char *oldp, const char *newp) {
+    FS_LOCK();
+    int rc = dimonfs_rename_locked(dk, oldp, newp);
+    FS_UNLOCK();
+    return rc;
+}
+
+int dimonfs_copy(DimonDisk *dk, const char *src, const char *dst) {
+    FS_LOCK();
+    int rc = dimonfs_copy_locked(dk, src, dst);
+    FS_UNLOCK();
+    return rc;
+}
+
+int dimonfs_sync(DimonDisk *dk) {
+    FS_LOCK();
+    int rc = dimonfs_sync_locked(dk);
+    FS_UNLOCK();
+    return rc;
 }
 
 const char *dimonfs_error(int rc) {

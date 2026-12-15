@@ -32,4 +32,9 @@ int dimonfs_copy(DimonDisk *dk, const char *source, const char *destination);
 int dimonfs_sync(DimonDisk *dk);
 const char *dimonfs_error(int rc);
 
+#ifdef BAREMETAL
+void dimonfs_lock(void);
+void dimonfs_unlock(void);
+#endif
+
 #endif
