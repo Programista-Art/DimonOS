@@ -366,7 +366,9 @@ $(REG_ISO): $(REG_KERNEL) arch/x86/grub.cfg
 	cp arch/x86/grub.cfg $(REG_BUILD)/iso/boot/grub/grub.cfg
 	grub-mkrescue -o $@ $(REG_BUILD)/iso > $(REG_BUILD)/grub.log 2>&1
 
-regression-artifacts: $(REG_DISK) $(REG_ISO)
+# S0.4: Ensure release kernel ELF (and disk/mkiso prerequisites) are always built
+# when running `make regression` or `make regression-*` on a fresh clone.
+regression-artifacts: $(REG_DISK) $(REG_ISO) dimon-kernel.elf dimon-disk.img
 
 regression-qemu: regression-artifacts
 	python3 tests/qemu_regression.py --build-dir $(REG_BUILD)

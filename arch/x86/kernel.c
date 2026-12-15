@@ -4757,6 +4757,29 @@ static void selftest_acpi_apic(void) {
         selftest_fail("acpi_apic", "S0.3: second vmm_unmap_mmio failed");
     }
 
+    /* S0.3 (1E-3): vmm_unmap_mmio must ONLY accept the exact (va, size) pair returned by vmm_map_mmio. */
+    void *mmio2 = vmm_map_mmio(0xFEE00000ULL, 2u * PAGE_SIZE, VMM_CACHE_UC);
+    if (!mmio2) selftest_fail("acpi_apic", "S0.3: 2-page vmm_map_mmio failed");
+    uintptr_t mmio2_va = (uintptr_t)mmio2;
+    if (vmm_unmap_mmio(mmio2, PAGE_SIZE) == 0 ||
+        vmm_unmap_mmio(mmio2, 3u * PAGE_SIZE) == 0 ||
+        vmm_unmap_mmio((uint8_t *)mmio2 + 16u, 2u * PAGE_SIZE) == 0 ||
+        vmm_unmap_mmio((uint8_t *)mmio2 + PAGE_SIZE, PAGE_SIZE) == 0) {
+        selftest_fail("acpi_apic", "S0.3: mismatched vmm_unmap_mmio (smaller/larger/shifted) unexpectedly succeeded");
+    }
+    neg_ok += 4u;
+    /* Both PTEs must remain live after rejected unmaps. */
+    if (!(vmm_query_pte(mmio2_va) & PTE_PRESENT) ||
+        !(vmm_query_pte(mmio2_va + PAGE_SIZE) & PTE_PRESENT)) {
+        selftest_fail("acpi_apic", "S0.3: rejected vmm_unmap_mmio corrupted live PTEs");
+    }
+    if (vmm_unmap_mmio(mmio2, 2u * PAGE_SIZE) != 0) {
+        selftest_fail("acpi_apic", "S0.3: exact 2-page vmm_unmap_mmio failed");
+    }
+    if (vmm_query_pte(mmio2_va) != 0ULL || vmm_query_pte(mmio2_va + PAGE_SIZE) != 0ULL) {
+        selftest_fail("acpi_apic", "S0.3: PTEs still present after exact 2-page unmap");
+    }
+
     /* 2. Hostile crafted RSDP validation tests. */
     memset(buf, 0, 64u);
     memcpy(buf, "RSD PTR ", 8u);

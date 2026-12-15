@@ -462,6 +462,15 @@ static uint64_t        g_hhdm_mapped_bytes = 0; /* total RAM bytes mapped in HHD
 static PhysSpan        g_hhdm_spans[MM_MAX_REGIONS * 2];
 static uint32_t        g_hhdm_span_count   = 0;
 static uint8_t         g_mmio_bmp[MMIO_TOTAL_PAGES / 8u];
+#define MMIO_MAX_ALLOCS 256u
+typedef struct {
+    uint64_t orig_va;
+    size_t   orig_size;
+    uint64_t base_page;
+    uint64_t pages;
+    uint8_t  in_use;
+} MmioAlloc;
+static MmioAlloc       g_mmio_allocs[MMIO_MAX_ALLOCS];
 static SpinLock        g_mmio_lock         = SPINLOCK_INIT;
 static int             g_pat_supported     = 0;
 static uint64_t        g_pat_msr_val       = 0;
@@ -778,6 +787,20 @@ void *vmm_map_mmio(uint64_t phys, size_t size, VmmCacheType cache_type) {
     uint64_t flags = PTE_WRITABLE | PTE_NX | cache_flags;
 
     uintptr_t irq = spin_lock_irqsave(&g_mmio_lock);
+    uint32_t alloc_idx = MMIO_MAX_ALLOCS;
+    for (uint32_t i = 0; i < MMIO_MAX_ALLOCS; i++) {
+        if (!g_mmio_allocs[i].in_use) {
+            alloc_idx = i;
+            break;
+        }
+    }
+    if (alloc_idx >= MMIO_MAX_ALLOCS) {
+        spin_unlock_irqrestore(&g_mmio_lock, irq);
+        serial_printf("[VMM] REJECT vmm_map_mmio: allocation table full (%u active)\n",
+                      (unsigned)MMIO_MAX_ALLOCS);
+        return NULL;
+    }
+
     uint64_t base_page = 0;
     if (mmio_bmp_find_free(alloc_pages, &base_page) != 0) {
         spin_unlock_irqrestore(&g_mmio_lock, irq);
@@ -811,8 +834,16 @@ void *vmm_map_mmio(uint64_t phys, size_t size, VmmCacheType cache_type) {
         *gpte = 0;
         if (g_phys_map_offset != 0) invlpg(guard_va);
     }
+
+    void *ret_va = (void *)(va_base + (uintptr_t)off);
+    g_mmio_allocs[alloc_idx].orig_va   = (uint64_t)(uintptr_t)ret_va;
+    g_mmio_allocs[alloc_idx].orig_size = size;
+    g_mmio_allocs[alloc_idx].base_page = base_page;
+    g_mmio_allocs[alloc_idx].pages     = pages;
+    g_mmio_allocs[alloc_idx].in_use    = 1u;
+
     spin_unlock_irqrestore(&g_mmio_lock, irq);
-    return (void *)(va_base + (uintptr_t)off);
+    return ret_va;
 }
 
 int vmm_unmap_mmio(void *va, size_t size) {
@@ -820,24 +851,27 @@ int vmm_unmap_mmio(void *va, size_t size) {
     uint64_t v = (uint64_t)(uintptr_t)va;
     if (v < MMIO_VIRT_BASE || v >= MMIO_VIRT_BASE + MMIO_VIRT_SIZE) return -1;
 
-    uint64_t off       = v & (PAGE_SIZE - 1ULL);
-    uint64_t va_base   = v & PAGE_MASK;
-    if ((uint64_t)size > UINT64_MAX - off - PAGE_SIZE) return -1;
-    uint64_t map_bytes = (off + (uint64_t)size + PAGE_SIZE - 1ULL) & PAGE_MASK;
-    uint64_t pages     = map_bytes / PAGE_SIZE;
-    uint64_t alloc_pages = pages + 1ULL;
-    uint64_t base_page = (va_base - MMIO_VIRT_BASE) / PAGE_SIZE;
-    if (pages == 0 || base_page > MMIO_TOTAL_PAGES || alloc_pages > MMIO_TOTAL_PAGES - base_page) {
+    /* S0.3: Accept ONLY an exact (va, size) pair recorded by vmm_map_mmio(). */
+    uintptr_t irq = spin_lock_irqsave(&g_mmio_lock);
+    uint32_t alloc_idx = MMIO_MAX_ALLOCS;
+    for (uint32_t i = 0; i < MMIO_MAX_ALLOCS; i++) {
+        if (g_mmio_allocs[i].in_use &&
+            g_mmio_allocs[i].orig_va == v &&
+            g_mmio_allocs[i].orig_size == size) {
+            alloc_idx = i;
+            break;
+        }
+    }
+    if (alloc_idx >= MMIO_MAX_ALLOCS) {
+        spin_unlock_irqrestore(&g_mmio_lock, irq);
         return -1;
     }
 
-    uintptr_t irq = spin_lock_irqsave(&g_mmio_lock);
-    for (uint64_t i = 0; i < alloc_pages; i++) {
-        if (!mmio_bmp_test(base_page + i)) {
-            spin_unlock_irqrestore(&g_mmio_lock, irq);
-            return -1;
-        }
-    }
+    uint64_t base_page   = g_mmio_allocs[alloc_idx].base_page;
+    uint64_t pages       = g_mmio_allocs[alloc_idx].pages;
+    uint64_t alloc_pages = pages + 1ULL;
+    uint64_t va_base     = MMIO_VIRT_BASE + base_page * PAGE_SIZE;
+
     for (uint64_t i = 0; i < pages; i++) {
         uintptr_t pva = (uintptr_t)(va_base + i * PAGE_SIZE);
         uint64_t *pte = vmm_get_pte(pva, 0);
@@ -846,6 +880,7 @@ int vmm_unmap_mmio(void *va, size_t size) {
             if (g_phys_map_offset != 0) invlpg(pva);
         }
     }
+    g_mmio_allocs[alloc_idx].in_use = 0u;
     mmio_bmp_clear_range(base_page, alloc_pages);
     spin_unlock_irqrestore(&g_mmio_lock, irq);
     return 0;
