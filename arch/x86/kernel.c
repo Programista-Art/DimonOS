@@ -1875,6 +1875,9 @@ typedef struct Thread {
     void    (*entry)(void);
     struct Thread *rq_next;   /* Per-CPU FIFO runqueue link */
     struct Thread *wait_next; /* FIFO wait queue link for sleeping Mutex */
+    Mutex         *wait_mutex;/* Mutex whose wait queue currently links this thread (atomic) */
+    int32_t        wait_cancel_busy; /* 1 while thread_kill() is inspecting/unlinking wait_mutex */
+    uint64_t       wait_rip;  /* Caller RIP captured when blocking on a Mutex */
     VmmAddressSpace *as;     /* active address space (kernel AS for kernel threads, private for user) */
     VmmAddressSpace as_storage;
     uint64_t  user_entry;
@@ -1927,11 +1930,72 @@ void *sched_current_thread_opaque(void) {
 }
 
 void sched_thread_set_wait_next(void *th, void *next) {
-    if (th) ((Thread *)th)->wait_next = (Thread *)next;
+    if (th && th != (void *)(uintptr_t)1) ((Thread *)th)->wait_next = (Thread *)next;
 }
 
 void *sched_thread_get_wait_next(void *th) {
-    return th ? (void *)((Thread *)th)->wait_next : NULL;
+    return (th && th != (void *)(uintptr_t)1) ? (void *)((Thread *)th)->wait_next : NULL;
+}
+
+void sched_thread_set_wait_mutex(void *th, Mutex *m) {
+    if (!th || th == (void *)(uintptr_t)1) return;
+    __atomic_store_n(&((Thread *)th)->wait_mutex, m, __ATOMIC_SEQ_CST);
+}
+
+Mutex *sched_thread_get_wait_mutex(void *th) {
+    if (!th || th == (void *)(uintptr_t)1) return NULL;
+    return __atomic_load_n(&((Thread *)th)->wait_mutex, __ATOMIC_SEQ_CST);
+}
+
+void sched_thread_set_wait_rip(void *th, uint64_t rip) {
+    if (th && th != (void *)(uintptr_t)1) ((Thread *)th)->wait_rip = rip;
+}
+
+uint64_t sched_thread_get_wait_rip(void *th) {
+    return (th && th != (void *)(uintptr_t)1) ? ((Thread *)th)->wait_rip : 0ULL;
+}
+
+void sched_thread_wait_cancel_barrier(void *th) {
+    if (!th || th == (void *)(uintptr_t)1) return;
+    Thread *t = (Thread *)th;
+    while (atomic_load_acquire(&t->wait_cancel_busy) != 0) {
+        cpu_relax();
+    }
+}
+
+int sched_kernel_should_abort_sleep(void) {
+    Thread *cur = cur_thread();
+    if (!cur || cur->is_user || cur->is_idle || cur->pid <= 0) return 0;
+    if (__atomic_load_n(&cur->kill_pending, __ATOMIC_SEQ_CST) == 0) return 0;
+#ifdef DIMON_SELFTEST
+    if (atomic_load_acquire(&cur->held_mutex_depth) != 0u) return 0;
+#endif
+    return 1;
+}
+
+void sched_kernel_thread_exit(void) {
+    cli();
+    Thread *cur = cur_thread();
+    if (!cur || cur->is_user || cur->is_idle || cur->pid <= 0) {
+        kernel_panic("sched_kernel_thread_exit called on invalid thread");
+    }
+    if (atomic_load_acquire(&cur->wait_mutex) != NULL) {
+        kernel_panic("kernel thread pid=%d (%s) exiting while linked in mutex wait queue",
+                     cur->pid, cur->name);
+    }
+#ifdef DIMON_SELFTEST
+    if (atomic_load_acquire(&cur->held_mutex_depth) != 0u) {
+        kernel_panic("kernel thread pid=%d (%s) exiting while holding %u mutex(es)",
+                     cur->pid, cur->name, (unsigned)atomic_load_acquire(&cur->held_mutex_depth));
+    }
+#endif
+    atomic_store_release(&cur->state, TH_ZOMBIE);
+    atomic_fetch_add_acq_rel(&g_zombie_count, 1);
+    schedule_locked(1);
+    for (;;) {
+        cli();
+        hlt();
+    }
 }
 
 void sched_sleep_unlock_waitq(SpinLock *waitq_lock, uintptr_t irq_flags) {
@@ -2085,7 +2149,8 @@ static void reap_zombies_locked(void) {
             Thread *t = &g_threads[i];
             if (atomic_load_acquire(&t->state) == TH_ZOMBIE &&
                 atomic_load_acquire(&t->on_cpu) == 0 &&
-                atomic_load_acquire(&t->on_rq) == 0) {
+                atomic_load_acquire(&t->on_rq) == 0 &&
+                atomic_load_acquire(&t->wait_mutex) == NULL) {
                 atomic_store_release(&t->state, TH_REAPING);
                 atomic_fetch_sub_acq_rel(&g_zombie_count, 1);
                 slot = i;
@@ -2509,6 +2574,35 @@ int thread_kill(int pid) {
             schedule_locked(1);
             for (;;) { cli(); hlt(); }
         }
+
+        /* S0.1: Never turn a thread sleeping on a mutex into a reapable zombie
+         * while it is linked in a wait queue. Set kill_pending (SEQ_CST), remove
+         * it from the mutex wait queue under waitq_lock, wake it, and let it
+         * exit cleanly at the safe point inside mutex_lock(). */
+        __atomic_store_n(&t->kill_pending, 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&t->wait_cancel_busy, 1, __ATOMIC_SEQ_CST);
+        Mutex *wm = __atomic_load_n(&t->wait_mutex, __ATOMIC_SEQ_CST);
+        if (st == TH_SLEEPING || wm != NULL) {
+            int unlinked = 0;
+            if (wm != NULL) {
+                unlinked = mutex_remove_waiter(wm, t);
+            }
+            atomic_store_release(&t->wait_cancel_busy, 0);
+            int on_c = atomic_load_acquire(&t->on_cpu);
+            uint32_t lc = atomic_load_acquire(&t->last_cpu);
+            CpuLocal *self = this_cpu();
+            uint32_t self_idx = (self && self->self == self) ? self->cpu_index : 0xFFFFFFFFu;
+            spin_unlock_irqrestore(&g_proc_lock, flags);
+            if (unlinked) {
+                sched_wakeup_thread(t);
+            } else if (on_c && lc < cpu_count_total() && lc != self_idx &&
+                       apic_is_active() && atomic_load_acquire(&g_cpus[lc].state) == CPU_ONLINE) {
+                (void)apic_send_ipi(g_cpus[lc].apic_id, APIC_VEC_IPI_RESCHED);
+            }
+            return 0;
+        }
+        atomic_store_release(&t->wait_cancel_busy, 0);
+
         atomic_store_release(&t->state, TH_ZOMBIE);
         atomic_fetch_add_acq_rel(&g_zombie_count, 1);
         int on_c = atomic_load_acquire(&t->on_cpu);
@@ -7586,6 +7680,154 @@ static void selftest_smp_storm(void) {
                   (unsigned)online, (unsigned long long)total_nmi, (unsigned long long)min_nmi,
                   (unsigned long long)sd_d);
 }
+
+/* ============================================================================
+ * Step 0 (1E-3 Review Fixes) SMP Regression Selftests (S0.1..S0.6)
+ * Strictly #ifdef DIMON_SELFTEST — zero symbols compiled into release ELF.
+ * ============================================================================ */
+
+static Mutex g_s01_bystander_mtx = MUTEX_INIT_RANK(LOCK_RANK_TEST_MUTEX - 1u, "s01_by_mtx");
+static Mutex g_s01_victim_mtx    = MUTEX_INIT_RANK(LOCK_RANK_TEST_MUTEX, "s01_vic_mtx");
+static int   g_s01_victim_entered    = 0;
+static int   g_s01_victim_acquired   = 0;
+static int   g_s01_bystander_entered = 0;
+static int   g_s01_bystander_acq     = 0;
+static int   g_s01_check_done        = 0;
+
+static void selftest_s01_victim_fn(void) {
+    atomic_store_release(&g_s01_victim_entered, 1);
+    mutex_lock(&g_s01_victim_mtx);
+    atomic_store_release(&g_s01_victim_acquired, 1);
+    mutex_unlock(&g_s01_victim_mtx);
+}
+
+static void selftest_s01_bystander_fn(void) {
+    atomic_store_release(&g_s01_bystander_entered, 1);
+    mutex_lock(&g_s01_bystander_mtx);
+    atomic_store_release(&g_s01_bystander_acq, 1);
+    mutex_unlock(&g_s01_bystander_mtx);
+}
+
+static void selftest_s01_relock_fn(void) {
+    mutex_lock(&g_s01_victim_mtx);
+    atomic_store_release(&g_s01_check_done, 1);
+    mutex_unlock(&g_s01_victim_mtx);
+}
+
+static void selftest_s0_1_mutex_kill(void) {
+    atomic_store_release(&g_s01_victim_entered, 0);
+    atomic_store_release(&g_s01_victim_acquired, 0);
+    atomic_store_release(&g_s01_bystander_entered, 0);
+    atomic_store_release(&g_s01_bystander_acq, 0);
+    atomic_store_release(&g_s01_check_done, 0);
+
+    /* Hold bystander_mtx (rank 14) then victim_mtx (rank 15). */
+    mutex_lock(&g_s01_bystander_mtx);
+    mutex_lock(&g_s01_victim_mtx);
+
+    int vpid = thread_create_affinity("s01_vic", selftest_s01_victim_fn, 1ULL << 1);
+    if (vpid <= 0) selftest_fail("smp_s0", "S0.1: failed to spawn victim thread");
+
+    uint32_t t0 = kernel_get_ticks_ms();
+    while (atomic_load_acquire(&g_s01_victim_entered) == 0 ||
+           atomic_load_acquire(&g_threads[vpid].state) != TH_SLEEPING ||
+           atomic_load_acquire(&g_threads[vpid].on_cpu) != 0 ||
+           atomic_load_acquire(&g_threads[vpid].wait_mutex) != &g_s01_victim_mtx) {
+        if (kernel_get_ticks_ms() - t0 > 5000u) {
+            selftest_fail("smp_s0", "S0.1: victim did not block on mutex");
+        }
+        selftest_pause_yield();
+    }
+
+    if (thread_kill(vpid) != 0) {
+        selftest_fail("smp_s0", "S0.1: thread_kill(victim) failed");
+    }
+    selftest_wait_pids_free(&vpid, 1, 5000u, "smp_s0");
+
+    if (atomic_load_acquire(&g_s01_victim_acquired) != 0) {
+        selftest_fail("smp_s0", "S0.1: killed victim unexpectedly acquired mutex");
+    }
+    if (g_s01_victim_mtx.wait_head != NULL || g_s01_victim_mtx.wait_tail != NULL) {
+        selftest_fail("smp_s0", "S0.1: killed victim still linked in mutex wait queue");
+    }
+
+    /* Reuse the exact freed slot with an unrelated thread sleeping on bystander_mtx. */
+    int bpid = thread_create_affinity("s01_by", selftest_s01_bystander_fn, 1ULL << 2);
+    if (bpid != vpid) {
+        serial_printf("[TEST] smp_s0 FAIL: S0.1 slot not reused (vpid=%d bpid=%d)\n", vpid, bpid);
+        selftest_fail("smp_s0", "S0.1: expected next thread_create to reuse victim slot");
+    }
+
+    t0 = kernel_get_ticks_ms();
+    while (atomic_load_acquire(&g_s01_bystander_entered) == 0 ||
+           atomic_load_acquire(&g_threads[bpid].state) != TH_SLEEPING ||
+           atomic_load_acquire(&g_threads[bpid].on_cpu) != 0) {
+        if (kernel_get_ticks_ms() - t0 > 5000u) {
+            selftest_fail("smp_s0", "S0.1: bystander did not block on bystander_mtx");
+        }
+        selftest_pause_yield();
+    }
+    uint64_t cpu2_runs_before = atomic_load_acquire(&g_cpus[2].sched_runs);
+
+    /* Unlock victim_mtx: owner MUST become NULL and bystander slot MUST NOT be woken. */
+    mutex_unlock(&g_s01_victim_mtx);
+    if (atomic_load_acquire(&g_s01_victim_mtx.owner) != NULL) {
+        selftest_fail("smp_s0", "S0.1: mutex owner non-NULL after unlock");
+    }
+    if (g_s01_victim_mtx.wait_head != NULL || g_s01_victim_mtx.wait_tail != NULL) {
+        selftest_fail("smp_s0", "S0.1: mutex wait queue non-empty after unlock");
+    }
+
+    uint32_t wait_t0 = kernel_get_ticks_ms();
+    while (kernel_get_ticks_ms() - wait_t0 < 30u) {
+        selftest_pause_yield();
+    }
+    if (atomic_load_acquire(&g_threads[bpid].state) != TH_SLEEPING ||
+        atomic_load_acquire(&g_s01_bystander_acq) != 0 ||
+        atomic_load_acquire(&g_cpus[2].sched_runs) != cpu2_runs_before) {
+        selftest_fail("smp_s0", "S0.1: reused slot was spuriously woken by mutex_unlock");
+    }
+
+    /* A later mutex_lock by main thread and by CPU 1 must succeed immediately. */
+    mutex_lock(&g_s01_victim_mtx);
+    if (atomic_load_acquire(&g_s01_victim_mtx.owner) != cur_thread()) {
+        selftest_fail("smp_s0", "S0.1: subsequent mutex_lock did not transfer ownership");
+    }
+    mutex_unlock(&g_s01_victim_mtx);
+
+    int cpid = thread_create_affinity("s01_chk", selftest_s01_relock_fn, 1ULL << 1);
+    if (cpid <= 0) selftest_fail("smp_s0", "S0.1: failed to spawn relock checker");
+    selftest_wait_pids_free(&cpid, 1, 5000u, "smp_s0");
+    if (atomic_load_acquire(&g_s01_check_done) != 1 ||
+        atomic_load_acquire(&g_s01_victim_mtx.owner) != NULL) {
+        selftest_fail("smp_s0", "S0.1: remote thread failed to acquire/release victim_mtx");
+    }
+
+    /* Release bystander_mtx so bystander finishes and reaps cleanly. */
+    mutex_unlock(&g_s01_bystander_mtx);
+    selftest_wait_pids_free(&bpid, 1, 5000u, "smp_s0");
+    if (atomic_load_acquire(&g_s01_bystander_acq) != 1 ||
+        atomic_load_acquire(&g_s01_bystander_mtx.owner) != NULL) {
+        selftest_fail("smp_s0", "S0.1: bystander failed to complete after bystander_mtx unlock");
+    }
+}
+
+static void selftest_smp_s0(void) {
+    uint64_t free_before = pmm_free_frames();
+    uint32_t online      = cpu_count_online();
+    if (online < 4u) selftest_fail("smp_s0", "expected >= 4 online CPUs for smp_s0");
+
+    selftest_s0_1_mutex_kill();
+
+    if (atomic_load_acquire(&g_zombie_count) != 0) {
+        selftest_fail("smp_s0", "non-zero g_zombie_count after smp_s0");
+    }
+    if (pmm_free_frames() != free_before) {
+        selftest_fail("smp_s0", "frame leak after smp_s0");
+    }
+    serial_printf("[TEST] smp_s0 PASS: online=%u s0_1_mutex_kill=OK zombies=0 leak=0\n",
+                  (unsigned)online);
+}
 #endif
 
 /* --- Kernel Main --- */
@@ -7840,6 +8082,9 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     }
     if (cmdline_has_token("test=smp_storm")) {
         selftest_smp_storm();
+    }
+    if (cmdline_has_token("test=smp_s0")) {
+        selftest_smp_s0();
     }
     if (apic_fault_name != NULL) {
         if (apic_is_active()) {

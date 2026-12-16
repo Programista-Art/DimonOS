@@ -94,6 +94,10 @@ SMP_STORM_RE = re.compile(
     r"nest_violations=0 locks=OK sd=(\d+) leak=0"
 )
 
+SMP_S0_RE = re.compile(
+    r"\[TEST\] smp_s0 PASS: online=(\d+) s0_1_mutex_kill=OK zombies=0 leak=0"
+)
+
 
 def qemu_debug_args(out):
     if os.environ.get("DIMON_QEMU_DEBUG") == "1" or os.environ.get("CI", "").lower() in ("1", "true", "yes"):
@@ -786,6 +790,33 @@ def run_smp_storm_case(root, kernel_elf, grub_cfg, out):
     )
 
 
+def run_smp_s0_case(root, kernel_elf, grub_cfg, out):
+    """Step 0 (1E-3 review fixes): sleeping-mutex kill safety and SMP hardening checks."""
+    label = "smp_s0_q35_4cpu"
+    iso = make_test_iso(kernel_elf, grub_cfg, out / "iso_build", "test=smp_s0")
+    proc, log_f, serial, monitor, qemu_log = launch_qemu(
+        root, iso, out, machine="q35", cpu="qemu64,+smep,+smap", smp="4", ovmf=False
+    )
+    hmp = HMP(monitor)
+    try:
+        verify_desktop_responsive(hmp, out, label)
+    except Exception:
+        hmp.close()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+        log_f.close()
+        stop_watchdog(proc)
+        raise
+
+    serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
+    m = SMP_S0_RE.search(serial_text)
+    assert m, f"[{label}] Missing [TEST] smp_s0 PASS marker:\n{serial_text}"
+    online = int(m.group(1))
+    assert online == 4, (online, m.groups())
+    print(f"PASS {label} ({m.group(0)} desktop=OK)")
+
+
 def run_release_smp_checks(root, grub_cfg, out):
     rel_elf = root / "dimon-kernel.elf"
     assert rel_elf.exists(), f"missing release kernel {rel_elf}"
@@ -793,6 +824,7 @@ def run_release_smp_checks(root, grub_cfg, out):
     for forbidden in ("selftest_smp", "selftest_smp_nmi", "selftest_panic_smp",
                       "selftest_smp_1e3a", "selftest_smp_locks", "selftest_smp_sched",
                       "selftest_smp_fpu", "selftest_smp_tlb", "selftest_smp_storm",
+                      "selftest_smp_s0", "selftest_s0_1_mutex_kill",
                       "lockdep_expect_violation",
                       "smp_test_unresponsive_ap", "smp_set_selftest_fail_ap",
                       "smp_trigger_selftest_panic"):
@@ -902,6 +934,7 @@ def main():
     run_smp_fpu_case(root, kernel_elf, grub_cfg, out_base / "smp_fpu")
     run_smp_tlb_case(root, kernel_elf, grub_cfg, out_base / "smp_tlb")
     run_smp_storm_case(root, kernel_elf, grub_cfg, out_base / "smp_storm")
+    run_smp_s0_case(root, kernel_elf, grub_cfg, out_base / "smp_s0")
 
     # 6. x2APIC SMP (-smp 4 +x2apic) on q35 BIOS and q35 OVMF.
     for ovmf in (False, True):

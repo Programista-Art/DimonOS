@@ -440,6 +440,10 @@ void mutex_lock(Mutex *m) {
 #endif
     }
 
+    if (sched_kernel_should_abort_sleep()) {
+        sched_kernel_thread_exit();
+    }
+
 #ifdef DIMON_SELFTEST
     sched_thread_mutex_check_rank(cur, m->rank, m->name, rip);
 #endif
@@ -457,7 +461,18 @@ void mutex_lock(Mutex *m) {
             break;
         }
 
+        /* Publish wait_mutex (SEQ_CST) before checking kill_pending (SEQ_CST)
+         * to close the Dekker race against thread_kill() cancelling a waiter. */
+        sched_thread_set_wait_mutex(cur, m);
+        if (sched_kernel_should_abort_sleep()) {
+            sched_thread_set_wait_mutex(cur, NULL);
+            spin_unlock_irqrestore(&m->waitq_lock, fl);
+            sched_thread_wait_cancel_barrier(cur);
+            sched_kernel_thread_exit();
+        }
+
         m->contentions++;
+        sched_thread_set_wait_rip(cur, rip);
         sched_thread_set_wait_next(cur, NULL);
         if (m->wait_tail) {
             sched_thread_set_wait_next(m->wait_tail, cur);
@@ -472,8 +487,15 @@ void mutex_lock(Mutex *m) {
          * restores irq flags once woken up. */
         sched_sleep_unlock_waitq(&m->waitq_lock, fl);
 
+        /* Wait until any concurrent thread_kill() waitq removal finishes before
+         * returning ownership or exiting. */
+        sched_thread_wait_cancel_barrier(cur);
+
         if (atomic_load_acquire(&m->owner) == cur) {
             break;
+        }
+        if (sched_kernel_should_abort_sleep()) {
+            sched_kernel_thread_exit();
         }
         fl = spin_lock_irqsave(&m->waitq_lock);
     }
@@ -483,6 +505,35 @@ void mutex_lock(Mutex *m) {
 #else
     (void)rip;
 #endif
+}
+
+int mutex_remove_waiter(Mutex *m, void *th) {
+    if (!m || !th) return 0;
+    uintptr_t fl = spin_lock_irqsave(&m->waitq_lock);
+    void *prev = NULL;
+    void *cur = m->wait_head;
+    int removed = 0;
+    while (cur) {
+        void *next = sched_thread_get_wait_next(cur);
+        if (cur == th) {
+            if (prev) {
+                sched_thread_set_wait_next(prev, next);
+            } else {
+                m->wait_head = next;
+            }
+            if (m->wait_tail == cur) {
+                m->wait_tail = prev;
+            }
+            sched_thread_set_wait_next(cur, NULL);
+            sched_thread_set_wait_mutex(cur, NULL);
+            removed = 1;
+            break;
+        }
+        prev = cur;
+        cur = next;
+    }
+    spin_unlock_irqrestore(&m->waitq_lock, fl);
+    return removed;
 }
 
 void mutex_unlock(Mutex *m) {
@@ -513,6 +564,7 @@ void mutex_unlock(Mutex *m) {
         m->wait_head = sched_thread_get_wait_next(next);
         if (!m->wait_head) m->wait_tail = NULL;
         sched_thread_set_wait_next(next, NULL);
+        sched_thread_set_wait_mutex(next, NULL);
         atomic_store_release(&m->owner, next);
         m->acquires++;
     } else {
