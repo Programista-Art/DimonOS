@@ -795,6 +795,81 @@ int apic_init_ap(const AcpiInfo *acpi, uint32_t acpi_uid, uint32_t *out_apic_id)
     return 0;
 }
 
+int apic_calibrate_ap_timer(uint32_t *out_ticks_ms, const char **out_source) {
+    if (!g_apic_active) return -1;
+    uint32_t ticks_ms = 0u;
+    const char *src = "NONE";
+
+    if (g_hpet_ready && g_hpet_mmio && g_hpet_period_fs != 0u) {
+        const uint64_t fs_10ms = 10000000000000ULL;
+        uint64_t target_ticks = fs_10ms / (uint64_t)g_hpet_period_fs;
+        if (target_ticks > 0ULL) {
+            lapic_write(LAPIC_REG_TMR_DCR, 0x3u); /* Divide by 16 */
+            lapic_write(LAPIC_REG_LVT_TIMER, LAPIC_LVT_MASKED | APIC_VEC_LAPIC_TIMER);
+
+            uint64_t t_start = *(const volatile uint64_t *)(g_hpet_mmio + HPET_REG_MAIN_CNT);
+            lapic_write(LAPIC_REG_TMR_ICR, 0xFFFFFFFFu);
+
+            uint64_t elapsed_hpet = 0;
+            for (uint64_t guard = 0; guard < 200000000ULL; guard++) {
+                uint64_t t_now = *(const volatile uint64_t *)(g_hpet_mmio + HPET_REG_MAIN_CNT);
+                elapsed_hpet = g_hpet_is_64bit
+                               ? (t_now - t_start)
+                               : (uint64_t)(uint32_t)((uint32_t)t_now - (uint32_t)t_start);
+                if (elapsed_hpet >= target_ticks) break;
+                __asm__ volatile("pause");
+            }
+
+            uint32_t ccr = lapic_read(LAPIC_REG_TMR_CCR);
+            lapic_write(LAPIC_REG_TMR_ICR, 0u);
+            if (elapsed_hpet >= target_ticks && ccr != 0u && ccr < 0xFFFFFFFFu) {
+                ticks_ms = (0xFFFFFFFFu - ccr) / 10u;
+                src = "HPET";
+            }
+        }
+    }
+
+    if (ticks_ms == 0u) {
+        /* PIT ch2 fallback when HPET is unavailable (APs bring up sequentially at boot). */
+        const uint16_t pit_10ms = 11932u;
+        uint8_t gate = inb(0x61);
+        outb(0x61, (uint8_t)(gate & 0xFCu));
+        outb(0x43, 0xB0u);
+        outb(0x42, (uint8_t)(pit_10ms & 0xFFu));
+        outb(0x42, (uint8_t)((pit_10ms >> 8) & 0xFFu));
+
+        lapic_write(LAPIC_REG_TMR_DCR, 0x3u);
+        lapic_write(LAPIC_REG_LVT_TIMER, LAPIC_LVT_MASKED | APIC_VEC_LAPIC_TIMER);
+
+        outb(0x61, (uint8_t)((gate & 0xFCu) | 0x01u));
+        lapic_write(LAPIC_REG_TMR_ICR, 0xFFFFFFFFu);
+        int done = 0;
+        for (uint64_t guard = 0; guard < 200000000ULL; guard++) {
+            if ((inb(0x61) & 0x20u) != 0u) { done = 1; break; }
+            __asm__ volatile("pause");
+        }
+        uint32_t ccr = lapic_read(LAPIC_REG_TMR_CCR);
+        lapic_write(LAPIC_REG_TMR_ICR, 0u);
+        outb(0x61, (uint8_t)(gate & 0xFCu));
+        if (done && ccr != 0u && ccr < 0xFFFFFFFFu) {
+            ticks_ms = (0xFFFFFFFFu - ccr) / 10u;
+            src = "PIT";
+        }
+    }
+
+    if (ticks_ms == 0u) return -1;
+    if (out_ticks_ms) *out_ticks_ms = ticks_ms;
+    if (out_source)   *out_source   = src;
+    return 0;
+}
+
+void apic_start_ap_timer(uint32_t ticks_per_ms) {
+    if (!g_apic_active || ticks_per_ms == 0u) return;
+    lapic_write(LAPIC_REG_TMR_DCR, 0x3u); /* Divide by 16 */
+    lapic_write(LAPIC_REG_LVT_TIMER, LAPIC_LVT_PERIODIC | APIC_VEC_LAPIC_TIMER);
+    lapic_write(LAPIC_REG_TMR_ICR, ticks_per_ms);
+}
+
 #define LAPIC_ICR_DELIV_STATUS (1u << 12)
 
 static int lapic_icr_wait_idle(uint64_t timeout_us) {

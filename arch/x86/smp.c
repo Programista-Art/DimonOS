@@ -578,6 +578,18 @@ void ap_main_c(CpuLocal *cpu, uint64_t token) {
         ap_halt_failed(cpu, "live LAPIC ID mismatch");
     }
 
+    /* 1E-3b: Individually calibrate this AP's LAPIC timer against HPET or PIT ch2
+     * (never blindly copy BSP's value). Timer stays masked until SMP scheduler starts. */
+    uint32_t ap_ticks_ms = 0u;
+    const char *ap_calib_src = "NONE";
+    if (apic_calibrate_ap_timer(&ap_ticks_ms, &ap_calib_src) != 0 || ap_ticks_ms == 0u) {
+        ap_halt_failed(cpu, "AP LAPIC timer calibration failed");
+    }
+    cpu->lapic_ticks_per_ms = ap_ticks_ms;
+    serial_printf("[SMP] AP cpu=%u (apic_id=%u) LAPIC timer calibrated via %s: %u ticks/ms\n",
+                  (unsigned)cpu->cpu_index, (unsigned)cpu->apic_id,
+                  ap_calib_src, (unsigned)ap_ticks_ms);
+
     /* Capture live hardware snapshots for selftest parity verification. */
     cpu->snap_cr0   = smp_read_cr0();
     cpu->snap_cr4   = smp_read_cr4();
@@ -588,10 +600,14 @@ void ap_main_c(CpuLocal *cpu, uint64_t token) {
     cpu->snap_lstar = smp_rdmsr(MSR_IA32_LSTAR);
     cpu->snap_fmask = smp_rdmsr(MSR_IA32_FMASK);
 
-    /* Publish CPU_ONLINE with release semantics and enter idle loop (sti; hlt). */
+    /* Publish CPU_ONLINE with release semantics and wait for SMP scheduler activation. */
     __atomic_store_n(&cpu->state, CPU_ONLINE, __ATOMIC_RELEASE);
 
     for (;;) {
+        if (smp_sched_is_enabled()) {
+            apic_start_ap_timer(cpu->lapic_ticks_per_ms);
+            smp_ap_sched_enter();
+        }
         __asm__ volatile("sti\n\thlt" : : : "memory");
         __atomic_fetch_add(&cpu->idle_halts, 1ULL, __ATOMIC_RELAXED);
     }
@@ -932,13 +948,14 @@ void ipi_tlb_c_handler(void) {
 
 void ipi_resched_c_handler(void) {
     irq_enter();
-    /* Reserved for Milestone 1E-3 SMP reschedule: count and EOI only in 1E-3a. */
     CpuLocal *cpu = this_cpu();
     if (cpu && cpu->self == cpu) {
         __atomic_add_fetch(&cpu->ipi_resched_count, 1ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&cpu->need_resched, 1, __ATOMIC_RELEASE);
     }
     lapic_eoi();
     irq_exit();
+    sched_resched_from_irq();
 }
 
 #ifdef DIMON_SELFTEST

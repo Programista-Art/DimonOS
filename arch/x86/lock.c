@@ -139,11 +139,16 @@ void spin_lock_init(SpinLock *lk, uint16_t rank, uint16_t sub_rank, const char *
 }
 
 static void spin_lock_internal(SpinLock *lk, uint64_t rip, int poll_tlb) {
+    /* Increment preempt_count with IRQs briefly masked so a thread calling
+     * spin_lock() with IF=1 cannot migrate between reading this_cpu() and
+     * bumping preempt_count. Once preempt_count > 0, CPU affinity is pinned. */
+    uintptr_t pre_fl = irq_save();
     CpuLocal *cpu = lock_safe_this_cpu();
     if (cpu) {
         cpu->preempt_count++;
         __asm__ volatile("" : : : "memory");
     }
+    irq_restore(pre_fl);
 
 #ifdef DIMON_SELFTEST
     if (cpu && !kernel_panic_is_active()) {
@@ -209,11 +214,13 @@ static void spin_lock_internal(SpinLock *lk, uint64_t rip, int poll_tlb) {
 }
 
 static int spin_trylock_internal(SpinLock *lk, uint64_t rip) {
+    uintptr_t pre_fl = irq_save();
     CpuLocal *cpu = lock_safe_this_cpu();
     if (cpu) {
         cpu->preempt_count++;
         __asm__ volatile("" : : : "memory");
     }
+    irq_restore(pre_fl);
 
     uint32_t serving = atomic_load_acquire(&lk->now_serving);
     uint32_t expected = serving;
@@ -311,11 +318,13 @@ void spin_force_unlock_for_panic(SpinLock *lk) {
 /* --- Preemption and Interrupt Context Depth --- */
 
 void preempt_disable(void) {
+    uintptr_t fl = irq_save();
     CpuLocal *cpu = lock_safe_this_cpu();
     if (cpu) {
         cpu->preempt_count++;
         __asm__ volatile("" : : : "memory");
     }
+    irq_restore(fl);
 }
 
 void preempt_enable(void) {

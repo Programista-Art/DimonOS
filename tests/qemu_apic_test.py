@@ -33,6 +33,8 @@ import sys
 import time
 from pathlib import Path
 
+from qemu_watchdog import HARD_CASE_TIMEOUT, attach_watchdog, read_serial_tail, stop_watchdog
+
 WIDTH = 800
 TITLE = (0x25, 0x63, 0xEB)
 
@@ -260,22 +262,37 @@ def launch_qemu(root, iso, out, machine="pc", cpu="qemu64,+smep,+smap", ovmf=Fal
 
     log_f = qemu_log.open("w")
     proc = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT)
+    wd = attach_watchdog(proc, serial, out.name, HARD_CASE_TIMEOUT)
 
     def wait_boot(pred, timeout, desc):
-        end = time.monotonic() + timeout
+        end = time.monotonic() + min(float(timeout), HARD_CASE_TIMEOUT)
         while time.monotonic() < end:
             if pred():
                 return
+            if wd.timed_out:
+                log_f.close()
+                wd.stop()
+                wd.check()
             if proc.poll() is not None:
-                ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+                wd.stop()
+                ser = read_serial_tail(serial)
                 qlog = qemu_log.read_text(errors="replace") if qemu_log.exists() else ""
+                log_f.close()
                 raise AssertionError(
                     f"QEMU exited prematurely (rc={proc.returncode}) waiting for {desc}.\n"
-                    f"--- qemu.log ---\n{qlog}\n--- serial.log ---\n{ser}"
+                    f"--- qemu.log ---\n{qlog}\n--- serial.log tail ---\n{ser}"
                 )
             time.sleep(0.08)
-        ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
-        raise AssertionError(f"timeout waiting for {desc}:\n{ser}")
+        wd.stop()
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+        log_f.close()
+        ser = read_serial_tail(serial)
+        raise AssertionError(f"timeout waiting for {desc}:\n--- serial.log tail ---\n{ser}")
 
     timeout_boot = 60 if ovmf else 40
     wait_boot(monitor.exists, 10, "monitor socket")
@@ -305,6 +322,7 @@ def shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label):
                 proc.kill()
                 proc.wait(timeout=3)
         log_f.close()
+        stop_watchdog(proc)
 
     assert proc.returncode == 0, f"[{label}] QEMU exit rc={proc.returncode}"
     serial_text = serial.read_text(errors="replace")

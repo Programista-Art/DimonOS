@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "../../lock.h"
 
 #define SMP_MAX_CPUS      64u
 #define IST_STACK_SIZE    16384u
@@ -42,6 +43,14 @@ typedef enum {
     CPU_FAILED         = 4  /* Timed out, feature mismatch, or unaddressable */
 } CpuState;
 
+typedef struct {
+    SpinLock lock;       /* LOCK_RANK_RUNQ (sub_rank = cpu_index; double-lock a < b) */
+    void    *head;       /* FIFO head (Thread *) */
+    void    *tail;       /* FIFO tail (Thread *) */
+    uint32_t count;      /* Number of TH_READY threads queued here (excluding running/idle) */
+    uint32_t pad;
+} CpuRunQueue;
+
 typedef struct CpuLocal {
     /* Fixed assembly-visible header (verified by _Static_assert below). */
     struct CpuLocal *self;           /* offset  0: self pointer (%gs:0 for this_cpu()) */
@@ -65,7 +74,19 @@ typedef struct CpuLocal {
     int32_t          pad_ctx;
 
     uint64_t         expected_token; /* Monotonic bringup token for late-AP rejection */
-    void            *current_thread; /* Active Thread * (NULL on APs in 1E-2) */
+    void            *current_thread; /* Active Thread * executing on this CPU */
+    void            *idle_thread;    /* Dedicated per-CPU idle Thread * (never on any runqueue) */
+    void            *pending_migrate;/* Deferred affinity migration completed post-switch */
+
+    /* 1E-3b per-CPU SMP scheduler state & runqueue. */
+    CpuRunQueue      rq;
+    int32_t          slice;          /* Current quantum ticks consumed on this CPU */
+    int32_t          need_resched;   /* Set by remote reschedule IPI or tick quantum expiry */
+    int32_t          sched_online;   /* Set to 1 once AP enters SMP scheduler & starts timer */
+    uint32_t         lapic_ticks_per_ms; /* Individually calibrated per-CPU LAPIC timer ticks/ms */
+    uint64_t         timer_ticks;    /* Per-CPU 1000 Hz LAPIC timer interrupts received */
+    uint64_t         sched_runs;     /* Count of non-idle thread dispatches on this CPU */
+    uint64_t         user_runs;      /* Count of Ring 3 user process dispatches on this CPU */
 
     /* Owned stack metadata (guard pages are unmapped 4 KiB pages below each stack). */
     uint64_t         kstack_top;

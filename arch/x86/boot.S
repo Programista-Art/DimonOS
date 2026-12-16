@@ -455,12 +455,15 @@ long_mode_high:
     hlt
     jmp 2b
 
-# --- Hardware context switch (SysV x86_64 ABI) ---
-# void context_switch(uintptr_t **old_rsp, uintptr_t *new_rsp);
-# Saves callee-saved registers (rbx, rbp, r12-r15) and switches stacks.
-.global context_switch
-.type context_switch, @function
-context_switch:
+# --- Hardware SMP context switch (SysV x86_64 ABI) ---
+# void context_switch_smp(uintptr_t **old_rsp, uintptr_t *new_rsp, int32_t *old_on_cpu);
+# Saves callee-saved registers (rbx, rbp, r12-r15) on prev's kernel stack,
+# stores prev->rsp, switches RSP to next->rsp, and ONLY AFTER leaving prev's
+# stack clears *old_on_cpu = 0 (release store under x86 TSO) so another CPU
+# cannot touch prev's stack, FPU buffer, or address space until we are off it.
+.global context_switch_smp
+.type context_switch_smp, @function
+context_switch_smp:
     pushq %rbx
     pushq %rbp
     pushq %r12
@@ -469,6 +472,10 @@ context_switch:
     pushq %r15
     movq %rsp, (%rdi)
     movq %rsi, %rsp
+    testq %rdx, %rdx
+    jz 1f
+    movl $0, (%rdx)
+1:
     popq %r15
     popq %r14
     popq %r13

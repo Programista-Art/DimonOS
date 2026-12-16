@@ -549,13 +549,20 @@ uint64_t vmm_tlb_shootdown_count(void) {
  * deadlock when two CPUs issue concurrent shootdowns with IF=0. */
 void vmm_tlb_poll_local(void) {
     if (!atomic_load_acquire(&g_tlb_ready)) return;
+    uintptr_t fl = irq_save();
     CpuLocal *cpu = this_cpu();
-    if (!cpu || cpu->self != cpu || cpu->cpu_index >= SMP_MAX_CPUS) return;
+    if (!cpu || cpu->self != cpu || cpu->cpu_index >= SMP_MAX_CPUS) {
+        irq_restore(fl);
+        return;
+    }
     TlbMailbox *mb = &g_tlb_mailboxes[cpu->cpu_index];
 
     uint64_t req = atomic_load_acquire(&mb->req_seq);
     uint64_t ack = atomic_load_relaxed(&mb->ack_seq);
-    if (req == ack) return;
+    if (req == ack) {
+        irq_restore(fl);
+        return;
+    }
 
     uint64_t         pml4_phys = mb->pml4_phys;
     VmmAddressSpace *as_ptr    = mb->as_ptr;
@@ -573,6 +580,7 @@ void vmm_tlb_poll_local(void) {
     }
 
     atomic_store_release(&mb->ack_seq, req);
+    irq_restore(fl);
 }
 
 void vmm_tlb_shootdown(VmmAddressSpace *as, uintptr_t start_va, size_t pages, int is_global) {
@@ -588,10 +596,6 @@ void vmm_tlb_shootdown(VmmAddressSpace *as, uintptr_t start_va, size_t pages, in
         return;
     }
 
-    CpuLocal *self = this_cpu();
-    uint32_t self_idx = (self && self->self == self && self->cpu_index < SMP_MAX_CPUS)
-                        ? self->cpu_index : 0u;
-
     /* Acquire g_tlb_lock via deadlock-free trylock + poll loop so concurrent
      * shootdowns from two CPUs with IF=0 keep servicing each other's mailboxes. */
     uintptr_t fl = 0;
@@ -602,17 +606,25 @@ void vmm_tlb_shootdown(VmmAddressSpace *as, uintptr_t start_va, size_t pages, in
         cpu_relax();
         if ((++lock_spins & 1023u) == 0u && lock_t0 != 0ULL && !kernel_panic_is_active()) {
             if (apic_elapsed_us(lock_t0) >= TLB_SHOOTDOWN_TIMEOUT_US) {
+                CpuLocal *cur_c = this_cpu();
+                uint32_t cidx = (cur_c && cur_c->self == cur_c) ? cur_c->cpu_index : 0u;
 #ifdef DIMON_SELFTEST
                 kernel_panic("TLB shootdown timeout waiting for g_tlb_lock on cpu=%u",
-                             (unsigned)self_idx);
+                             (unsigned)cidx);
 #else
                 serial_printf("[ERROR] TLB shootdown timeout acquiring g_tlb_lock on cpu=%u\n",
-                              (unsigned)self_idx);
+                              (unsigned)cidx);
                 lock_t0 = apic_time_stamp();
 #endif
             }
         }
     }
+
+    /* Read self_idx AFTER acquiring g_tlb_lock (IF=0, preemption disabled) so a
+     * prior migration cannot compute a stale self exclusion mask. */
+    CpuLocal *self = this_cpu();
+    uint32_t self_idx = (self && self->self == self && self->cpu_index < SMP_MAX_CPUS)
+                        ? self->cpu_index : 0u;
 
     uint64_t online = smp_online_mask();
     uint64_t targets = is_kern
@@ -1239,11 +1251,12 @@ size_t vmm_heap_grow(size_t min_bytes) {
 
 /* ---------------- Guarded Thread Stack Allocator (RW+NX) ---------------- */
 #define KSTACK_SLOT_STRIDE (32ULL * 1024ULL) /* 4K guard + 16K stack + 12K buffer */
-static void  *g_slot_stacks[16];
-static size_t g_slot_stack_pages[16];
+#define KSTACK_MAX_SLOTS   32                /* 32 * 32 KiB = 1 MiB (fits below KSTACK_AP_BASE) */
+static void  *g_slot_stacks[KSTACK_MAX_SLOTS];
+static size_t g_slot_stack_pages[KSTACK_MAX_SLOTS];
 
 void *vmm_alloc_thread_stack(int slot, size_t stack_bytes) {
-    if (slot <= 0 || slot >= 16) return NULL;
+    if (slot <= 0 || slot >= KSTACK_MAX_SLOTS) return NULL;
     size_t pages = (stack_bytes + PAGE_SIZE - 1ULL) / PAGE_SIZE;
     if ((pages + 1) * PAGE_SIZE > KSTACK_SLOT_STRIDE) return NULL;
 
@@ -1295,7 +1308,7 @@ void *vmm_alloc_thread_stack(int slot, size_t stack_bytes) {
 }
 
 void vmm_free_thread_stack(int slot) {
-    if (slot <= 0 || slot >= 16) return;
+    if (slot <= 0 || slot >= KSTACK_MAX_SLOTS) return;
     uint64_t freed_pas[8];
     size_t   freed_cnt = 0;
 

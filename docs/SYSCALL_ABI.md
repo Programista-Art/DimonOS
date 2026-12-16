@@ -1,9 +1,9 @@
 # Dimon OS System Call ABI (x86_64)
 
-- **ABI Version:** `3` (`DIMON_SYSCALL_ABI_VERSION = 3`)
+- **ABI Version:** `4` (`DIMON_SYSCALL_ABI_VERSION = 4`)
 - **Architecture:** `x86_64` (Ring 3 -> Ring 0 via `syscall` / `sysretq`)
 - **Shared Header:** `arch/x86/syscall.h`
-- **Compatibility:** ABI v3 is strictly additive over ABI v1 and v2; syscall numbers `0..6` are unchanged (`DIMON_SYS_SPAWN` adds optional `rsi = max_pages`, where `0` uses the default limit).
+- **Compatibility:** ABI v4 is strictly additive over ABI v1–v3; syscall numbers `0..6` are unchanged (`7..9` add SMP affinity and CPU query syscalls).
 
 ---
 
@@ -48,7 +48,7 @@ Errors are returned in `rax` as negative 64-bit integers (`-ERRNO`):
 
 ---
 
-## 3. Fixed Syscall Table (ABI v3)
+## 3. Fixed Syscall Table (ABI v4)
 
 | # | ABI | Constant | Signature | Summary |
 |---:|---:|---|---|---|
@@ -59,8 +59,11 @@ Errors are returned in `rax` as negative 64-bit integers (`-ERRNO`):
 | `4` | v1 | `DIMON_SYS_MEM_MAP_ANON` | `int64_t mem_map_anon(uint64_t addr_hint, size_t len, uint64_t prot)` | Map zero-filled anonymous pages |
 | `5` | v1 | `DIMON_SYS_MEM_UNMAP` | `int64_t mem_unmap(uint64_t addr, size_t len)` | Unmap and free anonymous pages |
 | `6` | v2/v3 | `DIMON_SYS_SPAWN` | `int64_t spawn(const char *path, uint64_t max_pages)` | Load and start a static PIE / static ELF64 program from `/BIN/` with bounded page quota |
+| `7` | v4 | `DIMON_SYS_SET_AFFINITY` | `int64_t set_affinity(uint64_t cpu_mask)` | Narrow the calling process's allowed CPU affinity mask (validated; cannot widen) |
+| `8` | v4 | `DIMON_SYS_GET_AFFINITY` | `int64_t get_affinity(void)` | Query the calling process's current effective online CPU affinity mask |
+| `9` | v4 | `DIMON_SYS_GET_CPU` | `int64_t get_cpu(void)` | Query the logical CPU index currently executing the calling process |
 
-Any syscall number `>= 7` returns `-DIMON_ENOSYS` (`-38`).
+Any syscall number `>= 10` returns `-DIMON_ENOSYS` (`-38`).
 
 ---
 
