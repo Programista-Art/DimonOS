@@ -2158,9 +2158,11 @@ static void reap_zombies_locked(void) {
         uintptr_t fl = spin_lock_irqsave(&g_proc_lock);
         for (int i = 1; i < MAX_THREADS; i++) {
             Thread *t = &g_threads[i];
-            if (atomic_load_acquire(&t->state) == TH_ZOMBIE &&
-                atomic_load_acquire(&t->on_cpu) == 0 &&
-                atomic_load_acquire(&t->on_rq) == 0 &&
+            if (__atomic_load_n(&t->state, __ATOMIC_SEQ_CST) == TH_ZOMBIE &&
+                __atomic_load_n(&t->on_rq, __ATOMIC_SEQ_CST) == 0 &&
+                __atomic_load_n(&t->on_cpu, __ATOMIC_SEQ_CST) == 0 &&
+                __atomic_load_n(&t->on_rq, __ATOMIC_SEQ_CST) == 0 &&
+                __atomic_load_n(&t->on_cpu, __ATOMIC_SEQ_CST) == 0 &&
                 atomic_load_acquire(&t->wait_mutex) == NULL &&
                 atomic_load_acquire(&t->held_mutex_depth) == 0u) {
                 atomic_store_release(&t->state, TH_REAPING);
@@ -2220,16 +2222,18 @@ static void reap_zombies_locked(void) {
     }
 }
 
-static inline void rq_push_tail_locked(CpuRunQueue *rq, uint32_t cpu_idx, Thread *t) {
+static inline void rq_push_tail_locked(CpuRunQueue *rq, uint32_t cpu_idx, Thread *t, int already_pinned) {
 #ifdef DIMON_SELFTEST
-    if (atomic_load_acquire(&t->on_rq) != 0) {
+    if (!already_pinned && atomic_load_acquire(&t->on_rq) != 0) {
         kernel_panic("rq double-enqueue pid=%d (%s) on cpu=%u (already on cpu=%u)",
                      t->pid, t->name, (unsigned)cpu_idx, (unsigned)atomic_load_relaxed(&t->rq_cpu));
     }
+#else
+    (void)already_pinned;
 #endif
     t->rq_next = NULL;
     atomic_store_release(&t->rq_cpu, cpu_idx);
-    atomic_store_release(&t->on_rq, 1);
+    __atomic_store_n(&t->on_rq, 1, __ATOMIC_SEQ_CST);
     if (rq->tail) {
         ((Thread *)rq->tail)->rq_next = t;
         rq->tail = t;
@@ -2240,13 +2244,15 @@ static inline void rq_push_tail_locked(CpuRunQueue *rq, uint32_t cpu_idx, Thread
     atomic_store_release(&rq->count, rq->count + 1u);
 }
 
-static inline Thread *rq_pop_head_locked(CpuRunQueue *rq) {
+/* Pop head of rq while keeping t->on_rq == 1 so the caller retains ownership
+ * against reap_zombies_locked() until the thread is either discarded or its
+ * on_cpu = 1 is published. */
+static inline Thread *rq_pop_head_pinned_locked(CpuRunQueue *rq) {
     Thread *t = (Thread *)rq->head;
     if (!t) return NULL;
     rq->head = t->rq_next;
     if (!rq->head) rq->tail = NULL;
     t->rq_next = NULL;
-    atomic_store_release(&t->on_rq, 0);
     if (rq->count > 0u) atomic_store_release(&rq->count, rq->count - 1u);
     return t;
 }
@@ -2286,15 +2292,23 @@ static uint32_t sched_pick_cpu(uint64_t affinity_mask, uint32_t prefer_cpu) {
     return found ? best : 0u;
 }
 
-static void sched_enqueue_thread(Thread *t, int send_ipi) {
-    if (!t || t->is_idle) return;
+static void sched_enqueue_thread_pinned(Thread *t, int send_ipi, int already_pinned) {
+    if (!t || t->is_idle) {
+        if (t && already_pinned) __atomic_store_n(&t->on_rq, 0, __ATOMIC_SEQ_CST);
+        return;
+    }
     uint64_t aff = atomic_load_acquire(&t->affinity_mask);
     uint32_t prefer = atomic_load_relaxed(&t->last_cpu);
     uint32_t dst_idx = sched_pick_cpu(aff, prefer);
     CpuLocal *dst = &g_cpus[dst_idx];
 
     uintptr_t fl = spin_lock_irqsave(&dst->rq.lock);
-    rq_push_tail_locked(&dst->rq, dst_idx, t);
+    if (already_pinned && atomic_load_acquire(&t->state) != TH_READY) {
+        __atomic_store_n(&t->on_rq, 0, __ATOMIC_SEQ_CST);
+        spin_unlock_irqrestore(&dst->rq.lock, fl);
+        return;
+    }
+    rq_push_tail_locked(&dst->rq, dst_idx, t, already_pinned);
     CpuLocal *self = this_cpu();
     uint32_t self_idx = (self && self->self == self) ? self->cpu_index : dst_idx;
     if (self && self->self == self && dst_idx == self_idx) {
@@ -2311,6 +2325,10 @@ static void sched_enqueue_thread(Thread *t, int send_ipi) {
     }
 }
 
+static void sched_enqueue_thread(Thread *t, int send_ipi) {
+    sched_enqueue_thread_pinned(t, send_ipi, 0);
+}
+
 static void sched_post_switch_cleanup(void) {
     CpuLocal *cpu = this_cpu();
     if (cpu && cpu->self == cpu) {
@@ -2318,10 +2336,11 @@ static void sched_post_switch_cleanup(void) {
             Thread *mig = (Thread *)cpu->pending_migrate;
             cpu->pending_migrate = mig->rq_next;
             mig->rq_next = NULL;
-            atomic_store_release(&mig->on_rq, 0);
             if (atomic_load_acquire(&mig->state) == TH_READY) {
                 atomic_fetch_add_relaxed(&mig->migrations, 1ULL);
-                sched_enqueue_thread(mig, 1);
+                sched_enqueue_thread_pinned(mig, 1, 1);
+            } else {
+                __atomic_store_n(&mig->on_rq, 0, __ATOMIC_SEQ_CST);
             }
         }
     }
@@ -2768,16 +2787,15 @@ static void sched_try_pull_balance(CpuLocal *dst) {
             if (atomic_load_acquire(&cur->state) == TH_READY &&
                 atomic_load_acquire(&cur->on_cpu) == 0 &&
                 (atomic_load_acquire(&cur->affinity_mask) & (1ULL << dst_idx)) != 0ULL) {
-                /* Unlink cur from src->rq */
+                /* Unlink cur from src->rq while keeping on_rq == 1 across transfer. */
                 if (prev_link) prev_link->rq_next = cur->rq_next;
                 else src->rq.head = cur->rq_next;
                 if (src->rq.tail == cur) src->rq.tail = prev_link;
                 cur->rq_next = NULL;
-                atomic_store_release(&cur->on_rq, 0);
                 if (src->rq.count > 0u) atomic_store_release(&src->rq.count, src->rq.count - 1u);
 
                 /* Enqueue cur onto dst->rq */
-                rq_push_tail_locked(&dst->rq, dst_idx, cur);
+                rq_push_tail_locked(&dst->rq, dst_idx, cur, 1);
                 atomic_fetch_add_relaxed(&cur->migrations, 1ULL);
                 break;
             }
@@ -2811,16 +2829,26 @@ static void schedule_locked(int prev_blocking) {
     spin_lock(&cpu->rq.lock);
     Thread *next = NULL;
     for (;;) {
-        Thread *cand = rq_pop_head_locked(&cpu->rq);
+        Thread *cand = rq_pop_head_pinned_locked(&cpu->rq);
         if (!cand) break;
         /* Drop any stale non-READY entry (e.g. killed while queued). */
-        if (atomic_load_acquire(&cand->state) != TH_READY) continue;
-        /* Respect affinity mask if narrowed while queued. */
+        if (atomic_load_acquire(&cand->state) != TH_READY) {
+            __atomic_store_n(&cand->on_rq, 0, __ATOMIC_SEQ_CST);
+            continue;
+        }
+        /* Respect affinity mask if narrowed while queued (keeps on_rq == 1). */
         if ((atomic_load_acquire(&cand->affinity_mask) & (1ULL << cpu->cpu_index)) == 0ULL) {
             atomic_store_release(&cand->rq_cpu, cpu->cpu_index);
-            atomic_store_release(&cand->on_rq, 1);
             cand->rq_next = (Thread *)cpu->pending_migrate;
             cpu->pending_migrate = cand;
+            continue;
+        }
+        /* S0.3: Atomically claim cand via CAS(TH_READY -> TH_RUNNING) while
+         * cand->on_rq remains 1 so a concurrent transition to TH_ZOMBIE can
+         * neither be resurrected nor reaped out from under us. */
+        int expected_ready = TH_READY;
+        if (!atomic_cmpxchg_acq_rel(&cand->state, &expected_ready, TH_RUNNING)) {
+            __atomic_store_n(&cand->on_rq, 0, __ATOMIC_SEQ_CST);
             continue;
         }
         next = cand;
@@ -2831,7 +2859,7 @@ static void schedule_locked(int prev_blocking) {
      * between releasing waitq_lock and acquiring cpu->rq.lock. Keep running prev
      * directly without touching on_cpu or switching stacks. */
     if (next == prev) {
-        atomic_store_release(&prev->state, TH_RUNNING);
+        __atomic_store_n(&prev->on_rq, 0, __ATOMIC_SEQ_CST);
         cpu->slice = 0;
         atomic_store_release(&cpu->need_resched, 0);
         spin_unlock(&cpu->rq.lock);
@@ -2844,8 +2872,10 @@ static void schedule_locked(int prev_blocking) {
         ((atomic_load_acquire(&prev->affinity_mask) & (1ULL << cpu->cpu_index)) != 0ULL);
 
     if (!next) {
-        if (!prev->is_idle && !prev_blocking && prev_st == TH_RUNNING && prev_allowed_here) {
+        if (!prev->is_idle && !prev_blocking &&
+            atomic_load_acquire(&prev->state) == TH_RUNNING && prev_allowed_here) {
             cpu->slice = 0;
+            atomic_store_release(&cpu->need_resched, 0);
             spin_unlock(&cpu->rq.lock);
             /* Restore kernel CR0.TS guard if non-user (user already has FPU enabled). */
             if (!prev->is_user) fpu_disable_for_kernel();
@@ -2855,6 +2885,7 @@ static void schedule_locked(int prev_blocking) {
         /* Switch to per-CPU idle thread (never on any runqueue). */
         if (prev == idle || !idle) {
             cpu->slice = 0;
+            atomic_store_release(&cpu->need_resched, 0);
             spin_unlock(&cpu->rq.lock);
             if (cpu->pending_migrate) sched_post_switch_cleanup();
             return;
@@ -2862,22 +2893,25 @@ static void schedule_locked(int prev_blocking) {
         next = idle;
     }
 
-    /* Requeue prev ONLY when preempted/yielded (not idle, not blocking, not zombie). */
-    if (!prev->is_idle && !prev_blocking && prev_st == TH_RUNNING) {
-        atomic_store_release(&prev->state, TH_READY);
-        if (prev_allowed_here) {
-            rq_push_tail_locked(&cpu->rq, cpu->cpu_index, prev);
-        } else {
-            /* Affinity narrowed away from this CPU: migrate cleanly after switch completes. */
-            atomic_store_release(&prev->rq_cpu, cpu->cpu_index);
-            atomic_store_release(&prev->on_rq, 1);
-            prev->rq_next = (Thread *)cpu->pending_migrate;
-            cpu->pending_migrate = prev;
+    /* S0.3: Requeue prev ONLY when CAS(TH_RUNNING -> TH_READY) succeeds so a
+     * concurrent TH_ZOMBIE transition can never be overwritten as READY. */
+    if (!prev->is_idle && !prev_blocking) {
+        int expected_running = TH_RUNNING;
+        if (atomic_cmpxchg_acq_rel(&prev->state, &expected_running, TH_READY)) {
+            if (prev_allowed_here) {
+                rq_push_tail_locked(&cpu->rq, cpu->cpu_index, prev, 0);
+            } else {
+                /* Affinity narrowed away from this CPU: migrate cleanly after switch completes. */
+                atomic_store_release(&prev->rq_cpu, cpu->cpu_index);
+                __atomic_store_n(&prev->on_rq, 1, __ATOMIC_SEQ_CST);
+                prev->rq_next = (Thread *)cpu->pending_migrate;
+                cpu->pending_migrate = prev;
+            }
         }
     }
 
     if (!next->is_idle) {
-        atomic_store_release(&next->state, TH_RUNNING);
+        /* next->on_rq is already 1 from rq_pop_head_pinned_locked() until on_cpu = 1 below. */
         atomic_store_release(&next->last_cpu, cpu->cpu_index);
         atomic_fetch_add_relaxed(&cpu->sched_runs, 1ULL);
         if (next->is_user) {
@@ -2894,7 +2928,8 @@ static void schedule_locked(int prev_blocking) {
             vmm_tlb_poll_local();
             cpu_relax();
         }
-        atomic_store_release(&next->on_cpu, 1);
+        __atomic_store_n(&next->on_cpu, 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&next->on_rq, 0, __ATOMIC_SEQ_CST);
     }
 
     cpu->slice = 0;
@@ -7964,6 +7999,143 @@ static void selftest_s0_2_safe_kill(void) {
     }
 }
 
+/* S0.3: Tight-loop kill of busy kernel threads on remote CPUs + direct
+ * schedule_locked() CAS(TH_RUNNING -> TH_READY) race verification. */
+#define S03_ROUNDS 32
+static uint64_t g_s03_yield_runs[S03_ROUNDS];
+static uint64_t g_s03_yield_snap[S03_ROUNDS];
+static int      g_s03_yield_idx = 0;
+static uint64_t g_s03_cas_runs[S03_ROUNDS];
+static uint64_t g_s03_cas_snap[S03_ROUNDS];
+static int      g_s03_cas_idx = 0;
+static int      g_s03_peer_stop = 0;
+
+static void selftest_s03_busy_yield_fn(void) {
+    int idx = atomic_load_acquire(&g_s03_yield_idx);
+    uint64_t local = 0ULL;
+    for (;;) {
+        atomic_store_release(&g_s03_yield_runs[idx], ++local);
+        for (int k = 0; k < 256; k++) cpu_relax();
+        thread_yield();
+    }
+}
+
+static void selftest_s03_busy_spin_fn(void) {
+    int idx = atomic_load_acquire(&g_s03_cas_idx);
+    uint64_t local = 0ULL;
+    for (;;) {
+        atomic_store_release(&g_s03_cas_runs[idx], ++local);
+        for (int k = 0; k < 64; k++) cpu_relax();
+    }
+}
+
+static void selftest_s03_peer_fn(void) {
+    while (!atomic_load_acquire(&g_s03_peer_stop)) {
+        for (int k = 0; k < 512; k++) cpu_relax();
+        thread_yield();
+    }
+}
+
+/* Selftest-only helper that directly forces TH_RUNNING/TH_READY -> TH_ZOMBIE via
+ * CAS on a lock-free spinner to hammer schedule_locked()'s CAS requeue path. */
+static void selftest_s03_force_zombie(int pid) {
+    uint32_t t0 = kernel_get_ticks_ms();
+    for (;;) {
+        uintptr_t fl = spin_lock_irqsave(&g_proc_lock);
+        Thread *t = &g_threads[pid];
+        int st = atomic_load_acquire(&t->state);
+        if (st == TH_RUNNING || st == TH_READY) {
+            int exp = st;
+            if (atomic_cmpxchg_acq_rel(&t->state, &exp, TH_ZOMBIE)) {
+                atomic_fetch_add_acq_rel(&g_zombie_count, 1);
+                uint32_t lc = atomic_load_acquire(&t->on_cpu)
+                              ? atomic_load_acquire(&t->last_cpu)
+                              : atomic_load_acquire(&t->rq_cpu);
+                spin_unlock_irqrestore(&g_proc_lock, fl);
+                if (lc < cpu_count_total() && lc != 0u && apic_is_active() &&
+                    atomic_load_acquire(&g_cpus[lc].state) == CPU_ONLINE) {
+                    (void)apic_send_ipi(g_cpus[lc].apic_id, APIC_VEC_IPI_RESCHED);
+                }
+                return;
+            }
+        }
+        spin_unlock_irqrestore(&g_proc_lock, fl);
+        if (kernel_get_ticks_ms() - t0 > 3000u) {
+            selftest_fail("smp_s0", "S0.3: timeout forcing CAS zombie state");
+        }
+        selftest_pause_yield();
+    }
+}
+
+static void selftest_s0_3_sched_kill_race(void) {
+    uint32_t online = cpu_count_online();
+    memset(g_s03_yield_runs, 0, sizeof(g_s03_yield_runs));
+    memset(g_s03_yield_snap, 0, sizeof(g_s03_yield_snap));
+    memset(g_s03_cas_runs,   0, sizeof(g_s03_cas_runs));
+    memset(g_s03_cas_snap,   0, sizeof(g_s03_cas_snap));
+
+    /* Part A: Tight-loop thread_kill() of busy yielding kernel threads across remote CPUs. */
+    for (int r = 0; r < S03_ROUNDS; r++) {
+        uint32_t cpu_idx = 1u + (uint32_t)(r % (int)(online - 1u));
+        atomic_store_release(&g_s03_yield_idx, r);
+        int pid = thread_create_affinity("s03_yld", selftest_s03_busy_yield_fn, 1ULL << cpu_idx);
+        if (pid <= 0) selftest_fail("smp_s0", "S0.3: failed to spawn busy yield worker");
+        uint32_t t0 = kernel_get_ticks_ms();
+        while (atomic_load_acquire(&g_s03_yield_runs[r]) == 0ULL) {
+            if (kernel_get_ticks_ms() - t0 > 3000u) selftest_fail("smp_s0", "S0.3: yield worker never ran");
+            selftest_pause_yield();
+        }
+        if (thread_kill(pid) != THREAD_KILL_OK) {
+            selftest_fail("smp_s0", "S0.3: thread_kill(busy_yield) failed");
+        }
+        selftest_wait_pids_free(&pid, 1, 5000u, "smp_s0");
+        g_s03_yield_snap[r] = atomic_load_acquire(&g_s03_yield_runs[r]);
+        if (atomic_load_acquire(&g_zombie_count) != 0) {
+            selftest_fail("smp_s0", "S0.3: g_zombie_count non-zero after yield worker reap");
+        }
+    }
+
+    /* Part B: Tight-loop direct TH_RUNNING/TH_READY -> TH_ZOMBIE race against
+     * schedule_locked() on CPU 1 while a peer thread forces constant context switches. */
+    atomic_store_release(&g_s03_peer_stop, 0);
+    int peer = thread_create_affinity("s03_pr", selftest_s03_peer_fn, 1ULL << 1);
+    if (peer <= 0) selftest_fail("smp_s0", "S0.3: failed to spawn peer thread");
+
+    for (int r = 0; r < S03_ROUNDS; r++) {
+        atomic_store_release(&g_s03_cas_idx, r);
+        int pid = thread_create_affinity("s03_cas", selftest_s03_busy_spin_fn, 1ULL << 1);
+        if (pid <= 0) selftest_fail("smp_s0", "S0.3: failed to spawn busy spin worker");
+        uint32_t t0 = kernel_get_ticks_ms();
+        while (atomic_load_acquire(&g_s03_cas_runs[r]) == 0ULL) {
+            if (kernel_get_ticks_ms() - t0 > 3000u) selftest_fail("smp_s0", "S0.3: spin worker never ran");
+            selftest_pause_yield();
+        }
+        selftest_s03_force_zombie(pid);
+        selftest_wait_pids_free(&pid, 1, 5000u, "smp_s0");
+        g_s03_cas_snap[r] = atomic_load_acquire(&g_s03_cas_runs[r]);
+        if (atomic_load_acquire(&g_zombie_count) != 0) {
+            selftest_fail("smp_s0", "S0.3: g_zombie_count stuck > 0 (zombie resurrected)");
+        }
+    }
+
+    /* Give remote CPUs several ticks and verify no killed thread ever ran again. */
+    uint32_t w0 = kernel_get_ticks_ms();
+    while (kernel_get_ticks_ms() - w0 < 25u) selftest_pause_yield();
+
+    atomic_store_release(&g_s03_peer_stop, 1);
+    selftest_wait_pids_free(&peer, 1, 5000u, "smp_s0");
+
+    for (int r = 0; r < S03_ROUNDS; r++) {
+        if (atomic_load_acquire(&g_s03_yield_runs[r]) != g_s03_yield_snap[r] ||
+            atomic_load_acquire(&g_s03_cas_runs[r]) != g_s03_cas_snap[r]) {
+            selftest_fail("smp_s0", "S0.3: killed thread ran again after reap");
+        }
+    }
+    if (atomic_load_acquire(&g_zombie_count) != 0) {
+        selftest_fail("smp_s0", "S0.3: g_zombie_count non-zero at end of test");
+    }
+}
+
 static void selftest_smp_s0(void) {
     uint64_t free_before = pmm_free_frames();
     uint32_t online      = cpu_count_online();
@@ -7971,6 +8143,7 @@ static void selftest_smp_s0(void) {
 
     selftest_s0_1_mutex_kill();
     selftest_s0_2_safe_kill();
+    selftest_s0_3_sched_kill_race();
 
     if (atomic_load_acquire(&g_zombie_count) != 0) {
         selftest_fail("smp_s0", "non-zero g_zombie_count after smp_s0");
@@ -7978,7 +8151,7 @@ static void selftest_smp_s0(void) {
     if (pmm_free_frames() != free_before) {
         selftest_fail("smp_s0", "frame leak after smp_s0");
     }
-    serial_printf("[TEST] smp_s0 PASS: online=%u s0_1_mutex_kill=OK s0_2_safe_kill=OK zombies=0 leak=0\n",
+    serial_printf("[TEST] smp_s0 PASS: online=%u s0_1_mutex_kill=OK s0_2_safe_kill=OK s0_3_kill_race=OK zombies=0 leak=0\n",
                   (unsigned)online);
 }
 #endif
