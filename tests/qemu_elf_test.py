@@ -36,6 +36,8 @@ import sys
 import time
 from pathlib import Path
 
+from qemu_watchdog import HARD_CASE_TIMEOUT, QemuCaseWatchdog, read_serial_tail
+
 WIDTH = 800
 TITLE = (0x25, 0x63, 0xEB)
 
@@ -149,22 +151,9 @@ def verify_host_elf_hygiene(root, build):
     print("PASS host ELF hygiene (SPAWNER.ELF is static PIE with R_X86_64_RELATIVE; flat loader removed)")
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--build-dir", default="build/regression")
-    args = ap.parse_args()
-
-    root = Path(__file__).resolve().parents[1]
-    build = (root / args.build_dir).resolve()
-    kernel_elf = build / "dimon-kernel.elf"
-    grub_cfg = root / "arch" / "x86" / "grub.cfg"
-    assert kernel_elf.exists(), kernel_elf
-
-    verify_host_elf_hygiene(root, build)
-
-    out = build / "elf"
+def run_elf_suite(root, iso, base_out, name, smp=1):
+    out = base_out / name
     out.mkdir(parents=True, exist_ok=True)
-    iso = make_test_iso(kernel_elf, grub_cfg, out, "test=elf")
     serial = out / "serial.log"
     monitor = out / "mon.sock"
     qemu_log = out / "qemu.log"
@@ -173,7 +162,7 @@ def main():
             p.unlink()
 
     cmd = [
-        "qemu-system-x86_64", "-accel", "tcg", "-cpu", "qemu64,+smep,+smap",
+        "qemu-system-x86_64", "-accel", "tcg", "-cpu", "qemu64,+smep,+smap", "-smp", str(smp),
         "-cdrom", str(iso), "-boot", "d", "-m", "256M",
         "-vga", "std", "-display", "none",
         "-serial", f"file:{serial}",
@@ -183,27 +172,31 @@ def main():
 
     log = qemu_log.open("w")
     proc = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    wd = QemuCaseWatchdog(proc, serial, f"elf_{name}", HARD_CASE_TIMEOUT)
     hmp = None
     try:
         def wait_boot(pred, timeout, desc):
-            end = time.monotonic() + timeout
+            end = time.monotonic() + min(float(timeout), HARD_CASE_TIMEOUT)
             while time.monotonic() < end:
                 if pred():
                     return
+                if wd.timed_out:
+                    wd.stop()
+                    wd.check()
                 if proc.poll() is not None:
-                    ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+                    ser = read_serial_tail(serial)
                     raise AssertionError(
-                        f"[elf] QEMU exited prematurely (rc={proc.returncode}) waiting for {desc}:\n{ser}"
+                        f"[elf:{name}] QEMU exited prematurely (rc={proc.returncode}) waiting for {desc}:\n{ser}"
                     )
                 time.sleep(0.1)
-            ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
-            raise AssertionError(f"[elf] timeout waiting for {desc}:\n{ser}")
+            ser = read_serial_tail(serial)
+            raise AssertionError(f"[elf:{name}] timeout waiting for {desc}:\n{ser}")
 
-        wait_boot(monitor.exists, 10, "elf monitor socket")
+        wait_boot(monitor.exists, 10, f"elf {name} monitor socket")
         wait_boot(
             lambda: serial.exists() and "Starting native C desktop" in serial.read_text(errors="replace"),
             90,
-            "desktop start after ELF loader + corpus + fuzz suite",
+            f"desktop start after ELF loader + corpus + fuzz suite ({name})",
         )
         hmp = HMP(monitor)
         time.sleep(0.5)
@@ -213,7 +206,7 @@ def main():
             if pixel(hmp.screenshot(out / "calc.ppm"), 245, 75) == TITLE:
                 break
             time.sleep(0.1)
-        assert pixel(hmp.screenshot(out / "calc.ppm"), 245, 75) == TITLE, "[elf] desktop unresponsive after ELF suite"
+        assert pixel(hmp.screenshot(out / "calc.ppm"), 245, 75) == TITLE, f"[elf:{name}] desktop unresponsive after ELF suite"
         hmp.key("f1")
         hmp.key("x")
         hmp.close()
@@ -230,8 +223,10 @@ def main():
                 proc.kill()
                 proc.wait(timeout=3)
         log.close()
+        wd.stop()
+        wd.check()
 
-    assert proc.returncode == 0, f"[elf] QEMU exit status {proc.returncode}; see {qemu_log}"
+    assert proc.returncode == 0, f"[elf:{name}] QEMU exit status {proc.returncode}; see {qemu_log}"
     text = serial.read_text(errors="replace")
     assert "KERNEL PANIC" not in text, text
     assert "[TEST] elf FAIL" not in text, text
@@ -239,7 +234,7 @@ def main():
     assert corpus_marker in text, text
     phase1_text = text.split(corpus_marker, 1)[0]
     assert "[USER] spawner FAIL" not in phase1_text, phase1_text
-    assert "[DimonOS] Syscall ABI v3 active" in text, text
+    assert "[DimonOS] Syscall ABI v4 active" in text, text
     assert "[USER] spawner reloc OK" in phase1_text, phase1_text
     assert "[USER] spawner PASS (pie_reloc=OK auxv=OK hostile_spawn=OK children=2)" in phase1_text, phase1_text
     assert re.search(r"\[USER\] Process pid=\d+ \(SPAWNER\.ELF\) exited \(code=0\)", phase1_text), phase1_text
@@ -265,14 +260,39 @@ def main():
     fuzz_m = re.search(r"\[TEST\] elf_fuzz PASS \(iters=64 rejected=(\d+) accepted=(\d+) leak=0\)", text)
     assert fuzz_m, f"missing elf_fuzz PASS marker:\n{text}"
     assert int(fuzz_m.group(1)) >= 30, f"too few mutated ELFs rejected ({fuzz_m.group(0)}):\n{text}"
-    assert "[TEST] elf PASS: spawner=OK corpus=14/14 fuzz=64 leak=0" in text, text
+    elf_m = re.search(r"\[TEST\] elf PASS: spawner=OK corpus=14/14 fuzz=64 leak=0 free_restored=\d+ user_cpus_used=(\d+)", text)
+    assert elf_m, f"missing elf PASS marker:\n{text}"
+    cpus_used = int(elf_m.group(1))
+    if smp > 1:
+        assert cpus_used >= 2, f"[elf:{name}] expected user processes on >=2 CPUs under -smp {smp}, got {cpus_used}:\n{text}"
     assert "Shutdown requested; final frame flushed." in text, text
 
     print(
-        f"PASS elf suite (SPAWNER.ELF pie_reloc+auxv+hostile_spawn, 2 concurrent disk ELFs, "
-        f"ASLR 28-bit PIE/stack/mmap, PT_GNU_RELRO #PF Err=0x7, "
+        f"PASS elf {name} (-smp {smp}: user_cpus_used={cpus_used}, SPAWNER.ELF pie_reloc+auxv+hostile_spawn, "
+        f"2 concurrent disk ELFs, ASLR 28-bit PIE/stack/mmap, PT_GNU_RELRO #PF Err=0x7, "
         f"14/14 malformed corpus, 64 fuzz variants [rejected={fuzz_m.group(1)} accepted={fuzz_m.group(2)}], 0 leaks)"
     )
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--build-dir", default="build/regression")
+    args = ap.parse_args()
+
+    root = Path(__file__).resolve().parents[1]
+    build = (root / args.build_dir).resolve()
+    kernel_elf = build / "dimon-kernel.elf"
+    grub_cfg = root / "arch" / "x86" / "grub.cfg"
+    assert kernel_elf.exists(), kernel_elf
+
+    verify_host_elf_hygiene(root, build)
+
+    out = build / "elf"
+    out.mkdir(parents=True, exist_ok=True)
+    iso = make_test_iso(kernel_elf, grub_cfg, out, "test=elf")
+
+    run_elf_suite(root, iso, out, "smp1", smp=1)
+    run_elf_suite(root, iso, out, "smp4", smp=4)
     print(f"QEMU Phase 1C ELF64 loader regressions: PASS ({out})")
     return 0
 

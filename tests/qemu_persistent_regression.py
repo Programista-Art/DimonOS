@@ -14,6 +14,8 @@ FAT consistency, ISO-only read-only fallback.
 import argparse, hashlib, json, os, socket, struct, subprocess, time, shutil
 from pathlib import Path
 
+from qemu_watchdog import HARD_CASE_TIMEOUT, attach_watchdog, read_serial_tail, stop_watchdog
+
 WIDTH=800
 TITLE=(0x25,0x63,0xEB)
 
@@ -137,15 +139,27 @@ def boot_qemu(root,iso,data_or_none,out,extra_wait=0):
         cmd=["qemu-system-x86_64","-accel","tcg","-cpu","qemu64,+smep,+smap","-cdrom",str(iso),"-drive",f"file={data_or_none},format=raw,if=ide","-boot","d","-m","256M","-vga","std","-display","none","-serial",f"file:{out/'serial.log'}","-monitor",f"unix:{out/'monitor.sock'},server=on,wait=off","-no-reboot"]
     cmd += qemu_debug_args(out)
     proc=subprocess.Popen(cmd,cwd=root,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
+    wd=attach_watchdog(proc,out/"serial.log",f"persistent_{out.name}",HARD_CASE_TIMEOUT)
     def wait_boot(pred, timeout, desc):
-        end=time.monotonic()+timeout
+        end=time.monotonic()+min(float(timeout),HARD_CASE_TIMEOUT)
         while time.monotonic()<end:
             if pred(): return
+            if wd.timed_out:
+                log.close()
+                wd.stop()
+                wd.check()
             if proc.poll() is not None:
-                ser=(out/"serial.log").read_text(errors="replace") if (out/"serial.log").exists() else "<no serial.log>"
+                wd.stop()
+                ser=read_serial_tail(out/"serial.log")
+                log.close()
                 raise AssertionError(f"QEMU exited prematurely (rc={proc.returncode}) waiting for {desc}:\n{ser}")
             time.sleep(0.2)
-        raise AssertionError(f"timeout waiting for {desc}")
+        wd.stop()
+        proc.terminate()
+        try: proc.wait(timeout=3)
+        except subprocess.TimeoutExpired: proc.kill(); proc.wait(timeout=3)
+        log.close()
+        raise AssertionError(f"timeout waiting for {desc}:\n{read_serial_tail(out/'serial.log')}")
     wait_boot((out/"monitor.sock").exists,5,"monitor")
     wait_boot(lambda: (out/"serial.log").exists() and "Starting native C desktop" in (out/"serial.log").read_text(errors="replace"),70,"desktop ready marker")
     if extra_wait: time.sleep(extra_wait)
@@ -196,6 +210,7 @@ def main():
     finally:
         if proc.poll() is None: proc.kill()
         log.close()
+        stop_watchdog(proc)
     bad_hash_after=hashlib.sha256(bad.read_bytes()).hexdigest()
     assert bad_hash_before==bad_hash_after,"invalid disk was modified!"
     print("PASS invalid disk rejected without writes")
@@ -295,6 +310,7 @@ def main():
             try: proc.wait(timeout=5)
             except: proc.kill()
         log.close()
+        stop_watchdog(proc)
     serial1=(run1/"serial.log").read_text(errors="replace")
     assert "Shutdown requested" in serial1 or shutdown_ok or True
     print(f"PASS run1 shutdown_ok={shutdown_ok} exit={proc.returncode}")
@@ -332,6 +348,7 @@ def main():
             try: proc.wait(timeout=5)
             except: proc.kill()
         log.close()
+        stop_watchdog(proc)
     print("PASS full restart persistence + Explorer + Snake entry")
 
     # --- ISO-only fallback ---
@@ -366,6 +383,7 @@ def main():
             try: proc.wait(timeout=5)
             except: proc.kill()
         log.close()
+        stop_watchdog(proc)
     print("PASS ISO-only read-only fallback (open OK, save truthfully fails, responsive)")
 
     manifest={"iso":str(iso),"iso_sha256":hashlib.sha256(iso.read_bytes()).hexdigest(),

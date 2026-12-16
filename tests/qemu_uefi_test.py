@@ -11,6 +11,8 @@ import sys
 import time
 from pathlib import Path
 
+from qemu_watchdog import HARD_CASE_TIMEOUT, QemuCaseWatchdog, read_serial_tail
+
 OVMF_CODE_CANDIDATES = [
     Path("/usr/share/OVMF/OVMF_CODE_4M.fd"),
     Path("/usr/share/OVMF/OVMF_CODE.fd"),
@@ -117,20 +119,24 @@ def main():
 
     log = qemu_log.open("w")
     proc = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    wd = QemuCaseWatchdog(proc, serial, "uefi_ovmf", HARD_CASE_TIMEOUT)
     hmp = None
     try:
         def wait_boot(pred, timeout, desc):
-            end = time.monotonic() + timeout
+            end = time.monotonic() + min(float(timeout), HARD_CASE_TIMEOUT)
             while time.monotonic() < end:
                 if pred():
                     return
+                if wd.timed_out:
+                    wd.stop()
+                    wd.check()
                 if proc.poll() is not None:
-                    ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+                    ser = read_serial_tail(serial)
                     raise AssertionError(
                         f"QEMU OVMF exited prematurely (rc={proc.returncode}) waiting for {desc}:\n{ser}"
                     )
                 time.sleep(0.1)
-            ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+            ser = read_serial_tail(serial)
             raise AssertionError(f"timeout waiting for {desc}:\n{ser}")
 
         wait_boot(monitor.exists, 10, "UEFI QEMU monitor socket")
@@ -158,6 +164,8 @@ def main():
                 proc.kill()
                 proc.wait(timeout=3)
         log.close()
+        wd.stop()
+        wd.check()
 
     assert proc.returncode == 0, f"QEMU OVMF exit status {proc.returncode}; see {qemu_log}"
     text = serial.read_text(errors="replace")

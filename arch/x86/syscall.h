@@ -3,9 +3,9 @@
 
 #include <stdint.h>
 
-#define DIMON_SYSCALL_ABI_VERSION 3u
+#define DIMON_SYSCALL_ABI_VERSION 4u
 
-/* Fixed v1 + v2 + v3 syscall numbers (see docs/SYSCALL_ABI.md). */
+/* Fixed v1 + v2 + v3 + v4 syscall numbers (see docs/SYSCALL_ABI.md). */
 #define DIMON_SYS_EXIT          0ULL
 #define DIMON_SYS_DEBUG_WRITE   1ULL
 #define DIMON_SYS_YIELD         2ULL
@@ -13,7 +13,10 @@
 #define DIMON_SYS_MEM_MAP_ANON  4ULL
 #define DIMON_SYS_MEM_UNMAP     5ULL
 #define DIMON_SYS_SPAWN         6ULL
-#define DIMON_SYS_COUNT         7ULL
+#define DIMON_SYS_SET_AFFINITY  7ULL /* Narrow own CPU affinity mask (validated; cannot widen) */
+#define DIMON_SYS_GET_AFFINITY  8ULL /* Query current effective CPU affinity bitmask */
+#define DIMON_SYS_GET_CPU       9ULL /* Query executing logical CPU index */
+#define DIMON_SYS_COUNT         10ULL
 
 /* Protection flags for SYS_MEM_MAP_ANON (strict W^X enforced). */
 #define DIMON_PROT_READ   (1ULL << 0)

@@ -21,6 +21,8 @@ import sys
 import time
 from pathlib import Path
 
+from qemu_watchdog import HARD_CASE_TIMEOUT, QemuCaseWatchdog, read_serial_tail
+
 WIDTH = 800
 TITLE = (0x25, 0x63, 0xEB)
 
@@ -111,6 +113,115 @@ def make_test_iso(kernel_elf, grub_cfg_src, out_dir, cmdline):
     return iso_path
 
 
+def run_step0_case(root, iso, reg_disk, base_out, name, smp=1):
+    out = base_out / name
+    out.mkdir(parents=True, exist_ok=True)
+
+    # Disposable writable ATA disk cloned from test-disk.img (contains /BIN/*.ELF).
+    ata_disk = out / "step0-ata.img"
+    shutil.copy2(reg_disk, ata_disk)
+
+    serial = out / "serial.log"
+    monitor = out / "mon.sock"
+    qemu_log = out / "qemu.log"
+    for p in (serial, monitor):
+        if p.exists():
+            p.unlink()
+
+    cmd = [
+        "qemu-system-x86_64", "-accel", "tcg", "-cpu", "qemu64,+smep,+smap", "-smp", str(smp),
+        "-cdrom", str(iso),
+        "-drive", f"file={ata_disk},format=raw,index=0,media=disk,file.locking=off",
+        "-boot", "d", "-m", "256M",
+        "-vga", "std", "-display", "none",
+        "-serial", f"file:{serial}",
+        "-monitor", f"unix:{monitor},server=on,wait=off",
+        "-no-reboot",
+    ] + qemu_debug_args(out)
+
+    log = qemu_log.open("w")
+    proc = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    wd = QemuCaseWatchdog(proc, serial, f"step0_{name}", HARD_CASE_TIMEOUT)
+    hmp = None
+    try:
+        def wait_boot(pred, timeout, desc):
+            end = time.monotonic() + min(float(timeout), HARD_CASE_TIMEOUT)
+            while time.monotonic() < end:
+                if pred():
+                    return
+                if wd.timed_out:
+                    wd.stop()
+                    wd.check()
+                if proc.poll() is not None:
+                    ser = read_serial_tail(serial)
+                    raise AssertionError(
+                        f"[step0:{name}] QEMU exited prematurely (rc={proc.returncode}) waiting for {desc}:\n{ser}"
+                    )
+                time.sleep(0.1)
+            ser = read_serial_tail(serial)
+            raise AssertionError(f"[step0:{name}] timeout waiting for {desc}:\n{ser}")
+
+        wait_boot(monitor.exists, 10, f"step0 {name} monitor socket")
+        wait_boot(
+            lambda: serial.exists() and "Starting native C desktop" in serial.read_text(errors="replace"),
+            60,
+            f"desktop start after test=step0 ({name})",
+        )
+        hmp = HMP(monitor)
+        time.sleep(0.4)
+        hmp.key("1")
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            if pixel(hmp.screenshot(out / "calc.ppm"), 245, 75) == TITLE:
+                break
+            time.sleep(0.1)
+        assert pixel(hmp.screenshot(out / "calc.ppm"), 245, 75) == TITLE, f"[step0:{name}] desktop unresponsive"
+        hmp.key("f1")
+        hmp.key("x")
+        hmp.close()
+        hmp = None
+        proc.wait(timeout=15)
+    finally:
+        if hmp is not None:
+            hmp.close()
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        log.close()
+        wd.stop()
+        wd.check()
+
+    assert proc.returncode == 0, f"[step0:{name}] QEMU exit status {proc.returncode}; see {qemu_log}"
+    text = serial.read_text(errors="replace")
+    assert "KERNEL PANIC" not in text, text
+    assert "[TEST] step0 FAIL" not in text, text
+    assert "[FS-SPAWNR] FAIL" not in text, text
+    assert "[STORAGE] Mode=WRITABLE disk" in text, text
+    assert "[WARN] Hardware RNG (RDSEED/RDRAND) failed or returned 0/0xFFFFFFFFFFFFFFFF; falling back to weak TSC-mixed PRNG" in text, text
+    assert "[TEST] rng_erratum PASS (reject_0=OK reject_all1=OK retry=OK fallback=OK)" in text, text
+    assert text.count("[FS-SPAWNR] PASS (waves=8)") == 2, text
+    m = re.search(
+        r"\[TEST\] step0 PASS: rng=OK fs_race=OK writes=(\d+) lock_acquires=(\d+) contentions=(\d+) leak=0 free_restored=\d+ user_cpus_used=(\d+)",
+        text,
+    )
+    assert m, f"[step0:{name}] missing step0 PASS marker:\n{text}"
+    assert int(m.group(3)) > 0, f"[step0:{name}] expected contentions > 0, got {m.group(3)}"
+    cpus_used = int(m.group(4))
+    if smp > 1:
+        assert cpus_used >= 2, f"[step0:{name}] expected user processes on >=2 CPUs under -smp {smp}, got {cpus_used}:\n{text}"
+    assert "Shutdown requested; final frame flushed." in text, text
+
+    print(
+        f"PASS step0 {name} (-smp {smp}: user_cpus_used={cpus_used}, rng_erratum=OK, "
+        f"fs_race writes={m.group(1)} lock_acquires={m.group(2)} contentions={m.group(3)} "
+        f"+ 2x8 Ring 3 spawns + ATA flush, 0 corruption, 0 leaks, desktop=OK)"
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--build-dir", default="build/regression")
@@ -128,91 +239,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     iso = make_test_iso(kernel_elf, grub_cfg, out, "test=step0")
 
-    # Disposable writable ATA disk cloned from test-disk.img (contains /BIN/*.ELF).
-    ata_disk = out / "step0-ata.img"
-    shutil.copy2(reg_disk, ata_disk)
-
-    serial = out / "serial.log"
-    monitor = out / "mon.sock"
-    qemu_log = out / "qemu.log"
-    for p in (serial, monitor):
-        if p.exists():
-            p.unlink()
-
-    cmd = [
-        "qemu-system-x86_64", "-accel", "tcg", "-cpu", "qemu64,+smep,+smap",
-        "-cdrom", str(iso),
-        "-drive", f"file={ata_disk},format=raw,index=0,media=disk,file.locking=off",
-        "-boot", "d", "-m", "256M",
-        "-vga", "std", "-display", "none",
-        "-serial", f"file:{serial}",
-        "-monitor", f"unix:{monitor},server=on,wait=off",
-        "-no-reboot",
-    ] + qemu_debug_args(out)
-
-    log = qemu_log.open("w")
-    proc = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
-    hmp = None
-    try:
-        def wait_boot(pred, timeout, desc):
-            end = time.monotonic() + timeout
-            while time.monotonic() < end:
-                if pred():
-                    return
-                if proc.poll() is not None:
-                    ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
-                    raise AssertionError(
-                        f"[step0] QEMU exited prematurely (rc={proc.returncode}) waiting for {desc}:\n{ser}"
-                    )
-                time.sleep(0.1)
-            ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
-            raise AssertionError(f"[step0] timeout waiting for {desc}:\n{ser}")
-
-        wait_boot(monitor.exists, 10, "step0 monitor socket")
-        wait_boot(
-            lambda: serial.exists() and "Starting native C desktop" in serial.read_text(errors="replace"),
-            60,
-            "desktop start after test=step0",
-        )
-        hmp = HMP(monitor)
-        time.sleep(0.4)
-        hmp.key("1")
-        end = time.monotonic() + 5
-        while time.monotonic() < end:
-            if pixel(hmp.screenshot(out / "calc.ppm"), 245, 75) == TITLE:
-                break
-            time.sleep(0.1)
-        assert pixel(hmp.screenshot(out / "calc.ppm"), 245, 75) == TITLE, "[step0] desktop unresponsive"
-        hmp.key("f1")
-        hmp.key("x")
-        hmp.close()
-        hmp = None
-        proc.wait(timeout=15)
-    finally:
-        if hmp is not None:
-            hmp.close()
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=3)
-        log.close()
-
-    assert proc.returncode == 0, f"[step0] QEMU exit status {proc.returncode}; see {qemu_log}"
-    text = serial.read_text(errors="replace")
-    assert "KERNEL PANIC" not in text, text
-    assert "[TEST] step0 FAIL" not in text, text
-    assert "[FS-SPAWNR] FAIL" not in text, text
-    assert "[STORAGE] Mode=WRITABLE disk" in text, text
-    assert "[WARN] Hardware RNG (RDSEED/RDRAND) failed or returned 0/0xFFFFFFFFFFFFFFFF; falling back to weak TSC-mixed PRNG" in text, text
-    assert "[TEST] rng_erratum PASS (reject_0=OK reject_all1=OK retry=OK fallback=OK)" in text, text
-    assert text.count("[FS-SPAWNR] PASS (waves=8)") == 2, text
-    m = re.search(r"\[TEST\] step0 PASS: rng=OK fs_race=OK writes=(\d+) lock_acquires=(\d+) contentions=(\d+) leak=0", text)
-    assert m, f"missing step0 PASS marker:\n{text}"
-    assert int(m.group(3)) > 0, f"[step0] expected contentions > 0, got {m.group(3)}"
-    assert "Shutdown requested; final frame flushed." in text, text
+    run_step0_case(root, iso, reg_disk, out, "smp1", smp=1)
+    run_step0_case(root, iso, reg_disk, out, "smp4", smp=4)
 
     rel_elf = root / "dimon-kernel.elf"
     if rel_elf.exists():
@@ -220,10 +248,6 @@ def main():
         for sym in ("dimonfs_set_write_yield_hook", "dimonfs_selftest_yield_hook"):
             assert sym not in nm.stdout, f"release ELF contains selftest symbol {sym}"
 
-    print(
-        f"PASS step0 (rng_erratum=OK, fs_race writes={m.group(1)} lock_acquires={m.group(2)} "
-        f"contentions={m.group(3)} + 2x8 Ring 3 spawns + ATA flush, 0 corruption, 0 leaks)"
-    )
     print(f"QEMU Phase 1E Step 0 regressions: PASS ({out})")
     return 0
 

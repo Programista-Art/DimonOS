@@ -17,6 +17,8 @@ import sys
 import time
 from pathlib import Path
 
+from qemu_watchdog import HARD_CASE_TIMEOUT, QemuCaseWatchdog, read_serial_tail
+
 WIDTH = 800
 TITLE = (0x25, 0x63, 0xEB)
 
@@ -128,6 +130,7 @@ def run_panic_test(root, kernel_elf, grub_cfg, base_out, name, cmdline, expected
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
         "-monitor", "none", "-serial", f"file:{serial}", "-no-reboot",
     ] + qemu_debug_args(out), cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    wd = QemuCaseWatchdog(proc, serial, f"selftest_{name}", HARD_CASE_TIMEOUT)
     try:
         wait_for(
             lambda: serial.exists() and "System halted." in serial.read_text(errors="replace"),
@@ -144,6 +147,8 @@ def run_panic_test(root, kernel_elf, grub_cfg, base_out, name, cmdline, expected
                 proc.kill()
                 proc.wait(timeout=3)
         log.close()
+        wd.stop()
+        wd.check()
 
     text = serial.read_text(errors="replace")
     assert "*** KERNEL PANIC: CPU EXCEPTION ***" in text, text
@@ -170,6 +175,7 @@ def run_thread_exit_test(root, kernel_elf, grub_cfg, base_out):
         "-serial", f"file:{serial}",
         "-monitor", f"unix:{monitor},server=on,wait=off", "-no-reboot",
     ] + qemu_debug_args(out), cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    wd = QemuCaseWatchdog(proc, serial, "selftest_thread_exit", HARD_CASE_TIMEOUT)
     hmp = None
     try:
         wait_for(monitor.exists, 5, "selftest monitor socket")
@@ -200,6 +206,8 @@ def run_thread_exit_test(root, kernel_elf, grub_cfg, base_out):
             proc.terminate()
             proc.wait(timeout=3)
         log.close()
+        wd.stop()
+        wd.check()
 
     assert proc.returncode == 0, f"QEMU exit status {proc.returncode}"
     text = serial.read_text(errors="replace")
@@ -228,6 +236,7 @@ def run_napp_test(root, kernel_elf, grub_cfg, base_out):
         "-serial", f"file:{serial}",
         "-monitor", f"unix:{monitor},server=on,wait=off", "-no-reboot",
     ] + qemu_debug_args(out), cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    wd = QemuCaseWatchdog(proc, serial, "selftest_napp", HARD_CASE_TIMEOUT)
     hmp = None
     try:
         wait_for(monitor.exists, 5, "napp monitor socket")
@@ -250,6 +259,8 @@ def run_napp_test(root, kernel_elf, grub_cfg, base_out):
             proc.terminate()
             proc.wait(timeout=3)
         log.close()
+        wd.stop()
+        wd.check()
 
     assert proc.returncode == 0, f"QEMU exit status {proc.returncode}"
     text = serial.read_text(errors="replace")
@@ -280,6 +291,7 @@ def run_release_ignores_test_cmdline(root, release_elf, grub_cfg, base_out):
         "-boot", "d", "-m", "256M", "-vga", "std", "-display", "none",
         "-monitor", "none", "-serial", f"file:{serial}", "-no-reboot",
     ] + qemu_debug_args(out), cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    wd = QemuCaseWatchdog(proc, serial, "selftest_release_ignore_test", HARD_CASE_TIMEOUT)
     try:
         wait_for(
             lambda: serial.exists() and "Starting native C desktop" in serial.read_text(errors="replace"),
@@ -295,6 +307,8 @@ def run_release_ignores_test_cmdline(root, release_elf, grub_cfg, base_out):
                 proc.kill()
                 proc.wait(timeout=3)
         log.close()
+        wd.stop()
+        wd.check()
 
     text = serial.read_text(errors="replace")
     assert "KERNEL PANIC" not in text, text

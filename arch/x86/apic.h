@@ -61,6 +61,11 @@ uint64_t apic_elapsed_us(uint64_t start_ts);
  * SVR enabled, TPR=0, timer/error/perf/thermal/LINT0 masked, LINT1 NMI per MADT). */
 int      apic_init_ap(const AcpiInfo *acpi, uint32_t acpi_uid, uint32_t *out_apic_id);
 
+/* 1E-3b: Individually calibrate an AP's LAPIC timer against HPET (preferred) or PIT ch2,
+ * and start its 1000 Hz periodic LAPIC timer on vector APIC_VEC_LAPIC_TIMER. */
+int      apic_calibrate_ap_timer(uint32_t *out_ticks_ms, const char **out_source);
+void     apic_start_ap_timer(uint32_t ticks_per_ms);
+
 /* Intel MP INIT-SIPI-SIPI, Fixed IPI, and directed NMI IPI delivery (xAPIC & x2APIC).
  * Broadcast shorthands (All Excluding Self) are intentionally never used (S0.2). */
 int      apic_send_init_ipi(uint32_t apic_id);
