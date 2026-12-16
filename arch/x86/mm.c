@@ -1,6 +1,9 @@
 #include "mm.h"
 #include "io.h"
 #include "spinlock.h"
+#include "percpu.h"
+#include "apic.h"
+#include "smp.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -385,12 +388,14 @@ void pmm_init(const PhysMemRegion *regions, uint32_t count,
     }
 }
 
+static SpinLock        g_pmm_lock          = SPINLOCK_INIT_RANK(LOCK_RANK_PMM, "pmm");
+
 uint64_t pmm_ap_trampoline_phys(void) { return g_ap_trampoline_phys; }
 
 uint64_t pmm_alloc_frame_range(uint64_t min_phys, uint64_t max_phys) {
-    uintptr_t flags = irq_save();
+    uintptr_t flags = spin_lock_irqsave(&g_pmm_lock);
     if (g_pmm_total_free == 0 || g_pmm_max_frame <= 256 || !g_pmm_bmp_phys) {
-        irq_restore(flags);
+        spin_unlock_irqrestore(&g_pmm_lock, flags);
         return 0;
     }
 
@@ -401,7 +406,7 @@ uint64_t pmm_alloc_frame_range(uint64_t min_phys, uint64_t max_phys) {
                     : (max_phys / PAGE_SIZE);
     if (fmax > g_pmm_max_frame) fmax = g_pmm_max_frame;
     if (fmin >= fmax) {
-        irq_restore(flags);
+        spin_unlock_irqrestore(&g_pmm_lock, flags);
         return 0;
     }
 
@@ -423,14 +428,14 @@ uint64_t pmm_alloc_frame_range(uint64_t min_phys, uint64_t max_phys) {
                 if (fmin == 256 && fmax == g_pmm_max_frame) {
                     g_pmm_next_hint = f + 1;
                 }
-                irq_restore(flags);
+                spin_unlock_irqrestore(&g_pmm_lock, flags);
                 return f * PAGE_SIZE;
             }
             f++;
         }
     }
 
-    irq_restore(flags);
+    spin_unlock_irqrestore(&g_pmm_lock, flags);
     return 0;
 }
 
@@ -442,13 +447,18 @@ void pmm_free_frame(uint64_t phys_addr) {
     if ((phys_addr & (PAGE_SIZE - 1ULL)) != 0) return;
     uint64_t frame = phys_addr / PAGE_SIZE;
     if (frame < 256 || frame >= g_pmm_max_frame || !g_pmm_bmp_phys) return;
-    uintptr_t flags = irq_save();
+    uintptr_t flags = spin_lock_irqsave(&g_pmm_lock);
     bmp_clear(frame);
     if (frame < g_pmm_next_hint) g_pmm_next_hint = frame;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&g_pmm_lock, flags);
 }
 
-uint64_t pmm_free_frames(void)  { return g_pmm_total_free; }
+uint64_t pmm_free_frames(void) {
+    uintptr_t flags = spin_lock_irqsave(&g_pmm_lock);
+    uint64_t v = g_pmm_total_free;
+    spin_unlock_irqrestore(&g_pmm_lock, flags);
+    return v;
+}
 uint64_t pmm_total_frames(void) { return g_pmm_total_ram; }
 uint64_t pmm_max_phys(void)     { return g_pmm_max_phys; }
 
@@ -456,13 +466,216 @@ uint64_t pmm_max_phys(void)     { return g_pmm_max_phys; }
 #define MMIO_TOTAL_PAGES (MMIO_VIRT_SIZE / PAGE_SIZE)
 
 static uint64_t        g_pml4_phys = 0;
-static VmmAddressSpace g_kernel_as = { 0, 1, 0 };
+static VmmAddressSpace g_kernel_as = { 0, 1, 0, 0, SPINLOCK_INIT_RANK(LOCK_RANK_VMM_AS, "kernel_as") };
+static SpinLock        g_vmm_kernel_lock = SPINLOCK_INIT_RANK(LOCK_RANK_VMM_KERNEL, "vmm_kernel");
+static SpinLock        g_budget_lock     = SPINLOCK_INIT_RANK(LOCK_RANK_BUDGET, "user_budget");
 static uint64_t        g_hhdm_mapped_size  = 0; /* highest mapped HHDM physical end */
 static uint64_t        g_hhdm_mapped_bytes = 0; /* total RAM bytes mapped in HHDM */
 static PhysSpan        g_hhdm_spans[MM_MAX_REGIONS * 2];
 static uint32_t        g_hhdm_span_count   = 0;
 static uint8_t         g_mmio_bmp[MMIO_TOTAL_PAGES / 8u];
-static SpinLock        g_mmio_lock         = SPINLOCK_INIT;
+#define MMIO_MAX_ALLOCS 256u
+typedef struct {
+    uint64_t orig_va;
+    size_t   orig_size;
+    uint64_t base_page;
+    uint64_t pages;
+    uint8_t  in_use;
+} MmioAlloc;
+static MmioAlloc       g_mmio_allocs[MMIO_MAX_ALLOCS];
+static SpinLock        g_mmio_lock         = SPINLOCK_INIT_RANK(LOCK_RANK_MMIO, "mmio");
+
+/* ---------------- Cross-CPU TLB Shootdown (Vector 0xF1) ---------------- */
+#define TLB_SHOOTDOWN_TIMEOUT_US 2000000ULL /* 2 seconds calibrated */
+
+typedef struct {
+    uint64_t         req_seq;
+    uint64_t         ack_seq;
+    uint64_t         pml4_phys; /* 0 = kernel-half flush; non-zero = user AS */
+    VmmAddressSpace *as_ptr;    /* non-NULL for user AS (lazy active_cpus clear) */
+    uintptr_t        start_va;
+    size_t           pages;     /* 0 = full flush */
+    int              is_global;
+    int              pad;
+} __attribute__((aligned(64))) TlbMailbox;
+
+static TlbMailbox g_tlb_mailboxes[SMP_MAX_CPUS];
+static SpinLock   g_tlb_lock            = SPINLOCK_INIT_RANK(LOCK_RANK_TLB, "tlb_shootdown");
+static uint64_t   g_tlb_seq             = 0;
+static uint64_t   g_tlb_shootdowns      = 0;
+static int        g_tlb_ready           = 0;
+
+static inline void invlpg_raw(uintptr_t addr) {
+    __asm__ volatile("invlpg (%0)" : : "r"(addr) : "memory");
+}
+
+static void tlb_flush_local_range(uintptr_t start_va, size_t pages, int is_global) {
+    if (pages > 0 && pages <= TLB_SHOOTDOWN_FULL_THRESHOLD) {
+        /* invlpg invalidates both global and non-global leaf entries on x86_64. */
+        uintptr_t base = start_va & PAGE_MASK;
+        for (size_t i = 0; i < pages; i++) {
+            invlpg_raw(base + i * PAGE_SIZE);
+        }
+        return;
+    }
+    if (is_global) {
+        /* Global pages require CR4.PGE toggle (never rely solely on CR3 reload). */
+        uint64_t cr4 = 0;
+        __asm__ volatile("movq %%cr4, %0" : "=r"(cr4));
+        if (cr4 & (1ULL << 7)) {
+            __asm__ volatile("movq %0, %%cr4" : : "r"(cr4 & ~(1ULL << 7)) : "memory");
+            __asm__ volatile("movq %0, %%cr4" : : "r"(cr4) : "memory");
+            return;
+        }
+    }
+    /* Non-global full flush (CR4.PCIDE is guaranteed 0 in Milestone 1E-3). */
+    uint64_t cr3 = 0;
+    __asm__ volatile("movq %%cr3, %0" : "=r"(cr3));
+    __asm__ volatile("movq %0, %%cr3" : : "r"(cr3) : "memory");
+}
+
+void vmm_tlb_init(void) {
+    memset(g_tlb_mailboxes, 0, sizeof(g_tlb_mailboxes));
+    g_tlb_seq = 0ULL;
+    atomic_store_release(&g_tlb_ready, 1);
+}
+
+uint64_t vmm_tlb_shootdown_count(void) {
+    return atomic_load_acquire(&g_tlb_shootdowns);
+}
+
+/* Lock-free local shootdown poll: called from ipi_tlb_c_handler() AND inside
+ * spin-wait loops (vmm_tlb_shootdown / spin_lock_irqsave) to eliminate AB-BA
+ * deadlock when two CPUs issue concurrent shootdowns with IF=0. */
+void vmm_tlb_poll_local(void) {
+    if (!atomic_load_acquire(&g_tlb_ready)) return;
+    CpuLocal *cpu = this_cpu();
+    if (!cpu || cpu->self != cpu || cpu->cpu_index >= SMP_MAX_CPUS) return;
+    TlbMailbox *mb = &g_tlb_mailboxes[cpu->cpu_index];
+
+    uint64_t req = atomic_load_acquire(&mb->req_seq);
+    uint64_t ack = atomic_load_relaxed(&mb->ack_seq);
+    if (req == ack) return;
+
+    uint64_t         pml4_phys = mb->pml4_phys;
+    VmmAddressSpace *as_ptr    = mb->as_ptr;
+    uintptr_t        start_va  = mb->start_va;
+    size_t           pages     = mb->pages;
+    int              is_global = mb->is_global;
+
+    if (pml4_phys == 0ULL) {
+        tlb_flush_local_range(start_va, pages, is_global);
+    } else if (vmm_current_cr3() == pml4_phys) {
+        tlb_flush_local_range(start_va, pages, is_global);
+    } else if (as_ptr != NULL) {
+        /* Lazy active_cpus cleanup: this CPU is no longer executing as_ptr. */
+        atomic_and_acq_rel(&as_ptr->active_cpus, ~(1ULL << cpu->cpu_index));
+    }
+
+    atomic_store_release(&mb->ack_seq, req);
+}
+
+void vmm_tlb_shootdown(VmmAddressSpace *as, uintptr_t start_va, size_t pages, int is_global) {
+    if (g_phys_map_offset == 0) return;
+
+    int is_kern = (!as || as->is_kernel);
+    atomic_fetch_add_relaxed(&g_tlb_shootdowns, 1ULL);
+
+    if (!atomic_load_acquire(&g_tlb_ready) || !apic_is_active() || cpu_count_online() <= 1u) {
+        if (is_kern || vmm_current_cr3() == as->pml4_phys) {
+            tlb_flush_local_range(start_va, pages, is_global);
+        }
+        return;
+    }
+
+    CpuLocal *self = this_cpu();
+    uint32_t self_idx = (self && self->self == self && self->cpu_index < SMP_MAX_CPUS)
+                        ? self->cpu_index : 0u;
+
+    /* Acquire g_tlb_lock via deadlock-free trylock + poll loop so concurrent
+     * shootdowns from two CPUs with IF=0 keep servicing each other's mailboxes. */
+    uintptr_t fl = 0;
+    uint64_t lock_t0 = apic_time_stamp();
+    uint32_t lock_spins = 0u;
+    while (!spin_trylock_irqsave(&g_tlb_lock, &fl)) {
+        vmm_tlb_poll_local();
+        cpu_relax();
+        if ((++lock_spins & 1023u) == 0u && lock_t0 != 0ULL && !kernel_panic_is_active()) {
+            if (apic_elapsed_us(lock_t0) >= TLB_SHOOTDOWN_TIMEOUT_US) {
+#ifdef DIMON_SELFTEST
+                kernel_panic("TLB shootdown timeout waiting for g_tlb_lock on cpu=%u",
+                             (unsigned)self_idx);
+#else
+                serial_printf("[ERROR] TLB shootdown timeout acquiring g_tlb_lock on cpu=%u\n",
+                              (unsigned)self_idx);
+                lock_t0 = apic_time_stamp();
+#endif
+            }
+        }
+    }
+
+    uint64_t online = smp_online_mask();
+    uint64_t targets = is_kern
+                       ? (online & ~(1ULL << self_idx))
+                       : (atomic_load_acquire(&as->active_cpus) & online & ~(1ULL << self_idx));
+
+    uint64_t seq = 0ULL;
+    if (targets != 0ULL) {
+        seq = ++g_tlb_seq;
+        for (uint32_t i = 0; i < SMP_MAX_CPUS; i++) {
+            if ((targets & (1ULL << i)) == 0ULL) continue;
+            TlbMailbox *mb = &g_tlb_mailboxes[i];
+            mb->pml4_phys = is_kern ? 0ULL : as->pml4_phys;
+            mb->as_ptr    = is_kern ? NULL : as;
+            mb->start_va  = start_va;
+            mb->pages     = pages;
+            mb->is_global = is_global;
+            atomic_store_release(&mb->req_seq, seq);
+        }
+        /* Strictly directed IPIs to target mask — never broadcast shorthand (S0.2). */
+        (void)smp_send_ipi_mask(targets, APIC_VEC_IPI_TLB);
+    }
+
+    /* Flush local CPU while target CPUs service their IPIs in parallel. */
+    if (is_kern || vmm_current_cr3() == as->pml4_phys) {
+        tlb_flush_local_range(start_va, pages, is_global);
+    }
+
+    if (targets != 0ULL) {
+        uint64_t ack_t0 = apic_time_stamp();
+        uint32_t ack_spins = 0u;
+        uint64_t pending = targets;
+        while (pending != 0ULL) {
+            vmm_tlb_poll_local();
+            uint64_t still = 0ULL;
+            for (uint32_t i = 0; i < SMP_MAX_CPUS; i++) {
+                if ((pending & (1ULL << i)) == 0ULL) continue;
+                if (atomic_load_acquire(&g_tlb_mailboxes[i].ack_seq) != seq) {
+                    still |= (1ULL << i);
+                }
+            }
+            pending = still;
+            if (pending == 0ULL) break;
+            cpu_relax();
+            if ((++ack_spins & 1023u) == 0u && ack_t0 != 0ULL && !kernel_panic_is_active()) {
+                if (apic_elapsed_us(ack_t0) >= TLB_SHOOTDOWN_TIMEOUT_US) {
+#ifdef DIMON_SELFTEST
+                    kernel_panic("TLB shootdown ack timeout on cpu=%u: seq=%llu pending_mask=0x%llX",
+                                 (unsigned)self_idx, (unsigned long long)seq,
+                                 (unsigned long long)pending);
+#else
+                    serial_printf("[ERROR] TLB shootdown ack timeout on cpu=%u: seq=%llu pending=0x%llX\n",
+                                  (unsigned)self_idx, (unsigned long long)seq,
+                                  (unsigned long long)pending);
+                    break;
+#endif
+                }
+            }
+        }
+    }
+
+    spin_unlock_irqrestore(&g_tlb_lock, fl);
+}
 static int             g_pat_supported     = 0;
 static uint64_t        g_pat_msr_val       = 0;
 static uintptr_t       g_guard_saved[8];
@@ -473,43 +686,43 @@ static uint64_t        g_user_global_max_pages = 0;
 
 int mm_user_budget_reserve(uint64_t pages) {
     if (pages == 0) return 0;
-    uintptr_t irq = irq_save();
+    uintptr_t irq = spin_lock_irqsave(&g_budget_lock);
     if (pages > g_user_global_max_pages ||
         g_user_global_pages > g_user_global_max_pages - pages) {
-        irq_restore(irq);
+        spin_unlock_irqrestore(&g_budget_lock, irq);
         return -1;
     }
     g_user_global_pages += pages;
-    irq_restore(irq);
+    spin_unlock_irqrestore(&g_budget_lock, irq);
     return 0;
 }
 
 void mm_user_budget_release(uint64_t pages) {
     if (pages == 0) return;
-    uintptr_t irq = irq_save();
+    uintptr_t irq = spin_lock_irqsave(&g_budget_lock);
     if (pages >= g_user_global_pages) g_user_global_pages = 0;
     else g_user_global_pages -= pages;
-    irq_restore(irq);
+    spin_unlock_irqrestore(&g_budget_lock, irq);
 }
 
 uint64_t mm_user_global_pages(void) {
-    uintptr_t irq = irq_save();
+    uintptr_t irq = spin_lock_irqsave(&g_budget_lock);
     uint64_t v = g_user_global_pages;
-    irq_restore(irq);
+    spin_unlock_irqrestore(&g_budget_lock, irq);
     return v;
 }
 
 uint64_t mm_user_global_max_pages(void) {
-    uintptr_t irq = irq_save();
+    uintptr_t irq = spin_lock_irqsave(&g_budget_lock);
     uint64_t v = g_user_global_max_pages;
-    irq_restore(irq);
+    spin_unlock_irqrestore(&g_budget_lock, irq);
     return v;
 }
 
 void mm_set_user_global_max_pages(uint64_t max_pages) {
-    uintptr_t irq = irq_save();
+    uintptr_t irq = spin_lock_irqsave(&g_budget_lock);
     g_user_global_max_pages = max_pages;
-    irq_restore(irq);
+    spin_unlock_irqrestore(&g_budget_lock, irq);
 }
 
 #define VMM_USER_ALLOWED_FLAGS (PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_PWT | PTE_PCD | PTE_OWNED | PTE_NX)
@@ -653,31 +866,37 @@ static uint64_t *vmm_get_pte(uintptr_t virt, int create) {
     return &pt[idx1];
 }
 
-int vmm_map_page(uintptr_t virt, uint64_t phys, uint64_t flags) {
+static int vmm_map_page_locked(uintptr_t virt, uint64_t phys, uint64_t flags) {
     /* Enforce W^X invariant: never map a page both writable and executable. */
     if ((flags & PTE_WRITABLE) && !(flags & PTE_NX)) {
         flags |= PTE_NX;
     }
-    uintptr_t irq = irq_save();
     uint64_t *pte = vmm_get_pte(virt, 1);
-    if (!pte) {
-        irq_restore(irq);
-        return -1;
-    }
+    if (!pte) return -1;
     *pte = (phys & PTE_ADDR_MASK) | (flags & ~PTE_ADDR_MASK) | PTE_PRESENT;
     if (g_phys_map_offset != 0) invlpg(virt);
-    irq_restore(irq);
     return 0;
 }
 
-void vmm_unmap_page(uintptr_t virt) {
-    uintptr_t irq = irq_save();
+static void vmm_unmap_page_locked(uintptr_t virt) {
     uint64_t *pte = vmm_get_pte(virt, 0);
     if (pte && (*pte & PTE_PRESENT)) {
         *pte = 0;
         if (g_phys_map_offset != 0) invlpg(virt);
     }
-    irq_restore(irq);
+}
+
+int vmm_map_page(uintptr_t virt, uint64_t phys, uint64_t flags) {
+    uintptr_t irq = spin_lock_irqsave(&g_vmm_kernel_lock);
+    int rc = vmm_map_page_locked(virt, phys, flags);
+    spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
+    return rc;
+}
+
+void vmm_unmap_page(uintptr_t virt) {
+    uintptr_t irq = spin_lock_irqsave(&g_vmm_kernel_lock);
+    vmm_unmap_page_locked(virt);
+    spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
 }
 
 static uint64_t vmm_query_pte_in_full(uint64_t pml4_phys, uintptr_t virt, int *out_is_4k) {
@@ -778,6 +997,20 @@ void *vmm_map_mmio(uint64_t phys, size_t size, VmmCacheType cache_type) {
     uint64_t flags = PTE_WRITABLE | PTE_NX | cache_flags;
 
     uintptr_t irq = spin_lock_irqsave(&g_mmio_lock);
+    uint32_t alloc_idx = MMIO_MAX_ALLOCS;
+    for (uint32_t i = 0; i < MMIO_MAX_ALLOCS; i++) {
+        if (!g_mmio_allocs[i].in_use) {
+            alloc_idx = i;
+            break;
+        }
+    }
+    if (alloc_idx >= MMIO_MAX_ALLOCS) {
+        spin_unlock_irqrestore(&g_mmio_lock, irq);
+        serial_printf("[VMM] REJECT vmm_map_mmio: allocation table full (%u active)\n",
+                      (unsigned)MMIO_MAX_ALLOCS);
+        return NULL;
+    }
+
     uint64_t base_page = 0;
     if (mmio_bmp_find_free(alloc_pages, &base_page) != 0) {
         spin_unlock_irqrestore(&g_mmio_lock, irq);
@@ -786,6 +1019,7 @@ void *vmm_map_mmio(uint64_t phys, size_t size, VmmCacheType cache_type) {
     mmio_bmp_set_range(base_page, alloc_pages);
 
     uintptr_t va_base = (uintptr_t)(MMIO_VIRT_BASE + base_page * PAGE_SIZE);
+    uintptr_t kirq = spin_lock_irqsave(&g_vmm_kernel_lock);
     for (uint64_t i = 0; i < pages; i++) {
         uint64_t *pte = vmm_get_pte(va_base + (uintptr_t)(i * PAGE_SIZE), 1);
         if (!pte) {
@@ -797,6 +1031,7 @@ void *vmm_map_mmio(uint64_t phys, size_t size, VmmCacheType cache_type) {
                     if (g_phys_map_offset != 0) invlpg(uva);
                 }
             }
+            spin_unlock_irqrestore(&g_vmm_kernel_lock, kirq);
             mmio_bmp_clear_range(base_page, alloc_pages);
             spin_unlock_irqrestore(&g_mmio_lock, irq);
             return NULL;
@@ -811,8 +1046,17 @@ void *vmm_map_mmio(uint64_t phys, size_t size, VmmCacheType cache_type) {
         *gpte = 0;
         if (g_phys_map_offset != 0) invlpg(guard_va);
     }
+    spin_unlock_irqrestore(&g_vmm_kernel_lock, kirq);
+
+    void *ret_va = (void *)(va_base + (uintptr_t)off);
+    g_mmio_allocs[alloc_idx].orig_va   = (uint64_t)(uintptr_t)ret_va;
+    g_mmio_allocs[alloc_idx].orig_size = size;
+    g_mmio_allocs[alloc_idx].base_page = base_page;
+    g_mmio_allocs[alloc_idx].pages     = pages;
+    g_mmio_allocs[alloc_idx].in_use    = 1u;
+
     spin_unlock_irqrestore(&g_mmio_lock, irq);
-    return (void *)(va_base + (uintptr_t)off);
+    return ret_va;
 }
 
 int vmm_unmap_mmio(void *va, size_t size) {
@@ -820,39 +1064,62 @@ int vmm_unmap_mmio(void *va, size_t size) {
     uint64_t v = (uint64_t)(uintptr_t)va;
     if (v < MMIO_VIRT_BASE || v >= MMIO_VIRT_BASE + MMIO_VIRT_SIZE) return -1;
 
-    uint64_t off       = v & (PAGE_SIZE - 1ULL);
-    uint64_t va_base   = v & PAGE_MASK;
-    if ((uint64_t)size > UINT64_MAX - off - PAGE_SIZE) return -1;
-    uint64_t map_bytes = (off + (uint64_t)size + PAGE_SIZE - 1ULL) & PAGE_MASK;
-    uint64_t pages     = map_bytes / PAGE_SIZE;
-    uint64_t alloc_pages = pages + 1ULL;
-    uint64_t base_page = (va_base - MMIO_VIRT_BASE) / PAGE_SIZE;
-    if (pages == 0 || base_page > MMIO_TOTAL_PAGES || alloc_pages > MMIO_TOTAL_PAGES - base_page) {
+    /* S0.3: Accept ONLY an exact (va, size) pair recorded by vmm_map_mmio().
+     * Keep the bitmap range and tracking slot reserved (in_use=2) until after
+     * the cross-CPU TLB shootdown completes so no CPU can reuse the VA early. */
+    uintptr_t irq = spin_lock_irqsave(&g_mmio_lock);
+    uint32_t alloc_idx = MMIO_MAX_ALLOCS;
+    for (uint32_t i = 0; i < MMIO_MAX_ALLOCS; i++) {
+        if (g_mmio_allocs[i].in_use == 1u &&
+            g_mmio_allocs[i].orig_va == v &&
+            g_mmio_allocs[i].orig_size == size) {
+            alloc_idx = i;
+            break;
+        }
+    }
+    if (alloc_idx >= MMIO_MAX_ALLOCS) {
+        spin_unlock_irqrestore(&g_mmio_lock, irq);
         return -1;
     }
 
-    uintptr_t irq = spin_lock_irqsave(&g_mmio_lock);
-    for (uint64_t i = 0; i < alloc_pages; i++) {
-        if (!mmio_bmp_test(base_page + i)) {
-            spin_unlock_irqrestore(&g_mmio_lock, irq);
-            return -1;
-        }
-    }
+    uint64_t base_page   = g_mmio_allocs[alloc_idx].base_page;
+    uint64_t pages       = g_mmio_allocs[alloc_idx].pages;
+    uint64_t alloc_pages = pages + 1ULL;
+    uint64_t va_base     = MMIO_VIRT_BASE + base_page * PAGE_SIZE;
+    g_mmio_allocs[alloc_idx].in_use = 2u; /* unmapping in progress */
+    spin_unlock_irqrestore(&g_mmio_lock, irq);
+
+    /* Clear PTEs under g_vmm_kernel_lock, then release before cross-CPU shootdown. */
+    uintptr_t kirq = spin_lock_irqsave(&g_vmm_kernel_lock);
     for (uint64_t i = 0; i < pages; i++) {
         uintptr_t pva = (uintptr_t)(va_base + i * PAGE_SIZE);
         uint64_t *pte = vmm_get_pte(pva, 0);
         if (pte && (*pte & PTE_PRESENT)) {
             *pte = 0;
-            if (g_phys_map_offset != 0) invlpg(pva);
         }
     }
+    spin_unlock_irqrestore(&g_vmm_kernel_lock, kirq);
+
+    /* S0.3 / F.4: Shoot down stale MMIO TLB entries across all online CPUs
+     * BEFORE releasing the MMIO virtual window bitmap back to future callers. */
+    vmm_tlb_shootdown(NULL, (uintptr_t)va_base, (size_t)pages, 0);
+
+    irq = spin_lock_irqsave(&g_mmio_lock);
     mmio_bmp_clear_range(base_page, alloc_pages);
+    g_mmio_allocs[alloc_idx].in_use    = 0u;
+    g_mmio_allocs[alloc_idx].orig_va   = 0ULL;
+    g_mmio_allocs[alloc_idx].orig_size = 0u;
+    g_mmio_allocs[alloc_idx].base_page = 0ULL;
+    g_mmio_allocs[alloc_idx].pages     = 0ULL;
     spin_unlock_irqrestore(&g_mmio_lock, irq);
     return 0;
 }
 
 uint64_t vmm_query_pte(uintptr_t virt) {
-    return vmm_query_pte_in(g_pml4_phys, virt);
+    uintptr_t irq = spin_lock_irqsave(&g_vmm_kernel_lock);
+    uint64_t pte = vmm_query_pte_in(g_pml4_phys, virt);
+    spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
+    return pte;
 }
 
 uint64_t vmm_virt_to_phys(uintptr_t virt) {
@@ -936,7 +1203,10 @@ void *vmm_heap_base(void) {
 }
 
 size_t vmm_heap_size(void) {
-    return g_heap_mapped;
+    uintptr_t irq = spin_lock_irqsave(&g_vmm_kernel_lock);
+    size_t v = g_heap_mapped;
+    spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
+    return v;
 }
 
 size_t vmm_heap_grow(size_t min_bytes) {
@@ -944,8 +1214,10 @@ size_t vmm_heap_grow(size_t min_bytes) {
     size_t pages = (min_bytes + PAGE_SIZE - 1ULL) / PAGE_SIZE;
     if (pages < 16) pages = 16; /* grow in >= 64 KiB chunks */
 
+    uintptr_t irq = spin_lock_irqsave(&g_vmm_kernel_lock);
     size_t add_bytes = pages * (size_t)PAGE_SIZE;
     if (g_heap_mapped >= KHEAP_MAX_SIZE || add_bytes > (size_t)(KHEAP_MAX_SIZE - g_heap_mapped)) {
+        spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
         return 0;
     }
 
@@ -954,13 +1226,14 @@ size_t vmm_heap_grow(size_t min_bytes) {
         uint64_t pa = pmm_alloc_frame();
         if (!pa) break;
         uintptr_t va = (uintptr_t)(KHEAP_VIRT_BASE + g_heap_mapped);
-        if (vmm_map_page(va, pa, PTE_WRITABLE | PTE_NX) != 0) {
+        if (vmm_map_page_locked(va, pa, PTE_WRITABLE | PTE_NX) != 0) {
             pmm_free_frame(pa);
             break;
         }
         g_heap_mapped += (size_t)PAGE_SIZE;
         mapped_now += (size_t)PAGE_SIZE;
     }
+    spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
     return mapped_now;
 }
 
@@ -971,35 +1244,42 @@ static size_t g_slot_stack_pages[16];
 
 void *vmm_alloc_thread_stack(int slot, size_t stack_bytes) {
     if (slot <= 0 || slot >= 16) return NULL;
-    if (g_slot_stacks[slot]) return g_slot_stacks[slot];
-
     size_t pages = (stack_bytes + PAGE_SIZE - 1ULL) / PAGE_SIZE;
     if ((pages + 1) * PAGE_SIZE > KSTACK_SLOT_STRIDE) return NULL;
+
+    uintptr_t irq = spin_lock_irqsave(&g_vmm_kernel_lock);
+    if (g_slot_stacks[slot]) {
+        void *existing = g_slot_stacks[slot];
+        spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
+        return existing;
+    }
 
     uintptr_t slot_base  = (uintptr_t)(KSTACK_VIRT_BASE + (uint64_t)slot * KSTACK_SLOT_STRIDE);
     uintptr_t guard_va   = slot_base;             /* intentionally left unmapped */
     uintptr_t stack_base = slot_base + PAGE_SIZE; /* mapped stack starts above guard */
 
-    vmm_unmap_page(guard_va);
+    vmm_unmap_page_locked(guard_va);
     for (size_t i = 0; i < pages; i++) {
         uint64_t pa = pmm_alloc_frame();
         if (!pa) {
             for (size_t j = 0; j < i; j++) {
                 uintptr_t va = stack_base + j * PAGE_SIZE;
-                uint64_t pte = vmm_query_pte(va);
-                vmm_unmap_page(va);
+                uint64_t pte = vmm_query_pte_in(g_pml4_phys, va);
+                vmm_unmap_page_locked(va);
                 if (pte & PTE_PRESENT) pmm_free_frame(pte & PTE_ADDR_MASK);
             }
+            spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
             return NULL;
         }
-        if (vmm_map_page(stack_base + i * PAGE_SIZE, pa, PTE_WRITABLE | PTE_NX) != 0) {
+        if (vmm_map_page_locked(stack_base + i * PAGE_SIZE, pa, PTE_WRITABLE | PTE_NX) != 0) {
             pmm_free_frame(pa);
             for (size_t j = 0; j < i; j++) {
                 uintptr_t va = stack_base + j * PAGE_SIZE;
-                uint64_t pte = vmm_query_pte(va);
-                vmm_unmap_page(va);
+                uint64_t pte = vmm_query_pte_in(g_pml4_phys, va);
+                vmm_unmap_page_locked(va);
                 if (pte & PTE_PRESENT) pmm_free_frame(pte & PTE_ADDR_MASK);
             }
+            spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
             return NULL;
         }
         memset((void *)(stack_base + i * PAGE_SIZE), 0, PAGE_SIZE);
@@ -1007,6 +1287,7 @@ void *vmm_alloc_thread_stack(int slot, size_t stack_bytes) {
 
     g_slot_stacks[slot] = (void *)stack_base;
     g_slot_stack_pages[slot] = pages;
+    spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
     serial_printf("[VMM] Thread slot %d stack @ %p..%p (RW+NX, guard unmapped @ %p)\n",
                   slot, (void *)stack_base, (void *)(stack_base + pages * PAGE_SIZE),
                   (void *)guard_va);
@@ -1014,19 +1295,38 @@ void *vmm_alloc_thread_stack(int slot, size_t stack_bytes) {
 }
 
 void vmm_free_thread_stack(int slot) {
-    if (slot <= 0 || slot >= 16 || !g_slot_stacks[slot]) return;
+    if (slot <= 0 || slot >= 16) return;
+    uint64_t freed_pas[8];
+    size_t   freed_cnt = 0;
+
+    uintptr_t irq = spin_lock_irqsave(&g_vmm_kernel_lock);
+    if (!g_slot_stacks[slot]) {
+        spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
+        return;
+    }
     uintptr_t stack_base = (uintptr_t)g_slot_stacks[slot];
     size_t pages = g_slot_stack_pages[slot];
     for (size_t i = 0; i < pages; i++) {
         uintptr_t va = stack_base + i * PAGE_SIZE;
-        uint64_t pte = vmm_query_pte(va);
-        vmm_unmap_page(va);
-        if (pte & PTE_PRESENT) {
-            pmm_free_frame(pte & PTE_ADDR_MASK);
+        uint64_t pte = vmm_query_pte_in(g_pml4_phys, va);
+        vmm_unmap_page_locked(va);
+        if ((pte & PTE_PRESENT) && freed_cnt < 8u) {
+            freed_pas[freed_cnt++] = pte & PTE_ADDR_MASK;
         }
     }
+    spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
+
+    /* F.4: Complete cross-CPU TLB shootdown BEFORE returning stack frames to PMM. */
+    vmm_tlb_shootdown(NULL, stack_base, pages, 0);
+
+    for (size_t i = 0; i < freed_cnt; i++) {
+        pmm_free_frame(freed_pas[i]);
+    }
+
+    irq = spin_lock_irqsave(&g_vmm_kernel_lock);
     g_slot_stacks[slot] = NULL;
     g_slot_stack_pages[slot] = 0;
+    spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
 }
 
 /* Dedicated permanent guarded stack region for AP kernel + IST stacks inside KSTACK_VIRT_BASE
@@ -1042,42 +1342,44 @@ void *vmm_alloc_guarded_stack(size_t stack_bytes, uintptr_t *out_guard_va) {
     size_t pages = (stack_bytes + PAGE_SIZE - 1ULL) / PAGE_SIZE;
     if ((pages + 1ULL) * PAGE_SIZE > KSTACK_AP_STRIDE) return NULL;
 
-    uintptr_t irq = irq_save();
+    uintptr_t irq = spin_lock_irqsave(&g_vmm_kernel_lock);
     if (g_ap_stack_next >= KSTACK_AP_MAX_SLOTS) {
-        irq_restore(irq);
+        spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
         return NULL;
     }
     uint32_t slot = g_ap_stack_next++;
-    irq_restore(irq);
 
     uintptr_t slot_base  = (uintptr_t)(KSTACK_AP_BASE + (uint64_t)slot * KSTACK_AP_STRIDE);
     uintptr_t guard_va   = slot_base;
     uintptr_t stack_base = slot_base + PAGE_SIZE;
 
-    vmm_unmap_page(guard_va);
+    vmm_unmap_page_locked(guard_va);
     for (size_t i = 0; i < pages; i++) {
         uint64_t pa = pmm_alloc_frame();
         if (!pa) {
             for (size_t j = 0; j < i; j++) {
                 uintptr_t va = stack_base + j * PAGE_SIZE;
-                uint64_t pte = vmm_query_pte(va);
-                vmm_unmap_page(va);
+                uint64_t pte = vmm_query_pte_in(g_pml4_phys, va);
+                vmm_unmap_page_locked(va);
                 if (pte & PTE_PRESENT) pmm_free_frame(pte & PTE_ADDR_MASK);
             }
+            spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
             return NULL;
         }
-        if (vmm_map_page(stack_base + i * PAGE_SIZE, pa, PTE_WRITABLE | PTE_NX) != 0) {
+        if (vmm_map_page_locked(stack_base + i * PAGE_SIZE, pa, PTE_WRITABLE | PTE_NX) != 0) {
             pmm_free_frame(pa);
             for (size_t j = 0; j < i; j++) {
                 uintptr_t va = stack_base + j * PAGE_SIZE;
-                uint64_t pte = vmm_query_pte(va);
-                vmm_unmap_page(va);
+                uint64_t pte = vmm_query_pte_in(g_pml4_phys, va);
+                vmm_unmap_page_locked(va);
                 if (pte & PTE_PRESENT) pmm_free_frame(pte & PTE_ADDR_MASK);
             }
+            spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
             return NULL;
         }
         memset((void *)(stack_base + i * PAGE_SIZE), 0, PAGE_SIZE);
     }
+    spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
 
     if (out_guard_va) *out_guard_va = guard_va;
     return (void *)stack_base;
@@ -1111,12 +1413,12 @@ uint64_t vmm_create_trampoline_pml4(uint64_t tramp_phys) {
     memset(pt,   0, PAGE_SIZE);
 
     /* Share the higher half (PML4[256..511]) with the master kernel PML4. */
-    uintptr_t irq = irq_save();
+    uintptr_t irq = spin_lock_irqsave(&g_vmm_kernel_lock);
     const uint64_t *k_pml4 = (const uint64_t *)phys_to_virt(g_pml4_phys);
     for (uint64_t i = 256u; i < 512u; i++) {
         pml4[i] = k_pml4[i];
     }
-    irq_restore(irq);
+    spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
 
     /* Identity-map ONLY the single 4 KiB trampoline page as R-X (P=1, W=0, NX=0).
      * Master kernel PML4[0] is never touched and remains strictly unmapped. */
@@ -1137,11 +1439,21 @@ uint64_t vmm_create_trampoline_pml4(uint64_t tramp_phys) {
 static uint64_t g_napp_frames[NAPP_MAX_PAGES];
 static size_t   g_napp_mapped_pages = 0;
 
-void vmm_napp_unload(void) {
+static void vmm_napp_unload_locked(void) {
     for (size_t i = 0; i < g_napp_mapped_pages; i++) {
-        vmm_unmap_page((uintptr_t)(NAPP_VIRT_BASE + i * PAGE_SIZE));
+        vmm_unmap_page_locked((uintptr_t)(NAPP_VIRT_BASE + i * PAGE_SIZE));
     }
     g_napp_mapped_pages = 0;
+}
+
+void vmm_napp_unload(void) {
+    uintptr_t irq = spin_lock_irqsave(&g_vmm_kernel_lock);
+    size_t prev_pages = g_napp_mapped_pages;
+    vmm_napp_unload_locked();
+    spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
+    if (prev_pages > 0) {
+        vmm_tlb_shootdown(NULL, (uintptr_t)NAPP_VIRT_BASE, prev_pages, 0);
+    }
 }
 
 void *vmm_napp_begin_load(size_t image_size) {
@@ -1149,25 +1461,29 @@ void *vmm_napp_begin_load(size_t image_size) {
     size_t pages = (image_size + PAGE_SIZE - 1ULL) / PAGE_SIZE;
     if (pages > NAPP_MAX_PAGES) return NULL;
 
+    uintptr_t irq = spin_lock_irqsave(&g_vmm_kernel_lock);
     /* Unmap any previously active app pages first so nothing remains executable. */
-    vmm_napp_unload();
+    vmm_napp_unload_locked();
 
     for (size_t i = 0; i < pages; i++) {
         if (!g_napp_frames[i]) {
             uint64_t pa = pmm_alloc_frame();
             if (!pa) {
-                vmm_napp_unload();
+                vmm_napp_unload_locked();
+                spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
                 return NULL;
             }
             g_napp_frames[i] = pa;
         }
         uintptr_t va = (uintptr_t)(NAPP_VIRT_BASE + i * PAGE_SIZE);
-        if (vmm_map_page(va, g_napp_frames[i], PTE_WRITABLE | PTE_NX) != 0) {
-            vmm_napp_unload();
+        if (vmm_map_page_locked(va, g_napp_frames[i], PTE_WRITABLE | PTE_NX) != 0) {
+            vmm_napp_unload_locked();
+            spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
             return NULL;
         }
     }
     g_napp_mapped_pages = pages;
+    spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
     return (void *)(uintptr_t)NAPP_VIRT_BASE;
 }
 
@@ -1178,18 +1494,33 @@ int vmm_napp_finish_load(size_t code_bytes, size_t image_size) {
 
     size_t total_pages = (image_size + PAGE_SIZE - 1ULL) / PAGE_SIZE;
     size_t code_pages  = code_bytes / PAGE_SIZE;
-    if (total_pages > g_napp_mapped_pages || code_pages == 0 || code_pages > total_pages) return -1;
+
+    uintptr_t irq = spin_lock_irqsave(&g_vmm_kernel_lock);
+    if (total_pages > g_napp_mapped_pages || code_pages == 0 || code_pages > total_pages) {
+        spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
+        return -1;
+    }
 
     /* Flip code+rodata pages from RW+NX to R-X (never RWX). */
     for (size_t i = 0; i < code_pages; i++) {
         uintptr_t va = (uintptr_t)(NAPP_VIRT_BASE + i * PAGE_SIZE);
-        if (vmm_map_page(va, g_napp_frames[i], 0) != 0) return -1;
+        if (vmm_map_page_locked(va, g_napp_frames[i], 0) != 0) {
+            spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
+            return -1;
+        }
     }
     /* Keep remaining data/BSS pages strictly RW+NX. */
     for (size_t i = code_pages; i < total_pages; i++) {
         uintptr_t va = (uintptr_t)(NAPP_VIRT_BASE + i * PAGE_SIZE);
-        if (vmm_map_page(va, g_napp_frames[i], PTE_WRITABLE | PTE_NX) != 0) return -1;
+        if (vmm_map_page_locked(va, g_napp_frames[i], PTE_WRITABLE | PTE_NX) != 0) {
+            spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
+            return -1;
+        }
     }
+    spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
+
+    /* F.4 / F.5: W^X downgrade (RW+NX -> R-X) must shoot down all online CPUs. */
+    vmm_tlb_shootdown(NULL, (uintptr_t)NAPP_VIRT_BASE, code_pages, 0);
 
     serial_printf("[VMM] NAPP64 W^X armed: code=%lluB (%llu pages R-X), data=%llu pages RW-\n",
                   (unsigned long long)code_bytes,
@@ -1235,24 +1566,27 @@ static int vmm_as_valid_user(const VmmAddressSpace *as) {
 
 int vmm_as_create(VmmAddressSpace *out_as) {
     if (!out_as) return -1;
-    out_as->pml4_phys = 0;
-    out_as->is_kernel = 0;
+    out_as->pml4_phys    = 0;
+    out_as->is_kernel    = 0;
     out_as->mapped_pages = 0;
+    out_as->active_cpus  = 0ULL;
+    spin_lock_init(&out_as->lock, LOCK_RANK_VMM_AS, 0u, "vmm_as");
     if (!g_pml4_phys || g_phys_map_offset == 0) return -1;
     uint64_t pml4_pa = alloc_zero_user_table();
     if (!pml4_pa) return -1;
 
-    uintptr_t irq = irq_save();
+    uintptr_t irq = spin_lock_irqsave(&g_vmm_kernel_lock);
     uint64_t *dst = (uint64_t *)phys_to_virt(pml4_pa);
     const uint64_t *src = (const uint64_t *)phys_to_virt(g_pml4_phys);
     for (uint64_t i = 256u; i < 512u; i++) {
         dst[i] = src[i];
     }
-    irq_restore(irq);
+    spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
 
-    out_as->pml4_phys = pml4_pa;
-    out_as->is_kernel = 0;
+    out_as->pml4_phys    = pml4_pa;
+    out_as->is_kernel    = 0;
     out_as->mapped_pages = 0;
+    out_as->active_cpus  = 0ULL;
     return 0;
 }
 
@@ -1260,14 +1594,31 @@ int vmm_as_switch(const VmmAddressSpace *as) {
     if (!as || !as->pml4_phys) return -1;
     if ((as->pml4_phys & (PAGE_SIZE - 1ULL)) != 0) return -1;
     if ((as->pml4_phys & ~PTE_ADDR_MASK) != 0) return -1;
+
+    uintptr_t fl = irq_save();
+    uint32_t cpu_idx = 0u;
+    if (atomic_load_acquire(&g_tlb_ready)) {
+        CpuLocal *cpu = this_cpu();
+        if (cpu && cpu->self == cpu && cpu->cpu_index < SMP_MAX_CPUS) {
+            cpu_idx = cpu->cpu_index;
+        }
+    }
+    /* Publish this CPU in as->active_cpus BEFORE loading CR3 (with IF=0 so no
+     * lazy-clear shootdown IPI can race ahead of the movq %cr3 reload). */
+    atomic_or_acq_rel(&((VmmAddressSpace *)as)->active_cpus, 1ULL << cpu_idx);
     __asm__ volatile("movq %0, %%cr3" : : "r"(as->pml4_phys) : "memory");
+    irq_restore(fl);
     return 0;
 }
 
 uint64_t vmm_as_query_pte(const VmmAddressSpace *as, uintptr_t virt) {
     if (!as || !as->pml4_phys || g_phys_map_offset == 0) return 0;
     if ((as->pml4_phys & (PAGE_SIZE - 1ULL)) != 0 || (as->pml4_phys & ~PTE_ADDR_MASK) != 0) return 0;
-    return vmm_query_pte_in(as->pml4_phys, virt);
+    SpinLock *lk = as->is_kernel ? &g_vmm_kernel_lock : &((VmmAddressSpace *)as)->lock;
+    uintptr_t irq = spin_lock_irqsave(lk);
+    uint64_t pte = vmm_query_pte_in(as->pml4_phys, virt);
+    spin_unlock_irqrestore(lk, irq);
+    return pte;
 }
 
 int vmm_as_map_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t phys, uint64_t flags) {
@@ -1289,7 +1640,7 @@ int vmm_as_map_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t phys, uin
     uint64_t leaf_flags = (flags & VMM_USER_ALLOWED_FLAGS) | PTE_PRESENT | PTE_USER;
     uint64_t new_pdpt = 0, new_pd = 0, new_pt = 0;
 
-    uintptr_t irq = irq_save();
+    uintptr_t irq = spin_lock_irqsave(&as->lock);
     uint64_t *pml4 = (uint64_t *)phys_to_virt(as->pml4_phys);
     if (!(pml4[idx4] & PTE_PRESENT)) {
         new_pdpt = alloc_zero_user_table();
@@ -1322,7 +1673,7 @@ int vmm_as_map_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t phys, uin
     pt[idx1] = (phys & PTE_ADDR_MASK) | leaf_flags;
     as->mapped_pages++;
     if (vmm_current_cr3() == as->pml4_phys) invlpg(virt);
-    irq_restore(irq);
+    spin_unlock_irqrestore(&as->lock, irq);
     return 0;
 
 fail:
@@ -1341,7 +1692,7 @@ fail:
         pml4[idx4] = 0;
         pmm_free_frame(new_pdpt);
     }
-    irq_restore(irq);
+    spin_unlock_irqrestore(&as->lock, irq);
     return -1;
 }
 
@@ -1360,21 +1711,33 @@ int vmm_as_protect_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t new_f
     uint64_t idx1 = (v >> 12) & 0x1FFu;
     if (idx4 >= 256u) return -1;
 
-    uintptr_t irq = irq_save();
+    uintptr_t irq = spin_lock_irqsave(&as->lock);
     uint64_t *pml4 = (uint64_t *)phys_to_virt(as->pml4_phys);
-    if (!(pml4[idx4] & PTE_PRESENT)) { irq_restore(irq); return -1; }
+    if (!(pml4[idx4] & PTE_PRESENT)) { spin_unlock_irqrestore(&as->lock, irq); return -1; }
     uint64_t *pdpt = (uint64_t *)phys_to_virt(pml4[idx4] & PTE_ADDR_MASK);
-    if (!(pdpt[idx3] & PTE_PRESENT) || (pdpt[idx3] & PTE_PS)) { irq_restore(irq); return -1; }
+    if (!(pdpt[idx3] & PTE_PRESENT) || (pdpt[idx3] & PTE_PS)) { spin_unlock_irqrestore(&as->lock, irq); return -1; }
     uint64_t *pd = (uint64_t *)phys_to_virt(pdpt[idx3] & PTE_ADDR_MASK);
-    if (!(pd[idx2] & PTE_PRESENT) || (pd[idx2] & PTE_PS)) { irq_restore(irq); return -1; }
+    if (!(pd[idx2] & PTE_PRESENT) || (pd[idx2] & PTE_PS)) { spin_unlock_irqrestore(&as->lock, irq); return -1; }
     uint64_t *pt = (uint64_t *)phys_to_virt(pd[idx2] & PTE_ADDR_MASK);
-    if (!(pt[idx1] & PTE_PRESENT) || !(pt[idx1] & PTE_USER)) { irq_restore(irq); return -1; }
+    if (!(pt[idx1] & PTE_PRESENT) || !(pt[idx1] & PTE_USER)) { spin_unlock_irqrestore(&as->lock, irq); return -1; }
 
-    uint64_t pa    = pt[idx1] & PTE_ADDR_MASK;
-    uint64_t owned = pt[idx1] & PTE_OWNED;
-    pt[idx1] = pa | (new_flags & VMM_USER_ALLOWED_FLAGS) | owned | PTE_PRESENT | PTE_USER;
-    if (vmm_current_cr3() == as->pml4_phys) invlpg(virt);
-    irq_restore(irq);
+    uint64_t old_pte = pt[idx1];
+    uint64_t pa      = old_pte & PTE_ADDR_MASK;
+    uint64_t owned   = old_pte & PTE_OWNED;
+    uint64_t new_pte = pa | (new_flags & VMM_USER_ALLOWED_FLAGS) | owned | PTE_PRESENT | PTE_USER;
+    /* F.5: Permission downgrades (RW->RO, X->NX, U->S) require a cross-CPU TLB shootdown;
+     * permission upgrades do not. */
+    int is_downgrade =
+        (((old_pte & PTE_WRITABLE) != 0ULL) && ((new_pte & PTE_WRITABLE) == 0ULL)) ||
+        (((old_pte & PTE_NX)       == 0ULL) && ((new_pte & PTE_NX)       != 0ULL)) ||
+        (((old_pte & PTE_USER)     != 0ULL) && ((new_pte & PTE_USER)     == 0ULL));
+    pt[idx1] = new_pte;
+    if (!is_downgrade && vmm_current_cr3() == as->pml4_phys) invlpg(virt);
+    spin_unlock_irqrestore(&as->lock, irq);
+
+    if (is_downgrade) {
+        vmm_tlb_shootdown(as, virt, 1u, 0);
+    }
     return 0;
 }
 
@@ -1390,24 +1753,26 @@ int vmm_as_unmap_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t *out_ph
     uint64_t idx1 = (v >> 12) & 0x1FFu;
     if (idx4 >= 256u) return -1;
 
-    uintptr_t irq = irq_save();
+    uintptr_t irq = spin_lock_irqsave(&as->lock);
     uint64_t *pml4 = (uint64_t *)phys_to_virt(as->pml4_phys);
-    if (!(pml4[idx4] & PTE_PRESENT)) { irq_restore(irq); return -1; }
+    if (!(pml4[idx4] & PTE_PRESENT)) { spin_unlock_irqrestore(&as->lock, irq); return -1; }
 
     uint64_t *pdpt = (uint64_t *)phys_to_virt(pml4[idx4] & PTE_ADDR_MASK);
-    if (!(pdpt[idx3] & PTE_PRESENT) || (pdpt[idx3] & PTE_PS)) { irq_restore(irq); return -1; }
+    if (!(pdpt[idx3] & PTE_PRESENT) || (pdpt[idx3] & PTE_PS)) { spin_unlock_irqrestore(&as->lock, irq); return -1; }
 
     uint64_t *pd = (uint64_t *)phys_to_virt(pdpt[idx3] & PTE_ADDR_MASK);
-    if (!(pd[idx2] & PTE_PRESENT) || (pd[idx2] & PTE_PS)) { irq_restore(irq); return -1; }
+    if (!(pd[idx2] & PTE_PRESENT) || (pd[idx2] & PTE_PS)) { spin_unlock_irqrestore(&as->lock, irq); return -1; }
 
     uint64_t *pt = (uint64_t *)phys_to_virt(pd[idx2] & PTE_ADDR_MASK);
-    if (!(pt[idx1] & PTE_PRESENT)) { irq_restore(irq); return -1; }
+    if (!(pt[idx1] & PTE_PRESENT)) { spin_unlock_irqrestore(&as->lock, irq); return -1; }
 
     uint64_t pa = pt[idx1] & PTE_ADDR_MASK;
     pt[idx1] = 0;
     if (as->mapped_pages > 0) as->mapped_pages--;
-    if (vmm_current_cr3() == as->pml4_phys) invlpg(virt);
-    irq_restore(irq);
+    spin_unlock_irqrestore(&as->lock, irq);
+
+    /* F.4: Complete cross-CPU TLB shootdown BEFORE returning pa for PMM free/reuse. */
+    vmm_tlb_shootdown(as, virt, 1u, 0);
 
     if (out_phys) *out_phys = pa;
     return 0;
@@ -1416,9 +1781,23 @@ int vmm_as_unmap_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t *out_ph
 int vmm_as_destroy(VmmAddressSpace *as) {
     if (!vmm_as_valid_user(as)) return -1;
 
-    uintptr_t irq = irq_save();
+    uintptr_t irq = spin_lock_irqsave(&as->lock);
     if (vmm_current_cr3() == as->pml4_phys) {
-        irq_restore(irq);
+        spin_unlock_irqrestore(&as->lock, irq);
+        return -1;
+    }
+    uint64_t active = atomic_load_acquire(&as->active_cpus);
+    spin_unlock_irqrestore(&as->lock, irq);
+
+    /* F.4: Flush every CPU that ever loaded this AS BEFORE freeing any leaf frames
+     * or user PT/PD/PDPT/PML4 page table pages back to the PMM. */
+    if (active != 0ULL) {
+        vmm_tlb_shootdown(as, 0, 0, 0);
+    }
+
+    irq = spin_lock_irqsave(&as->lock);
+    if (!vmm_as_valid_user(as) || vmm_current_cr3() == as->pml4_phys) {
+        spin_unlock_irqrestore(&as->lock, irq);
         return -1;
     }
 
@@ -1463,8 +1842,9 @@ int vmm_as_destroy(VmmAddressSpace *as) {
     memset(pml4, 0, PAGE_SIZE);
     as->pml4_phys = 0;
     as->mapped_pages = 0;
+    atomic_store_release(&as->active_cpus, 0ULL);
     pmm_free_frame(pml4_pa);
-    irq_restore(irq);
+    spin_unlock_irqrestore(&as->lock, irq);
     return 0;
 }
 
@@ -1605,7 +1985,7 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
               uintptr_t *out_lfb_virt) {
     g_phys_map_offset = 0; /* identity map from boot.S is active */
     memset(g_mmio_bmp, 0, sizeof(g_mmio_bmp));
-    g_mmio_lock.locked = 0u;
+    spin_lock_init(&g_mmio_lock, LOCK_RANK_MMIO, 0u, "mmio");
 
     /* Program IA32_PAT explicitly before building MMIO WC/UC mappings and switching CR3. */
     vmm_program_pat();
@@ -1711,6 +2091,8 @@ void vmm_init(uint64_t lfb_phys, uint64_t lfb_size,
 
     g_kernel_as.pml4_phys = g_pml4_phys;
     g_kernel_as.is_kernel = 1;
+    g_kernel_as.active_cpus = 1ULL;
+    spin_lock_init(&g_kernel_as.lock, LOCK_RANK_VMM_AS, 0u, "kernel_as");
 
     /* Reserve at least 32 MiB (8192 frames) or 25% of free RAM strictly for kernel use. */
     uint64_t avail_frames = pmm_free_frames();

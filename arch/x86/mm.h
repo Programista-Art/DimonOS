@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "../../lock.h"
 
 #define PAGE_SIZE        4096ULL
 #define PAGE_MASK        (~(PAGE_SIZE - 1ULL))
@@ -118,6 +119,8 @@ typedef struct {
     uint64_t pml4_phys;
     int      is_kernel;
     uint64_t mapped_pages; /* count of currently mapped user leaf pages (image + stack + anon) */
+    uint64_t active_cpus;  /* bitmask of CPUs where this AS is or was loaded in CR3 (atomic) */
+    SpinLock lock;         /* LOCK_RANK_VMM_AS: serializes page table edits in this AS */
 } VmmAddressSpace;
 
 VmmAddressSpace *vmm_kernel_as(void);
@@ -129,6 +132,17 @@ int      vmm_as_map_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t phys
 int      vmm_as_protect_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t new_flags);
 int      vmm_as_unmap_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t *out_phys);
 uint64_t vmm_as_query_pte(const VmmAddressSpace *as, uintptr_t virt);
+
+/* Cross-CPU TLB shootdown (vector APIC_VEC_IPI_TLB = 0xF1).
+ * - as == NULL or as->is_kernel: targets all online CPUs except self.
+ * - user as: targets as->active_cpus & online_mask & ~(1ULL << self).
+ * - pages == 0 or pages > TLB_SHOOTDOWN_FULL_THRESHOLD: full flush (CR3 reload or CR4.PGE toggle).
+ * - is_global != 0: uses invlpg (small) or CR4.PGE toggle (full), never bare CR3 reload. */
+#define TLB_SHOOTDOWN_FULL_THRESHOLD 16u
+void     vmm_tlb_init(void);
+void     vmm_tlb_shootdown(VmmAddressSpace *as, uintptr_t start_va, size_t pages, int is_global);
+void     vmm_tlb_poll_local(void);
+uint64_t vmm_tlb_shootdown_count(void);
 
 /* Hardware entropy source (RDSEED -> RDRAND -> weak TSC-mixed PRNG fallback). */
 uint64_t arch_random_u64(void);

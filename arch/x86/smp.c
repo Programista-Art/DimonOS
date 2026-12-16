@@ -3,6 +3,7 @@
 #include "mm.h"
 #include "io.h"
 #include "fpu.h"
+#include "../../lock.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -116,6 +117,21 @@ static uint32_t          g_maxcpus_cmd     = SMP_MAX_CPUS;
 static uint32_t          g_online_cap_cnt  = 0;
 static int               g_ipi_pong_en     = 0;
 static SmpEnumCpu        g_enum_scratch[SMP_MAX_CPUS];
+#ifdef DIMON_SELFTEST
+static int               g_selftest_fail_ap_idx    = -1;
+static uint32_t          g_selftest_panic_cpu      = 0u;
+static uint64_t          g_selftest_busy_mask      = 0ULL;
+static uint32_t          g_selftest_busy_entered   = 0u;
+void smp_set_selftest_fail_ap(int cpu_idx) { g_selftest_fail_ap_idx = cpu_idx; }
+uint32_t smp_selftest_busy_entered(void) {
+    return __atomic_load_n(&g_selftest_busy_entered, __ATOMIC_ACQUIRE);
+}
+void smp_trigger_selftest_panic(uint32_t target_cpu, uint64_t busy_mask) {
+    __atomic_store_n(&g_selftest_busy_entered, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_selftest_busy_mask, busy_mask, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_selftest_panic_cpu, target_cpu, __ATOMIC_RELEASE);
+}
+#endif
 
 static inline uint64_t smp_rdmsr(uint32_t msr) {
     uint32_t lo = 0, hi = 0;
@@ -484,6 +500,11 @@ void ap_main_c(CpuLocal *cpu, uint64_t token) {
     idt_load_shared();
 
     /* Mandatory feature parity check against BSP-enabled features. */
+#ifdef DIMON_SELFTEST
+    if (g_selftest_fail_ap_idx > 0 && cpu->cpu_index == (uint32_t)g_selftest_fail_ap_idx) {
+        ap_halt_failed(cpu, "selftest injected parity failure (S0.1)");
+    }
+#endif
     uint32_t max_leaf = 0, b0 = 0, c0 = 0, d0 = 0;
     __asm__ volatile("cpuid" : "=a"(max_leaf), "=b"(b0), "=c"(c0), "=d"(d0) : "a"(0u));
     if (max_leaf < 1u) {
@@ -685,7 +706,11 @@ static int smp_start_ap(CpuLocal *cpu) {
     }
 
     __atomic_store_n(&cpu->state, CPU_FAILED, __ATOMIC_RELEASE);
-    serial_printf("[SMP] AP cpu=%u apic_id=%u timed out or failed bringup (state=%d entered=%d token_left=%llu; marked FAILED).\n",
+    /* S0.1: Park failed, timed-out, or rejected AP back in hardware wait-for-SIPI
+     * via an INIT IPI so a subsequent NMI cannot triple-fault a CPU with no valid IDT. */
+    (void)apic_send_init_ipi(cpu->apic_id);
+    apic_delay_us(200u);
+    serial_printf("[SMP] AP cpu=%u apic_id=%u timed out or failed bringup (state=%d entered=%d token_left=%llu; parked via INIT, marked FAILED).\n",
                   (unsigned)cpu->cpu_index, (unsigned)cpu->apic_id,
                   (int)final_state, (int)final_entered, (unsigned long long)token_left);
     return -1;
@@ -804,11 +829,62 @@ uint32_t smp_failed_count(void) {
     return failed;
 }
 
+uint64_t smp_online_mask(void) {
+    uint32_t n = cpu_count_total();
+    if (n > SMP_MAX_CPUS) n = SMP_MAX_CPUS;
+    uint64_t mask = 0ULL;
+    for (uint32_t i = 0; i < n; i++) {
+        if (__atomic_load_n(&g_cpus[i].state, __ATOMIC_ACQUIRE) == CPU_ONLINE) {
+            mask |= (1ULL << i);
+        }
+    }
+    return mask;
+}
+
+int smp_send_ipi_mask(uint64_t cpu_mask, uint8_t vector) {
+    uint32_t n = cpu_count_total();
+    if (n > SMP_MAX_CPUS) n = SMP_MAX_CPUS;
+    CpuLocal *self = this_cpu();
+    uint32_t self_idx = (self && self->self == self) ? self->cpu_index : 0xFFFFFFFFu;
+    int rc = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if ((cpu_mask & (1ULL << i)) == 0ULL) continue;
+        if (i == self_idx) continue;
+        if (__atomic_load_n(&g_cpus[i].state, __ATOMIC_ACQUIRE) != CPU_ONLINE) continue;
+        if (apic_send_ipi(g_cpus[i].apic_id, vector) != 0) {
+            rc = -1;
+        }
+    }
+    return rc;
+}
+
+int smp_send_ipi_online_others(uint8_t vector) {
+    return smp_send_ipi_mask(smp_online_mask(), vector);
+}
+
+int smp_send_nmi_mask(uint64_t cpu_mask) {
+    uint32_t n = cpu_count_total();
+    if (n > SMP_MAX_CPUS) n = SMP_MAX_CPUS;
+    CpuLocal *self = this_cpu();
+    uint32_t self_idx = (self && self->self == self) ? self->cpu_index : 0xFFFFFFFFu;
+    int rc = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if ((cpu_mask & (1ULL << i)) == 0ULL) continue;
+        if (i == self_idx) continue;
+        if (__atomic_load_n(&g_cpus[i].state, __ATOMIC_ACQUIRE) != CPU_ONLINE) continue;
+        if (apic_send_nmi_ipi(g_cpus[i].apic_id) != 0) {
+            rc = -1;
+        }
+    }
+    return rc;
+}
+
 void smp_set_ipi_pong_enabled(int enabled) {
     __atomic_store_n(&g_ipi_pong_en, enabled ? 1 : 0, __ATOMIC_RELEASE);
 }
 
 void ipi_ping_c_handler(void) {
+    irq_enter();
     CpuLocal *cpu = this_cpu();
     int reply_to_bsp = 0;
     if (cpu && cpu->self == cpu) {
@@ -819,27 +895,50 @@ void ipi_ping_c_handler(void) {
     }
     /* Clear ISR while IF=0 (interrupt gate), then reply to BSP if requested. */
     lapic_eoi();
+#ifdef DIMON_SELFTEST
+    if (cpu && cpu->self == cpu && !cpu->is_bsp) {
+        uint32_t ptarget = __atomic_load_n(&g_selftest_panic_cpu, __ATOMIC_ACQUIRE);
+        if (ptarget != 0u && cpu->cpu_index == ptarget) {
+            kernel_panic("selftest panic_smp triggered on AP cpu=%u apic_id=%u",
+                         (unsigned)cpu->cpu_index, (unsigned)cpu->apic_id);
+        }
+        uint64_t bmask = __atomic_load_n(&g_selftest_busy_mask, __ATOMIC_ACQUIRE);
+        if ((bmask & (1ULL << cpu->cpu_index)) != 0ULL) {
+            __atomic_add_fetch(&g_selftest_busy_entered, 1u, __ATOMIC_RELEASE);
+            for (uint64_t k = 0; ; k++) {
+                __atomic_store_n(&cpu->idle_halts, k, __ATOMIC_RELAXED);
+                __asm__ volatile("pause" : : : "memory");
+            }
+        }
+    }
+#endif
     if (reply_to_bsp) {
         (void)apic_send_ipi(g_bsp_apic_id, APIC_VEC_IPI_PING);
     }
+    irq_exit();
 }
 
 void ipi_tlb_c_handler(void) {
-    /* Reserved for Milestone 1E-3 TLB shootdown: count and EOI only in 1E-2. */
+    irq_enter();
     CpuLocal *cpu = this_cpu();
     if (cpu && cpu->self == cpu) {
         __atomic_add_fetch(&cpu->ipi_tlb_count, 1ULL, __ATOMIC_RELEASE);
     }
+    /* Service any pending cross-CPU TLB shootdown request before EOI. */
+    vmm_tlb_poll_local();
     lapic_eoi();
+    irq_exit();
 }
 
 void ipi_resched_c_handler(void) {
-    /* Reserved for Milestone 1E-3 SMP reschedule: count and EOI only in 1E-2. */
+    irq_enter();
+    /* Reserved for Milestone 1E-3 SMP reschedule: count and EOI only in 1E-3a. */
     CpuLocal *cpu = this_cpu();
     if (cpu && cpu->self == cpu) {
         __atomic_add_fetch(&cpu->ipi_resched_count, 1ULL, __ATOMIC_RELEASE);
     }
     lapic_eoi();
+    irq_exit();
 }
 
 #ifdef DIMON_SELFTEST
@@ -868,6 +967,10 @@ int smp_test_unresponsive_ap(uint32_t fake_apic_id, uint64_t *out_elapsed_us) {
 
     __atomic_store_n(&g_tramp_data->attempt_token, 0ULL, __ATOMIC_RELEASE);
     __asm__ volatile("mfence" : : : "memory");
+    if (rc != 0) {
+        (void)apic_send_init_ipi(fake_apic_id);
+        apic_delay_us(200u);
+    }
 
     if (out_elapsed_us) *out_elapsed_us = 10000ULL + (uint64_t)SMP_AP_TIMEOUT_US;
     if (rc == 0) {

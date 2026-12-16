@@ -26,7 +26,7 @@ dimon-mkiso: mkiso.c dimonfs.c dimonfs.h dimon64.h
 	$(CC) $(CFLAGS) -o dimon-mkiso mkiso.c dimonfs.c
 
 # ---- Native kernel ----
-kernel_runtime_baremetal.o: kernel_runtime.c kernel_runtime.h dimon64.h dimonfs.h font8x16.h
+kernel_runtime_baremetal.o: kernel_runtime.c kernel_runtime.h dimon64.h dimonfs.h font8x16.h lock.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ kernel_runtime.c
 
 desktop_baremetal.o: desktop.c desktop.h kernel_runtime.h dimon64.h dimonfs.h napp.h arch/x86/mm.h
@@ -38,7 +38,7 @@ dimonfs_baremetal.o: dimonfs.c dimonfs.h dimon64.h
 arch/x86/ata.o: arch/x86/ata.c arch/x86/ata.h arch/x86/io.h dimon64.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/ata.c
 
-arch/x86/mm.o: arch/x86/mm.c arch/x86/mm.h arch/x86/io.h arch/x86/spinlock.h
+arch/x86/mm.o: arch/x86/mm.c arch/x86/mm.h arch/x86/io.h arch/x86/spinlock.h lock.h arch/x86/percpu.h arch/x86/apic.h arch/x86/smp.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/mm.c
 
 arch/x86/elf.o: arch/x86/elf.c arch/x86/elf.h arch/x86/mm.h arch/x86/syscall.h dimon64.h
@@ -56,19 +56,22 @@ arch/x86/apic.o: arch/x86/apic.c arch/x86/apic.h arch/x86/acpi.h arch/x86/mm.h a
 arch/x86/ap_trampoline.o: arch/x86/ap_trampoline.S
 	$(BM_CC) -c -o $@ arch/x86/ap_trampoline.S
 
-arch/x86/smp.o: arch/x86/smp.c arch/x86/smp.h arch/x86/percpu.h arch/x86/apic.h arch/x86/acpi.h arch/x86/mm.h arch/x86/io.h arch/x86/fpu.h
+arch/x86/smp.o: arch/x86/smp.c arch/x86/smp.h arch/x86/percpu.h arch/x86/apic.h arch/x86/acpi.h arch/x86/mm.h arch/x86/io.h arch/x86/fpu.h lock.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/smp.c
 
-arch/x86/kernel.o: arch/x86/kernel.c arch/x86/io.h arch/x86/ata.h arch/x86/mm.h arch/x86/syscall.h arch/x86/elf.h arch/x86/fpu.h arch/x86/acpi.h arch/x86/apic.h arch/x86/spinlock.h arch/x86/percpu.h arch/x86/smp.h dimon64.h dimonfs.h desktop.h kernel_runtime.h
+arch/x86/lock.o: arch/x86/lock.c lock.h arch/x86/io.h arch/x86/percpu.h arch/x86/apic.h
+	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/lock.c
+
+arch/x86/kernel.o: arch/x86/kernel.c arch/x86/io.h arch/x86/ata.h arch/x86/mm.h arch/x86/syscall.h arch/x86/elf.h arch/x86/fpu.h arch/x86/acpi.h arch/x86/apic.h arch/x86/spinlock.h lock.h arch/x86/percpu.h arch/x86/smp.h dimon64.h dimonfs.h desktop.h kernel_runtime.h
 	$(BM_CC) $(BM_CFLAGS) -c -o $@ arch/x86/kernel.c
 
 arch/x86/boot.o: arch/x86/boot.S dimon-disk.img
 	$(BM_CC) -DDISK_IMAGE_PATH='"dimon-disk.img"' -c -o arch/x86/boot.o arch/x86/boot.S
 
-dimon-kernel.elf: arch/x86/boot.o arch/x86/ap_trampoline.o arch/x86/kernel.o arch/x86/ata.o arch/x86/mm.o arch/x86/elf.o arch/x86/fpu.o arch/x86/acpi.o arch/x86/apic.o arch/x86/smp.o \
+dimon-kernel.elf: arch/x86/boot.o arch/x86/ap_trampoline.o arch/x86/kernel.o arch/x86/ata.o arch/x86/mm.o arch/x86/elf.o arch/x86/fpu.o arch/x86/acpi.o arch/x86/apic.o arch/x86/smp.o arch/x86/lock.o \
                   desktop_baremetal.o kernel_runtime_baremetal.o dimonfs_baremetal.o arch/x86/linker.ld
 	$(BM_LD) -T arch/x86/linker.ld -nostdlib -o dimon-kernel.elf \
-	  arch/x86/boot.o arch/x86/ap_trampoline.o arch/x86/kernel.o arch/x86/ata.o arch/x86/mm.o arch/x86/elf.o arch/x86/fpu.o arch/x86/acpi.o arch/x86/apic.o arch/x86/smp.o \
+	  arch/x86/boot.o arch/x86/ap_trampoline.o arch/x86/kernel.o arch/x86/ata.o arch/x86/mm.o arch/x86/elf.o arch/x86/fpu.o arch/x86/acpi.o arch/x86/apic.o arch/x86/smp.o arch/x86/lock.o \
 	  desktop_baremetal.o kernel_runtime_baremetal.o dimonfs_baremetal.o
 
 # ---- Raw FAT16 disk image with native 64-bit PIC Snake app (not an ISO) ----
@@ -321,13 +324,13 @@ $(REG_BUILD)/boot.o: arch/x86/boot.S $(REG_DISK) | $(REG_BUILD)
 $(REG_BUILD)/ap_trampoline.o: arch/x86/ap_trampoline.S | $(REG_BUILD)
 	$(BM_CC) -DDIMON_SELFTEST -c -o $@ arch/x86/ap_trampoline.S
 
-$(REG_BUILD)/kernel.o: arch/x86/kernel.c arch/x86/mm.h arch/x86/syscall.h arch/x86/elf.h arch/x86/fpu.h arch/x86/acpi.h arch/x86/apic.h arch/x86/spinlock.h arch/x86/percpu.h arch/x86/smp.h | $(REG_BUILD)
+$(REG_BUILD)/kernel.o: arch/x86/kernel.c arch/x86/mm.h arch/x86/syscall.h arch/x86/elf.h arch/x86/fpu.h arch/x86/acpi.h arch/x86/apic.h arch/x86/spinlock.h lock.h arch/x86/percpu.h arch/x86/smp.h | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ arch/x86/kernel.c
 
 $(REG_BUILD)/ata.o: arch/x86/ata.c arch/x86/ata.h | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ arch/x86/ata.c
 
-$(REG_BUILD)/mm.o: arch/x86/mm.c arch/x86/mm.h arch/x86/spinlock.h | $(REG_BUILD)
+$(REG_BUILD)/mm.o: arch/x86/mm.c arch/x86/mm.h arch/x86/spinlock.h lock.h arch/x86/percpu.h arch/x86/apic.h arch/x86/smp.h | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ arch/x86/mm.c
 
 $(REG_BUILD)/elf.o: arch/x86/elf.c arch/x86/elf.h arch/x86/mm.h arch/x86/syscall.h | $(REG_BUILD)
@@ -342,22 +345,25 @@ $(REG_BUILD)/acpi.o: arch/x86/acpi.c arch/x86/acpi.h arch/x86/mm.h | $(REG_BUILD
 $(REG_BUILD)/apic.o: arch/x86/apic.c arch/x86/apic.h arch/x86/acpi.h arch/x86/mm.h arch/x86/io.h | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ arch/x86/apic.c
 
-$(REG_BUILD)/smp.o: arch/x86/smp.c arch/x86/smp.h arch/x86/percpu.h arch/x86/apic.h arch/x86/acpi.h arch/x86/mm.h arch/x86/io.h arch/x86/fpu.h | $(REG_BUILD)
+$(REG_BUILD)/smp.o: arch/x86/smp.c arch/x86/smp.h arch/x86/percpu.h arch/x86/apic.h arch/x86/acpi.h arch/x86/mm.h arch/x86/io.h arch/x86/fpu.h lock.h | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ arch/x86/smp.c
+
+$(REG_BUILD)/lock.o: arch/x86/lock.c lock.h arch/x86/io.h arch/x86/percpu.h arch/x86/apic.h | $(REG_BUILD)
+	$(BM_CC) $(REG_CFLAGS) -c -o $@ arch/x86/lock.c
 
 $(REG_BUILD)/desktop.o: desktop.c | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ desktop.c
 
-$(REG_BUILD)/kernel_runtime.o: kernel_runtime.c | $(REG_BUILD)
+$(REG_BUILD)/kernel_runtime.o: kernel_runtime.c lock.h | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ kernel_runtime.c
 
 $(REG_BUILD)/dimonfs.o: dimonfs.c | $(REG_BUILD)
 	$(BM_CC) $(REG_CFLAGS) -c -o $@ dimonfs.c
 
-$(REG_KERNEL): $(REG_BUILD)/boot.o $(REG_BUILD)/ap_trampoline.o $(REG_BUILD)/kernel.o $(REG_BUILD)/ata.o $(REG_BUILD)/mm.o $(REG_BUILD)/elf.o $(REG_BUILD)/fpu.o $(REG_BUILD)/acpi.o $(REG_BUILD)/apic.o $(REG_BUILD)/smp.o \
+$(REG_KERNEL): $(REG_BUILD)/boot.o $(REG_BUILD)/ap_trampoline.o $(REG_BUILD)/kernel.o $(REG_BUILD)/ata.o $(REG_BUILD)/mm.o $(REG_BUILD)/elf.o $(REG_BUILD)/fpu.o $(REG_BUILD)/acpi.o $(REG_BUILD)/apic.o $(REG_BUILD)/smp.o $(REG_BUILD)/lock.o \
                $(REG_BUILD)/desktop.o $(REG_BUILD)/kernel_runtime.o $(REG_BUILD)/dimonfs.o arch/x86/linker.ld
 	$(BM_LD) -T arch/x86/linker.ld -nostdlib -o $@ \
-	  $(REG_BUILD)/boot.o $(REG_BUILD)/ap_trampoline.o $(REG_BUILD)/kernel.o $(REG_BUILD)/ata.o $(REG_BUILD)/mm.o $(REG_BUILD)/elf.o $(REG_BUILD)/fpu.o $(REG_BUILD)/acpi.o $(REG_BUILD)/apic.o $(REG_BUILD)/smp.o \
+	  $(REG_BUILD)/boot.o $(REG_BUILD)/ap_trampoline.o $(REG_BUILD)/kernel.o $(REG_BUILD)/ata.o $(REG_BUILD)/mm.o $(REG_BUILD)/elf.o $(REG_BUILD)/fpu.o $(REG_BUILD)/acpi.o $(REG_BUILD)/apic.o $(REG_BUILD)/smp.o $(REG_BUILD)/lock.o \
 	  $(REG_BUILD)/desktop.o $(REG_BUILD)/kernel_runtime.o $(REG_BUILD)/dimonfs.o
 
 $(REG_ISO): $(REG_KERNEL) arch/x86/grub.cfg
@@ -366,7 +372,9 @@ $(REG_ISO): $(REG_KERNEL) arch/x86/grub.cfg
 	cp arch/x86/grub.cfg $(REG_BUILD)/iso/boot/grub/grub.cfg
 	grub-mkrescue -o $@ $(REG_BUILD)/iso > $(REG_BUILD)/grub.log 2>&1
 
-regression-artifacts: $(REG_DISK) $(REG_ISO)
+# S0.4: Ensure release kernel ELF (and disk/mkiso prerequisites) are always built
+# when running `make regression` or `make regression-*` on a fresh clone.
+regression-artifacts: $(REG_DISK) $(REG_ISO) dimon-kernel.elf dimon-disk.img
 
 regression-qemu: regression-artifacts
 	python3 tests/qemu_regression.py --build-dir $(REG_BUILD)

@@ -52,18 +52,21 @@ const char *apic_timer_calib_source(void);
 int      apic_validate_ioapic_ranges(const uint32_t *gsi_bases, const uint32_t *pins, uint32_t count);
 int      apic_validate_ioapic_dest(uint32_t dest_apic_id);
 
-/* Calibrated busy-wait delay using HPET (preferred) or PIT-calibrated TSC (no raw loops). */
+/* Calibrated busy-wait delay and lock-free monotonic elapsed time (HPET or TSC). */
 void     apic_delay_us(uint64_t us);
+uint64_t apic_time_stamp(void);
+uint64_t apic_elapsed_us(uint64_t start_ts);
 
 /* Initialize an Application Processor's Local APIC (matching BSP xAPIC/x2APIC mode,
  * SVR enabled, TPR=0, timer/error/perf/thermal/LINT0 masked, LINT1 NMI per MADT). */
 int      apic_init_ap(const AcpiInfo *acpi, uint32_t acpi_uid, uint32_t *out_apic_id);
 
-/* Intel MP INIT-SIPI-SIPI and Fixed IPI delivery (xAPIC MMIO and x2APIC MSR). */
+/* Intel MP INIT-SIPI-SIPI, Fixed IPI, and directed NMI IPI delivery (xAPIC & x2APIC).
+ * Broadcast shorthands (All Excluding Self) are intentionally never used (S0.2). */
 int      apic_send_init_ipi(uint32_t apic_id);
 int      apic_send_sipi(uint32_t apic_id, uint8_t vector);
 int      apic_send_ipi(uint32_t apic_id, uint8_t vector);
-int      apic_send_ipi_all_but_self(uint8_t vector);
+int      apic_send_nmi_ipi(uint32_t apic_id);
 
 #ifdef DIMON_SELFTEST
 #define APIC_FAULT_NONE       0

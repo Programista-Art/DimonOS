@@ -136,7 +136,7 @@ typedef struct {
     ElfLoadSeg segs[ELF_MAX_LOAD_SEGS];
 } ElfLoadPlan;
 
-volatile uint64_t g_elf_loads_with_if_enabled = 0;
+uint64_t g_elf_loads_with_if_enabled = 0;
 
 static uint64_t elf64_choose_pie_bias(void) {
     /* 28 bits of page-aligned PIE ASLR entropy in [4 GiB, 1028 GiB). */

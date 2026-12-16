@@ -63,6 +63,11 @@ SMP_NMI_RE = re.compile(
     r"all_gs_ok=1 post_ipi=OK leak=0 free_restored=(\d+)"
 )
 
+SMP_1E3A_RE = re.compile(
+    r"\[TEST\] smp_1e3a PASS: online=(\d+) lockdep=5/5 mtx_cont=(\d+) "
+    r"mmio_sd=OK range_global_sd=OK downgrade_vs_upgrade=OK leak=0"
+)
+
 
 def qemu_debug_args(out):
     if os.environ.get("DIMON_QEMU_DEBUG") == "1" or os.environ.get("CI", "").lower() in ("1", "true", "yes"):
@@ -445,11 +450,138 @@ def run_smp_nmi_case(root, kernel_elf, grub_cfg, out):
     print(f"PASS {label} (online={online} min_nmi={min_nmi} total_nmi={total_nmi} all_gs_ok=1 post_ipi=OK leak=0 desktop=OK)")
 
 
+def run_smp_fail_ap_nmi_case(root, kernel_elf, grub_cfg, out):
+    """S0.1: Force AP 1 to fail parity -> parked via INIT -> deliver HMP NMI to all CPUs."""
+    label = "smp_fail_ap_parked_nmi"
+    iso = make_test_iso(kernel_elf, grub_cfg, out / "iso_build", "smp_fail_ap=1 test=smp_nmi")
+    proc, log_f, serial, monitor, qemu_log = launch_qemu(
+        root, iso, out, machine="q35", cpu="qemu64,+smep,+smap", smp="4",
+        ovmf=False, wait_marker="[TEST] smp_nmi_ready online=3",
+    )
+    hmp = HMP(monitor)
+    try:
+        time.sleep(0.15)
+        hmp.cmd("nmi")
+        time.sleep(0.20)
+        hmp.cmd("nmi")
+        wait_for(
+            lambda: "Starting native C desktop" in serial.read_text(errors="replace"),
+            30,
+            f"[{label}] desktop start after NMI with parked failed AP",
+        )
+        verify_desktop_responsive(hmp, out, label)
+    except Exception:
+        hmp.close()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+        log_f.close()
+        raise
+
+    serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
+    assert "selftest injected parity failure (S0.1)" in serial_text, serial_text
+    assert "parked via INIT, marked FAILED" in serial_text, serial_text
+    assert "online=3/4" in serial_text and "failed=1" in serial_text, serial_text
+    m = SMP_NMI_RE.search(serial_text)
+    assert m, f"[{label}] Missing [TEST] smp_nmi PASS marker:\n{serial_text}"
+    online = int(m.group(1))
+    min_nmi = int(m.group(2))
+    total_nmi = int(m.group(3))
+    assert online == 3 and min_nmi >= 1 and total_nmi >= 3, (online, min_nmi, total_nmi)
+    print(f"PASS {label} (failed_ap1_parked_via_INIT=OK online={online}/4 min_nmi={min_nmi} total_nmi={total_nmi} no_triple_fault=OK desktop=OK)")
+
+
+def run_panic_smp_case(root, kernel_elf, grub_cfg, out):
+    """S0.6: Trigger panic on AP 1 while BSP + APs 2..3 spin busy; verify 1 report,
+    all CPUs halted with IF=0, red panic FB drawn, and survival of subsequent NMIs."""
+    label = "panic_smp_q35_4cpu"
+    iso = make_test_iso(kernel_elf, grub_cfg, out / "iso_build", "test=panic_smp")
+    proc, log_f, serial, monitor, qemu_log = launch_qemu(
+        root, iso, out, machine="q35", cpu="qemu64,+smep,+smap", smp="4",
+        ovmf=False, wait_marker="System halted.",
+    )
+    hmp = HMP(monitor)
+    try:
+        time.sleep(0.3)
+        # Deliver additional NMIs after panic stop to verify stopped CPUs survive cleanly.
+        hmp.cmd("nmi")
+        time.sleep(0.1)
+        hmp.cmd("nmi")
+        time.sleep(0.1)
+        regs = hmp.cmd("info registers -a")
+        # Verify panic red framebuffer background (0x7F, 0x1D, 0x1D) was rendered.
+        ppm = hmp.screenshot(out / "panic.ppm")
+        bg_px = pixel(ppm, 10, 10)
+        assert bg_px == (0x7F, 0x1D, 0x1D), f"[{label}] expected red panic FB pixel, got {bg_px}"
+        hmp.cmd("quit")
+    finally:
+        hmp.close()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=3)
+        log_f.close()
+
+    serial_text = serial.read_text(errors="replace")
+    assert serial_text.count("*** KERNEL PANIC") == 1, f"[{label}] expected exactly 1 panic banner:\n{serial_text}"
+    assert serial_text.count("System halted.") == 1, f"[{label}] expected exactly 1 'System halted.':\n{serial_text}"
+    assert "CPU    : index=1 apic_id=1 (stopped 3/3 other online CPUs)" in serial_text, serial_text
+    assert "selftest panic_smp triggered on AP cpu=1 apic_id=1" in serial_text, serial_text
+
+    # Verify all 4 vCPUs are halted with IF=0 in QEMU HMP register dump.
+    cpu_blocks = re.split(r"(?=CPU#\d+)", regs)
+    checked = 0
+    for blk in cpu_blocks:
+        cm = re.match(r"CPU#(\d+)", blk)
+        if not cm:
+            continue
+        checked += 1
+        assert "HLT=1" in blk, f"[{label}] CPU#{cm.group(1)} is NOT halted:\n{blk}"
+        em = re.search(r"[ER]FL=([0-9a-fA-F]+)", blk)
+        assert em, f"[{label}] could not parse RFL/EFL for CPU#{cm.group(1)}:\n{blk}"
+        efl = int(em.group(1), 16)
+        assert (efl & 0x200) == 0, f"[{label}] CPU#{cm.group(1)} still has IF=1 (RFL=0x{efl:X})"
+    assert checked == 4, f"[{label}] expected 4 CPUs in info registers -a, found {checked}:\n{regs}"
+    print(f"PASS {label} (reports=1 stopped=3/3 all_4_cpus_HLT_IF0=OK post_panic_nmi=OK panic_fb=OK)")
+
+
+def run_smp_1e3a_case(root, kernel_elf, grub_cfg, out):
+    """1E-3a: Verify lockdep (rank/recursion/sleep/non-owner), ticket spinlocks + sleeping
+    mutexes, and cross-CPU TLB shootdown (MMIO unmap, large/global range, downgrade vs upgrade)."""
+    label = "smp_1e3a_q35_4cpu"
+    iso = make_test_iso(kernel_elf, grub_cfg, out / "iso_build", "test=smp_1e3a")
+    proc, log_f, serial, monitor, qemu_log = launch_qemu(
+        root, iso, out, machine="q35", cpu="qemu64,+smep,+smap", smp="4", ovmf=False
+    )
+    hmp = HMP(monitor)
+    try:
+        verify_desktop_responsive(hmp, out, label)
+    except Exception:
+        hmp.close()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+        log_f.close()
+        raise
+
+    serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
+    m = SMP_1E3A_RE.search(serial_text)
+    assert m, f"[{label}] Missing [TEST] smp_1e3a PASS marker:\n{serial_text}"
+    online = int(m.group(1))
+    mtx_cont = int(m.group(2))
+    assert online == 4 and mtx_cont > 0, (online, mtx_cont)
+    print(f"PASS {label} (online={online} lockdep=5/5 mtx_cont={mtx_cont} mmio_sd=OK range_global_sd=OK downgrade_vs_upgrade=OK leak=0 desktop=OK)")
+
+
 def run_release_smp_checks(root, grub_cfg, out):
     rel_elf = root / "dimon-kernel.elf"
     assert rel_elf.exists(), f"missing release kernel {rel_elf}"
     nm = subprocess.run(["nm", str(rel_elf)], capture_output=True, text=True, check=True)
-    for forbidden in ("selftest_smp", "selftest_smp_nmi", "smp_test_unresponsive_ap"):
+    for forbidden in ("selftest_smp", "selftest_smp_nmi", "selftest_panic_smp",
+                      "selftest_smp_1e3a", "lockdep_expect_violation",
+                      "smp_test_unresponsive_ap", "smp_set_selftest_fail_ap",
+                      "smp_trigger_selftest_panic"):
         assert forbidden not in nm.stdout, f"release ELF contains selftest symbol {forbidden}"
 
     for label, cmdline, expect_online in [
@@ -540,6 +672,15 @@ def main():
 
     # 5. Multi-CPU paranoid NMI stress while BSP runs Ring 3 user processes.
     run_smp_nmi_case(root, kernel_elf, grub_cfg, out_base / "smp_nmi")
+
+    # 5b. S0.1: Failed AP parity rejection -> parked via INIT -> HMP NMI to all CPUs survives cleanly.
+    run_smp_fail_ap_nmi_case(root, kernel_elf, grub_cfg, out_base / "smp_fail_ap_nmi")
+
+    # 5c. S0.6: SMP-safe panic triggered on AP 1 while BSP + APs 2..3 spin busy.
+    run_panic_smp_case(root, kernel_elf, grub_cfg, out_base / "panic_smp")
+
+    # 5d. 1E-3a: Lockdep, sleeping mutexes, and cross-CPU TLB shootdown (MMIO, range/global, downgrade vs upgrade).
+    run_smp_1e3a_case(root, kernel_elf, grub_cfg, out_base / "smp_1e3a")
 
     # 6. x2APIC SMP (-smp 4 +x2apic) on q35 BIOS and q35 OVMF.
     for ovmf in (False, True):

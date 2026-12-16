@@ -15,6 +15,7 @@
 #ifdef BAREMETAL
 #include "arch/x86/io.h"
 #include "arch/x86/mm.h"
+#include "lock.h"
 void *memset(void *s, int c, size_t n);
 void *memcpy(void *dest, const void *src, size_t n);
 void *memmove(void *dest, const void *src, size_t n);
@@ -369,10 +370,13 @@ static uint8_t   *g_heap_start = NULL;
 static size_t     g_heap_len   = 0;
 static HeapBlock *g_heap_head  = NULL;
 static HeapBlock *g_heap_tail  = NULL;
+#ifdef BAREMETAL
+static SpinLock   g_heap_lock  = SPINLOCK_INIT_RANK(LOCK_RANK_HEAP, "heap");
+#endif
 
 static inline uintptr_t heap_lock(void) {
 #ifdef BAREMETAL
-    return irq_save();
+    return spin_lock_irqsave(&g_heap_lock);
 #else
     return 0;
 #endif
@@ -380,7 +384,7 @@ static inline uintptr_t heap_lock(void) {
 
 static inline void heap_unlock(uintptr_t flags) {
 #ifdef BAREMETAL
-    irq_restore(flags);
+    spin_unlock_irqrestore(&g_heap_lock, flags);
 #else
     (void)flags;
 #endif

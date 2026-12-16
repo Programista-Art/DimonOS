@@ -44,6 +44,12 @@ uint32_t smp_failed_count(void);
 uint64_t smp_trampoline_phys(void);
 uint64_t smp_trampoline_pml4_phys(void);
 
+/* Directed cpumask-based IPI and NMI helpers (S0.2: never broadcast shorthand). */
+uint64_t smp_online_mask(void);
+int      smp_send_ipi_mask(uint64_t cpu_mask, uint8_t vector);
+int      smp_send_ipi_online_others(uint8_t vector);
+int      smp_send_nmi_mask(uint64_t cpu_mask);
+
 /* Enable/disable automatic pong reply to BSP when APs receive APIC_VEC_IPI_PING. */
 void smp_set_ipi_pong_enabled(int enabled);
 
@@ -56,6 +62,12 @@ void ipi_resched_c_handler(void);
 /* Selftest hook: run the real INIT-SIPI-SIPI timeout path targeting a non-existent
  * APIC ID and return the resulting CpuState (expected: CPU_FAILED) without hanging. */
 int smp_test_unresponsive_ap(uint32_t fake_apic_id, uint64_t *out_elapsed_us);
+/* S0.1 selftest hook: force the given AP cpu_index to fail parity check so BSP
+ * parks it back into wait-for-SIPI via INIT. */
+void smp_set_selftest_fail_ap(int cpu_idx);
+/* S0.6 selftest hook: trigger kernel_panic() on target_cpu while busy_mask APs spin. */
+void smp_trigger_selftest_panic(uint32_t target_cpu, uint64_t busy_mask);
+uint32_t smp_selftest_busy_entered(void);
 #endif
 
 #endif /* DIMON_ARCH_X86_SMP_H */
