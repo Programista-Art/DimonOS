@@ -166,7 +166,7 @@ def verify_kernel_general_regs_only(root, build):
     print(f"PASS host FPU hygiene ({kelf.name} has 0 FP/SIMD insns outside fpu_*; 5 FPU user ELFs valid)")
 
 
-def run_fpu_profile(root, iso, out_root, name, cpu_arg, expect_mode, expect_avx, expect_size, expect_rdseed=False):
+def run_fpu_profile(root, iso, out_root, name, cpu_arg, expect_mode, expect_avx, expect_size, expect_rdseed=False, smp=1):
     out = out_root / name
     out.mkdir(parents=True, exist_ok=True)
     serial = out / "serial.log"
@@ -177,7 +177,7 @@ def run_fpu_profile(root, iso, out_root, name, cpu_arg, expect_mode, expect_avx,
             p.unlink()
 
     cmd = [
-        "qemu-system-x86_64", "-accel", "tcg", "-cpu", cpu_arg,
+        "qemu-system-x86_64", "-accel", "tcg", "-cpu", cpu_arg, "-smp", str(smp),
         "-cdrom", str(iso), "-boot", "d", "-m", "256M",
         "-vga", "std", "-display", "none",
         "-serial", f"file:{serial}",
@@ -292,12 +292,21 @@ def run_fpu_profile(root, iso, out_root, name, cpu_arg, expect_mode, expect_avx,
         and bool(re.search(r"\[USER\] Process pid=\d+ \(CXM\.ELF\) killed by exception 13 \(General Protection Fault \(#GP\)\)", text))
     )
     assert xm_native or xm_tcg_gp, f"[{name}] CXM.ELF neither raised #XM nor triggered TCG SSE #GP:\n{text}"
+    fpu_pass_m = re.search(
+        r"\[TEST\] fpu PASS: mode=\S+ avx=\S+ save_size=\d+ validate=OK concurrent=OK clean=OK fp_crash=OK leak=0 free_restored=\d+ user_cpus_used=(\d+)",
+        text,
+    )
+    assert fpu_pass_m, f"[{name}] missing fpu PASS user_cpus_used marker:\n{text}"
+    cpus_used = int(fpu_pass_m.group(1))
+    if smp > 1:
+        assert cpus_used >= 2, f"[{name}] expected user FPU processes on >=2 CPUs under -smp {smp}, got {cpus_used}:\n{text}"
+
     assert "Shutdown requested; final frame flushed." in text, text
 
     m_fpu = re.search(r"\[FPU\] (Mode=[^\r\n]+)", text)
     fpu_desc = m_fpu.group(1) if m_fpu else "OK"
     xm_label = "#XM(19)" if xm_native else "#XM-divss+SSE-movaps-#GP(13)"
-    print(f"PASS fpu {name} (-cpu {cpu_arg}: {fpu_desc}; validate+concurrent+clean+#MF(16)+{xm_label}+0 leaks)")
+    print(f"PASS fpu {name} (-smp {smp} -cpu {cpu_arg}: user_cpus_used={cpus_used}, {fpu_desc}; validate+concurrent+clean+#MF(16)+{xm_label}+0 leaks)")
 
 
 def main():
@@ -317,10 +326,12 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     iso = make_test_iso(kernel_elf, grub_cfg, out, "test=fpu")
 
-    run_fpu_profile(root, iso, out, "qemu64_baseline", "qemu64,+smep,+smap", None, None, None)
-    run_fpu_profile(root, iso, out, "xsave_noavx", "Haswell,+smap,-avx,-avx2,-fma,-f16c", "XSAVE", False, 576)
-    run_fpu_profile(root, iso, out, "broadwell_avx", "Broadwell", "XSAVE", True, 832, expect_rdseed=True)
-    run_fpu_profile(root, iso, out, "fxsave_fallback", "qemu64,+smep,+smap,-xsave", "FXSAVE", False, 512)
+    run_fpu_profile(root, iso, out, "qemu64_baseline", "qemu64,+smep,+smap", None, None, None, smp=1)
+    run_fpu_profile(root, iso, out, "xsave_noavx", "Haswell,+smap,-avx,-avx2,-fma,-f16c", "XSAVE", False, 576, smp=1)
+    run_fpu_profile(root, iso, out, "broadwell_avx", "Broadwell", "XSAVE", True, 832, expect_rdseed=True, smp=1)
+    run_fpu_profile(root, iso, out, "fxsave_fallback", "qemu64,+smep,+smap,-xsave", "FXSAVE", False, 512, smp=1)
+    run_fpu_profile(root, iso, out, "broadwell_avx_smp4", "Broadwell", "XSAVE", True, 832, expect_rdseed=True, smp=4)
+    run_fpu_profile(root, iso, out, "fxsave_fallback_smp4", "qemu64,+smep,+smap,-xsave", "FXSAVE", False, 512, smp=4)
 
     print(f"QEMU Phase 1D FPU/SSE/AVX regressions: PASS ({out})")
     return 0

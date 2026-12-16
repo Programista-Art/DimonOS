@@ -121,7 +121,7 @@ def make_test_iso(kernel_elf, grub_cfg_src, out_dir, cmdline):
     return iso_path
 
 
-def verify_usermode_log(text, label):
+def verify_usermode_log(text, label, smp=1):
     assert "KERNEL PANIC" not in text, text
     assert "[TEST] usermode FAIL" not in text, text
     assert "[USER] syscall_neg FAIL" not in text, text
@@ -137,6 +137,16 @@ def verify_usermode_log(text, label):
     assert "[USER] syscall_neg PASS (30/30)" in text, text
 
     # Batch 3 & 4: every crasher killed with expected exception vector while healthy survivors exit code=0.
+    kill_queued_pat = (
+        r"\[USER\] Deferred kill queued for pid=\d+ \(KILLVIC\.ELF, in_syscall=1\)"
+        if smp == 1
+        else r"\[USER\] Deferred kill queued for pid=\d+ \(KILLVIC\.ELF, in_syscall=[01]\)"
+    )
+    kill_term_pat = (
+        r"\[USER\] Process pid=\d+ \(KILLVIC\.ELF\) terminated on syscall exit \(deferred kill, code=-9\)"
+        if smp == 1
+        else r"\[USER\] Process pid=\d+ \(KILLVIC\.ELF\) terminated on (?:syscall exit|interrupt return) \(deferred kill, code=-9\)"
+    )
     expected_kills = [
         r"\[USER\] Process pid=\d+ \(CNULL\.ELF\) killed by exception 14 \(Page Fault \(#PF\)\).*CR2=0x0",
         r"\[USER\] Process pid=\d+ \(CCODEWR\.ELF\) killed by exception 14 \(Page Fault \(#PF\)\).*Err=0x7",
@@ -147,8 +157,8 @@ def verify_usermode_log(text, label):
         r"\[USER\] Process pid=\d+ \(crash_noncanon\) killed(: non-canonical syscall return RIP \(CVE-2012-0217 iretq #GP\)| by exception (13|14) .*RIP=0x800000000000)",
         r"\[USER\] mem_hog PASS \(limited cleanly, unmap accounted\)",
         r"\[USER\] Process pid=\d+ \(MEMHOG\.ELF\) exited \(code=0\)",
-        r"\[USER\] Deferred kill queued for pid=\d+ \(KILLVIC\.ELF, in_syscall=1\)",
-        r"\[USER\] Process pid=\d+ \(KILLVIC\.ELF\) terminated on syscall exit \(deferred kill, code=-9\)",
+        kill_queued_pat,
+        kill_term_pat,
         r"\[USER\] Process pid=\d+ \(CTF\.ELF\) killed by exception 1 \(Debug \(#DB\)\)",
         # QEMU >= 9 / KVM / real CPUs deliver #DB (1) for icebp (0xF1); QEMU 8.2 TCG raises #UD (6).
         r"\[USER\] Process pid=\d+ \(CICEBP\.ELF\) killed by exception (1 \(Debug \(#DB\)\)|6 \(Invalid Opcode \(#UD\)\))",
@@ -167,11 +177,16 @@ def verify_usermode_log(text, label):
     assert len(wb_exits) >= 2, f"[{label}] expected >=2 WORKERB.ELF clean exits, got {len(wb_exits)}:\n{text}"
 
     # Exact zero physical frame leak + verified CVE-2012-0217 iretq fallback path.
-    assert "[TEST] usermode PASS: leak=0 iretq_fallback=1" in text, text
+    m = re.search(r"\[TEST\] usermode PASS: leak=0 iretq_fallback=1 free_restored=\d+ user_cpus_used=(\d+)", text)
+    assert m, f"[{label}] missing usermode PASS marker:\n{text}"
+    cpus_used = int(m.group(1))
+    if smp > 1:
+        assert cpus_used >= 2, f"[{label}] expected user processes on >=2 CPUs under -smp {smp}, got {cpus_used}:\n{text}"
     assert "Shutdown requested; final frame flushed." in text, text
+    return cpus_used
 
 
-def run_usermode_suite(root, kernel_elf, grub_cfg, base_out, name, cpu_arg, expect_smep_smap):
+def run_usermode_suite(root, kernel_elf, grub_cfg, base_out, name, cpu_arg, expect_smep_smap, smp=1):
     out = base_out / name
     out.mkdir(parents=True, exist_ok=True)
     iso = make_test_iso(kernel_elf, grub_cfg, out, "test=usermode")
@@ -183,7 +198,7 @@ def run_usermode_suite(root, kernel_elf, grub_cfg, base_out, name, cpu_arg, expe
             p.unlink()
 
     cmd = [
-        "qemu-system-x86_64", "-accel", "tcg", "-cpu", cpu_arg,
+        "qemu-system-x86_64", "-accel", "tcg", "-cpu", cpu_arg, "-smp", str(smp),
         "-cdrom", str(iso), "-boot", "d", "-m", "256M",
         "-vga", "std", "-display", "none",
         "-serial", f"file:{serial}",
@@ -259,8 +274,8 @@ def run_usermode_suite(root, kernel_elf, grub_cfg, base_out, name, cpu_arg, expe
         assert "[WARN] CPU lacks SMAP" in text and "patched" in text and "NOPs" in text, text
         assert "[DimonOS] CPU protections: SMEP=OFF SMAP=OFF" in text, text
 
-    verify_usermode_log(text, name)
-    print(f"PASS usermode {name} (-cpu {cpu_arg}: concurrent, 30 neg syscalls, 11 crashers, mem_hog cap, deferred kill, 0 leaks)")
+    cpus_used = verify_usermode_log(text, name, smp=smp)
+    print(f"PASS usermode {name} (-smp {smp} -cpu {cpu_arg}: user_cpus_used={cpus_used}, concurrent, 30 neg syscalls, 11 crashers, mem_hog cap, deferred kill, 0 leaks)")
 
 
 def run_strict_smep_test(root, kernel_elf, grub_cfg, base_out):
@@ -495,7 +510,8 @@ def main():
     out = build / "usermode"
     out.mkdir(parents=True, exist_ok=True)
 
-    run_usermode_suite(root, kernel_elf, grub_cfg, out, "smep_smap_on", "qemu64,+smep,+smap", True)
+    run_usermode_suite(root, kernel_elf, grub_cfg, out, "smep_smap_on", "qemu64,+smep,+smap", True, smp=1)
+    run_usermode_suite(root, kernel_elf, grub_cfg, out, "smep_smap_on_smp4", "qemu64,+smep,+smap", True, smp=4)
     run_nmi_test(root, kernel_elf, grub_cfg, out)
     run_kernel_protection_panic(
         root, kernel_elf, grub_cfg, out, "smep_violation", "test=smep",
