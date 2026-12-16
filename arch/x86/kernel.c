@@ -6804,6 +6804,788 @@ static void selftest_smp_1e3a(void) {
     serial_printf("[TEST] smp_1e3a PASS: online=%u lockdep=5/5 mtx_cont=%llu mmio_sd=OK range_global_sd=OK downgrade_vs_upgrade=OK leak=0\n",
                   (unsigned)online, (unsigned long long)mtx_cont_delta);
 }
+
+/* ============================================================================
+ * Milestone 1E-3b Comprehensive SMP Torture Selftests (Items I.1, I.2, I.4-I.6)
+ * Strictly #ifdef DIMON_SELFTEST — zero symbols compiled into release ELF.
+ * ============================================================================ */
+
+static void selftest_wait_pids_free(const int *pids, int count, uint32_t timeout_ms, const char *tag) {
+    uint32_t t0 = kernel_get_ticks_ms();
+    for (;;) {
+        reap_zombies_locked();
+        int alive = 0;
+        for (int i = 0; i < count; i++) {
+            int p = pids[i];
+            if (p > 0 && p < MAX_THREADS &&
+                atomic_load_acquire(&g_threads[p].state) != TH_FREE) {
+                alive++;
+            }
+        }
+        if (alive == 0) return;
+        if (kernel_get_ticks_ms() - t0 > timeout_ms) {
+            selftest_fail(tag, "timeout waiting for worker threads to exit and reap");
+        }
+        selftest_pause_yield();
+    }
+}
+
+/* --- I.1: Lock torture across every online CPU (SpinLock, irqsave, Mutex + rank check) --- */
+static SpinLock g_lt_spin    = SPINLOCK_INIT_RANK(LOCK_RANK_TEST_SPIN1, "lt_spin");
+static SpinLock g_lt_irqspin = SPINLOCK_INIT_RANK(LOCK_RANK_TEST_SPIN2, "lt_irqspin");
+static Mutex    g_lt_mtx     = MUTEX_INIT_RANK(LOCK_RANK_TEST_MUTEX, "lt_mtx");
+static uint64_t g_lt_spin_cnt    = 0ULL;
+static uint64_t g_lt_irqspin_cnt = 0ULL;
+static uint64_t g_lt_mtx_cnt     = 0ULL;
+static uint32_t g_lt_spin_iters  = 1500u;
+static uint32_t g_lt_mtx_iters   = 300u;
+static int      g_lt_start_go    = 0;
+static int      g_lt_ready_cnt   = 0;
+static int      g_lt_done_cnt    = 0;
+static uint64_t g_lt_cpus_seen   = 0ULL;
+
+static void selftest_smp_locks_worker(void) {
+    atomic_fetch_add_acq_rel(&g_lt_ready_cnt, 1);
+    while (!atomic_load_acquire(&g_lt_start_go)) {
+        cpu_relax();
+    }
+    CpuLocal *c = this_cpu();
+    if (c && c->self == c) {
+        atomic_or_acq_rel(&g_lt_cpus_seen, 1ULL << c->cpu_index);
+    }
+
+    for (uint32_t i = 0; i < g_lt_spin_iters; i++) {
+        spin_lock(&g_lt_spin);
+        g_lt_spin_cnt++;
+        for (int k = 0; k < 24; k++) cpu_relax();
+        spin_unlock(&g_lt_spin);
+
+        uintptr_t fl = spin_lock_irqsave(&g_lt_irqspin);
+        g_lt_irqspin_cnt++;
+        for (int k = 0; k < 24; k++) cpu_relax();
+        spin_unlock_irqrestore(&g_lt_irqspin, fl);
+    }
+    for (uint32_t i = 0; i < g_lt_mtx_iters; i++) {
+        mutex_lock(&g_lt_mtx);
+        g_lt_mtx_cnt++;
+        for (int k = 0; k < 64; k++) cpu_relax();
+        if ((i & 15u) == 0u) thread_yield();
+        mutex_unlock(&g_lt_mtx);
+    }
+    atomic_fetch_add_acq_rel(&g_lt_done_cnt, 1);
+}
+
+static void selftest_smp_locks(void) {
+    uint64_t free_before = pmm_free_frames();
+    uint32_t total  = cpu_count_total();
+    uint32_t online = cpu_count_online();
+    if (online < 2u) selftest_fail("smp_locks", "expected >= 2 online CPUs");
+
+    g_lt_spin_cnt    = 0ULL;
+    g_lt_irqspin_cnt = 0ULL;
+    g_lt_mtx_cnt     = 0ULL;
+    atomic_store_release(&g_lt_start_go, 0);
+    atomic_store_release(&g_lt_ready_cnt, 0);
+    atomic_store_release(&g_lt_done_cnt, 0);
+    atomic_store_release(&g_lt_cpus_seen, 0ULL);
+
+    uint64_t sc0 = atomic_load_relaxed(&g_lt_spin.contentions);
+    uint64_t ic0 = atomic_load_relaxed(&g_lt_irqspin.contentions);
+    uint64_t mc0 = atomic_load_relaxed(&g_lt_mtx.contentions);
+
+    static int wpids[SMP_MAX_CPUS];
+    int nworkers = 0;
+    for (uint32_t i = 0; i < total && nworkers < (int)SMP_MAX_CPUS; i++) {
+        if (atomic_load_acquire(&g_cpus[i].state) != CPU_ONLINE) continue;
+        int p = thread_create_affinity("lt_w", selftest_smp_locks_worker, 1ULL << i);
+        if (p <= 0) selftest_fail("smp_locks", "failed to create lock torture worker");
+        wpids[nworkers++] = p;
+    }
+
+    /* Wait until every per-CPU worker is on its CPU and ready at the barrier. */
+    uint32_t t0 = kernel_get_ticks_ms();
+    while (atomic_load_acquire(&g_lt_ready_cnt) < nworkers) {
+        if (kernel_get_ticks_ms() - t0 > 5000u) selftest_fail("smp_locks", "workers failed to reach barrier");
+        selftest_pause_yield();
+    }
+    atomic_store_release(&g_lt_start_go, 1);
+
+    t0 = kernel_get_ticks_ms();
+    while (atomic_load_acquire(&g_lt_done_cnt) < nworkers) {
+        if (kernel_get_ticks_ms() - t0 > 15000u) selftest_fail("smp_locks", "lock torture timed out");
+        selftest_pause_yield();
+    }
+    selftest_wait_pids_free(wpids, nworkers, 5000u, "smp_locks");
+
+    uint64_t exp_spin = (uint64_t)nworkers * (uint64_t)g_lt_spin_iters;
+    uint64_t exp_mtx  = (uint64_t)nworkers * (uint64_t)g_lt_mtx_iters;
+    uint64_t sc_d = atomic_load_relaxed(&g_lt_spin.contentions)    - sc0;
+    uint64_t ic_d = atomic_load_relaxed(&g_lt_irqspin.contentions) - ic0;
+    uint64_t mc_d = atomic_load_relaxed(&g_lt_mtx.contentions)     - mc0;
+
+    if (atomic_load_acquire(&g_lt_cpus_seen) != smp_online_mask()) {
+        selftest_fail("smp_locks", "not all online CPUs ran lock torture workers");
+    }
+    if (g_lt_spin_cnt != exp_spin || g_lt_irqspin_cnt != exp_spin || g_lt_mtx_cnt != exp_mtx) {
+        serial_printf("[TEST] smp_locks FAIL: spin=%llu/%llu irqspin=%llu/%llu mtx=%llu/%llu\n",
+                      (unsigned long long)g_lt_spin_cnt, (unsigned long long)exp_spin,
+                      (unsigned long long)g_lt_irqspin_cnt, (unsigned long long)exp_spin,
+                      (unsigned long long)g_lt_mtx_cnt, (unsigned long long)exp_mtx);
+        selftest_fail("smp_locks", "shared counter mismatch under SMP lock torture");
+    }
+    if (mc_d == 0ULL) {
+        selftest_fail("smp_locks", "expected mutex contention > 0 across CPUs");
+    }
+
+    /* Deliberate lock-rank inversion detection check. */
+    lockdep_reset_violations();
+    lockdep_expect_violation(1);
+    spin_lock(&g_lt_irqspin); /* rank 34 */
+    spin_lock(&g_lt_spin);    /* rank 32 -> violation */
+    spin_unlock(&g_lt_spin);
+    spin_unlock(&g_lt_irqspin);
+    lockdep_expect_violation(0);
+    if (lockdep_violations_caught() != 1u || preempt_count_get() != 0 || irq_depth_get() != 0) {
+        selftest_fail("smp_locks", "lock rank violation was not detected cleanly");
+    }
+
+    if (pmm_free_frames() != free_before) {
+        selftest_fail("smp_locks", "frame leak after smp_locks");
+    }
+    serial_printf("[TEST] smp_locks PASS: online=%u spin=%llu(cont=%llu) irqspin=%llu(cont=%llu) mtx=%llu(cont=%llu) rank_check=OK leak=0\n",
+                  (unsigned)online,
+                  (unsigned long long)g_lt_spin_cnt, (unsigned long long)sc_d,
+                  (unsigned long long)g_lt_irqspin_cnt, (unsigned long long)ic_d,
+                  (unsigned long long)g_lt_mtx_cnt, (unsigned long long)mc_d);
+}
+
+/* --- I.2: SMP Scheduler (spread, forced migration, kernel+user affinity, xcpu wake, xcpu reap) --- */
+static uint64_t g_sc_spread_seen = 0ULL;
+static int      g_sc_spread_done = 0;
+
+static void selftest_sc_spread_worker(void) {
+    for (int i = 0; i < 16; i++) {
+        uintptr_t fl = irq_save();
+        CpuLocal *c = this_cpu();
+        if (c && c->self == c) {
+            atomic_or_acq_rel(&g_sc_spread_seen, 1ULL << c->cpu_index);
+        }
+        irq_restore(fl);
+        for (int k = 0; k < 2000; k++) cpu_relax();
+        thread_yield();
+    }
+    atomic_fetch_add_acq_rel(&g_sc_spread_done, 1);
+}
+
+static uint32_t g_sc_mig_cur_cpu = 0xFFFFFFFFu;
+static int      g_sc_mig_stop    = 0;
+
+static void selftest_sc_mig_worker(void) {
+    while (!atomic_load_acquire(&g_sc_mig_stop)) {
+        uintptr_t fl = irq_save();
+        CpuLocal *c = this_cpu();
+        if (c && c->self == c) {
+            atomic_store_release(&g_sc_mig_cur_cpu, c->cpu_index);
+        }
+        irq_restore(fl);
+        thread_yield();
+    }
+}
+
+static uint64_t g_sc_aff_seen = 0ULL;
+static int      g_sc_aff_done = 0;
+
+static void selftest_sc_aff_worker(void) {
+    for (int i = 0; i < 32; i++) {
+        uintptr_t fl = irq_save();
+        CpuLocal *c = this_cpu();
+        if (c && c->self == c) {
+            atomic_or_acq_rel(&g_sc_aff_seen, 1ULL << c->cpu_index);
+        }
+        irq_restore(fl);
+        thread_yield();
+    }
+    atomic_fetch_add_acq_rel(&g_sc_aff_done, 1);
+}
+
+static Mutex g_sc_xcpu_mtx = MUTEX_INIT_RANK(LOCK_RANK_TEST_MUTEX, "sc_xcpu_mtx");
+static int   g_sc_xcpu_pid_b   = -1;
+static int   g_sc_xcpu_round   = 0;
+static int   g_sc_xcpu_b_done  = 0;
+static int   g_sc_xcpu_wakes   = 0;
+static int   g_sc_xcpu_bad_cpu = 0;
+
+static void selftest_sc_xcpu_waker_fn(void) {
+    for (int r = 1; r <= 8; r++) {
+        mutex_lock(&g_sc_xcpu_mtx);
+        atomic_store_release(&g_sc_xcpu_round, r);
+        /* Wait until waiter B on CPU 2 is genuinely blocked (TH_SLEEPING) on g_sc_xcpu_mtx. */
+        uint32_t tw = kernel_get_ticks_ms();
+        while (g_sc_xcpu_pid_b > 0 &&
+               atomic_load_acquire(&g_threads[g_sc_xcpu_pid_b].state) != TH_SLEEPING) {
+            if (kernel_get_ticks_ms() - tw > 2000u) break;
+            cpu_relax();
+        }
+        mutex_unlock(&g_sc_xcpu_mtx);
+
+        tw = kernel_get_ticks_ms();
+        while (atomic_load_acquire(&g_sc_xcpu_b_done) < r) {
+            if (kernel_get_ticks_ms() - tw > 2000u) break;
+            thread_yield();
+        }
+    }
+}
+
+static void selftest_sc_xcpu_waiter_fn(void) {
+    for (int r = 1; r <= 8; r++) {
+        while (atomic_load_acquire(&g_sc_xcpu_round) < r) {
+            cpu_relax();
+        }
+        mutex_lock(&g_sc_xcpu_mtx);
+        uintptr_t fl = irq_save();
+        CpuLocal *c = this_cpu();
+        uint32_t cidx = (c && c->self == c) ? c->cpu_index : 99u;
+        irq_restore(fl);
+        if (cidx != 2u) atomic_store_release(&g_sc_xcpu_bad_cpu, 1);
+        atomic_fetch_add_acq_rel(&g_sc_xcpu_wakes, 1);
+        mutex_unlock(&g_sc_xcpu_mtx);
+        atomic_store_release(&g_sc_xcpu_b_done, r);
+    }
+}
+
+static int g_sc_reap_done = 0;
+static void selftest_sc_short_worker(void) {
+    for (int i = 0; i < 4; i++) thread_yield();
+    atomic_fetch_add_acq_rel(&g_sc_reap_done, 1);
+}
+
+static void selftest_smp_sched(void) {
+    uint64_t free_before   = pmm_free_frames();
+    uint64_t budget_before = mm_user_global_pages();
+    uint32_t total  = cpu_count_total();
+    uint32_t online = cpu_count_online();
+    if (online < 4u) selftest_fail("smp_sched", "expected >= 4 online CPUs for smp_sched");
+
+    /* 1. Spread across every online CPU */
+    static uint64_t runs_before[SMP_MAX_CPUS];
+    for (uint32_t i = 0; i < total; i++) {
+        runs_before[i] = atomic_load_acquire(&g_cpus[i].sched_runs);
+    }
+    atomic_store_release(&g_sc_spread_seen, 0ULL);
+    atomic_store_release(&g_sc_spread_done, 0);
+    int sp_pids[16];
+    int sp_cnt = (int)(online * 2u);
+    if (sp_cnt > 16) sp_cnt = 16;
+    for (int i = 0; i < sp_cnt; i++) {
+        sp_pids[i] = thread_create("sc_sp", selftest_sc_spread_worker);
+        if (sp_pids[i] <= 0) selftest_fail("smp_sched", "failed to spawn spread worker");
+    }
+    uint32_t t0 = kernel_get_ticks_ms();
+    while (atomic_load_acquire(&g_sc_spread_done) < sp_cnt) {
+        if (kernel_get_ticks_ms() - t0 > 10000u) selftest_fail("smp_sched", "spread workers timed out");
+        selftest_pause_yield();
+    }
+    selftest_wait_pids_free(sp_pids, sp_cnt, 5000u, "smp_sched");
+    if (atomic_load_acquire(&g_sc_spread_seen) != smp_online_mask()) {
+        selftest_fail("smp_sched", "spread workers did not execute on every online CPU");
+    }
+    for (uint32_t i = 0; i < total; i++) {
+        if (atomic_load_acquire(&g_cpus[i].state) != CPU_ONLINE) continue;
+        if (atomic_load_acquire(&g_cpus[i].sched_runs) <= runs_before[i]) {
+            selftest_fail("smp_sched", "online CPU showed zero sched_runs during spread test");
+        }
+    }
+
+    /* 2. Forced cross-CPU migration */
+    atomic_store_release(&g_sc_mig_cur_cpu, 0xFFFFFFFFu);
+    atomic_store_release(&g_sc_mig_stop, 0);
+    int mpid = thread_create_affinity("sc_mig", selftest_sc_mig_worker, 1ULL << 0);
+    if (mpid <= 0) selftest_fail("smp_sched", "failed to create migration worker");
+    static const uint32_t seq[8] = { 1u, 2u, 3u, 0u, 2u, 1u, 3u, 0u };
+    for (int s = 0; s < 8; s++) {
+        if (thread_set_affinity(mpid, 1ULL << seq[s]) != 0) {
+            selftest_fail("smp_sched", "thread_set_affinity failed during forced migration");
+        }
+        t0 = kernel_get_ticks_ms();
+        while (atomic_load_acquire(&g_sc_mig_cur_cpu) != seq[s]) {
+            if (kernel_get_ticks_ms() - t0 > 3000u) {
+                selftest_fail("smp_sched", "forced migration target CPU never observed");
+            }
+            selftest_pause_yield();
+        }
+    }
+    uint64_t mig_cnt = atomic_load_relaxed(&g_threads[mpid].migrations);
+    atomic_store_release(&g_sc_mig_stop, 1);
+    selftest_wait_pids_free(&mpid, 1, 5000u, "smp_sched");
+    if (mig_cnt < 6ULL) {
+        selftest_fail("smp_sched", "forced migration counter too low");
+    }
+
+    /* 3. Kernel affinity mask enforcement + Ring 3 affinity syscall enforcement */
+    const uint64_t sub_mask = (1ULL << 2) | (1ULL << 3);
+    atomic_store_release(&g_sc_aff_seen, 0ULL);
+    atomic_store_release(&g_sc_aff_done, 0);
+    int apid = thread_create_affinity("sc_aff", selftest_sc_aff_worker, sub_mask);
+    if (apid <= 0) selftest_fail("smp_sched", "failed to create affinity worker");
+    t0 = kernel_get_ticks_ms();
+    while (atomic_load_acquire(&g_sc_aff_done) == 0) {
+        if (kernel_get_ticks_ms() - t0 > 5000u) selftest_fail("smp_sched", "affinity worker timed out");
+        selftest_pause_yield();
+    }
+    selftest_wait_pids_free(&apid, 1, 5000u, "smp_sched");
+    uint64_t aseen = atomic_load_acquire(&g_sc_aff_seen);
+    if (aseen == 0ULL || (aseen & ~sub_mask) != 0ULL) {
+        selftest_fail("smp_sched", "kernel thread violated its CPU affinity mask");
+    }
+
+    int uaff = process_spawn_elf_fs("/BIN/SMPAFF.ELF", 0);
+    if (uaff <= 0) selftest_fail("smp_sched", "failed to spawn /BIN/SMPAFF.ELF");
+    selftest_wait_users("timeout waiting for /BIN/SMPAFF.ELF");
+
+    /* 4. Cross-CPU sleep & wakeup (CPU 1 unlocks sleeping Mutex -> wakes waiter on CPU 2) */
+    uint64_t xcont0 = atomic_load_relaxed(&g_sc_xcpu_mtx.contentions);
+    atomic_store_release(&g_sc_xcpu_round, 0);
+    atomic_store_release(&g_sc_xcpu_b_done, 0);
+    atomic_store_release(&g_sc_xcpu_wakes, 0);
+    atomic_store_release(&g_sc_xcpu_bad_cpu, 0);
+    int pid_b = thread_create_affinity("sc_wait", selftest_sc_xcpu_waiter_fn, 1ULL << 2);
+    if (pid_b <= 0) selftest_fail("smp_sched", "failed to spawn xcpu waiter");
+    g_sc_xcpu_pid_b = pid_b;
+    int pid_a = thread_create_affinity("sc_wake", selftest_sc_xcpu_waker_fn, 1ULL << 1);
+    if (pid_a <= 0) selftest_fail("smp_sched", "failed to spawn xcpu waker");
+    int ab_pids[2] = { pid_a, pid_b };
+    selftest_wait_pids_free(ab_pids, 2, 10000u, "smp_sched");
+    uint64_t xcont_d = atomic_load_relaxed(&g_sc_xcpu_mtx.contentions) - xcont0;
+    if (atomic_load_acquire(&g_sc_xcpu_wakes) != 8 || atomic_load_acquire(&g_sc_xcpu_bad_cpu) != 0 || xcont_d < 8ULL) {
+        selftest_fail("smp_sched", "cross-CPU mutex sleep/wakeup check failed");
+    }
+
+    /* 5. Cross-CPU exit & reap (12 remote kernel threads + 4 remote user processes) */
+    atomic_store_release(&g_sc_reap_done, 0);
+    int kpids[12];
+    for (int i = 0; i < 12; i++) {
+        uint32_t target_c = 1u + (uint32_t)(i % (int)(online - 1u));
+        kpids[i] = thread_create_affinity("sc_reap", selftest_sc_short_worker, 1ULL << target_c);
+        if (kpids[i] <= 0) selftest_fail("smp_sched", "failed to spawn remote short kernel thread");
+    }
+    selftest_wait_pids_free(kpids, 12, 10000u, "smp_sched");
+    if (atomic_load_acquire(&g_sc_reap_done) != 12) {
+        selftest_fail("smp_sched", "remote kernel threads did not all complete");
+    }
+    for (int i = 0; i < 4; i++) {
+        int up = process_spawn_elf_fs("/BIN/WORKERA.ELF", 0);
+        if (up <= 0) selftest_fail("smp_sched", "failed to spawn remote WORKERA.ELF");
+        (void)thread_set_affinity(up, 1ULL << (1u + (uint32_t)(i % (int)(online - 1u))));
+    }
+    selftest_wait_users("timeout waiting for remote WORKERA.ELF cross-CPU exit/reap");
+
+    if (pmm_free_frames() != free_before || mm_user_global_pages() != budget_before) {
+        selftest_fail("smp_sched", "frame or user budget leak after smp_sched");
+    }
+    serial_printf("[TEST] smp_sched PASS: online=%u all_cpus_ran=1 forced_mig=%llu aff_kern=OK aff_user=OK xcpu_wake=8(cont=%llu) xcpu_reap=OK leak=0\n",
+                  (unsigned)online, (unsigned long long)mig_cnt, (unsigned long long)xcont_d);
+}
+
+/* --- I.4: FPU / SSE / AVX isolation under forced cross-CPU migration --- */
+static void selftest_smp_fpu(void) {
+    uint64_t free_before   = pmm_free_frames();
+    uint64_t budget_before = mm_user_global_pages();
+    uint32_t online        = cpu_count_online();
+    if (online < 4u) selftest_fail("smp_fpu", "expected >= 4 online CPUs for smp_fpu");
+
+    static uint64_t uruns_before[SMP_MAX_CPUS];
+    selftest_snapshot_user_runs(uruns_before);
+
+    int mig_pid = process_spawn_elf_fs("/BIN/FPUMIG.ELF", 0);
+    int b_pid   = process_spawn_elf_fs("/BIN/FPUB.ELF", 0);
+    if (mig_pid <= 0 || b_pid <= 0) {
+        selftest_fail("smp_fpu", "failed to spawn FPUMIG.ELF + FPUB.ELF");
+    }
+
+    uint64_t max_mig = 0ULL;
+    uint32_t step = 0u;
+    uint32_t t0 = kernel_get_ticks_ms();
+    while (atomic_load_acquire(&g_threads[mig_pid].state) != TH_FREE &&
+           atomic_load_acquire(&g_threads[mig_pid].state) != TH_ZOMBIE &&
+           atomic_load_acquire(&g_threads[mig_pid].state) != TH_REAPING) {
+        if (kernel_get_ticks_ms() - t0 > 15000u) {
+            selftest_fail("smp_fpu", "timeout waiting for FPUMIG.ELF under forced migrations");
+        }
+        uint32_t target = (step++) % online;
+        (void)thread_set_affinity(mig_pid, 1ULL << target);
+        uint32_t tw = kernel_get_ticks_ms();
+        while (atomic_load_acquire(&g_threads[mig_pid].state) != TH_FREE &&
+               atomic_load_acquire(&g_threads[mig_pid].state) != TH_ZOMBIE &&
+               atomic_load_acquire(&g_threads[mig_pid].state) != TH_REAPING &&
+               atomic_load_acquire(&g_threads[mig_pid].last_cpu) != target &&
+               (kernel_get_ticks_ms() - tw) < 30u) {
+            selftest_pause_yield();
+        }
+        uint64_t cur_m = atomic_load_relaxed(&g_threads[mig_pid].migrations);
+        if (cur_m > max_mig) max_mig = cur_m;
+    }
+
+    selftest_wait_users("timeout waiting for FPUMIG.ELF + FPUB.ELF reap");
+    uint32_t user_cpus_used = selftest_count_user_cpus(uruns_before);
+    if (max_mig < 6ULL || user_cpus_used < 2u) {
+        serial_printf("[TEST] smp_fpu FAIL: max_mig=%llu user_cpus_used=%u\n",
+                      (unsigned long long)max_mig, (unsigned)user_cpus_used);
+        selftest_fail("smp_fpu", "insufficient cross-CPU migrations during smp_fpu");
+    }
+    if (pmm_free_frames() != free_before || mm_user_global_pages() != budget_before) {
+        selftest_fail("smp_fpu", "frame or user budget leak after smp_fpu");
+    }
+    serial_printf("[TEST] smp_fpu PASS: mode=%s avx=%s migrations=%llu user_cpus_used=%u leak=0\n",
+                  fpu_use_xsave() ? "XSAVE" : "FXSAVE",
+                  fpu_has_avx() ? "ON" : "OFF",
+                  (unsigned long long)max_mig,
+                  (unsigned)user_cpus_used);
+}
+
+/* --- I.5: TLB shootdown torture (live remote unmap, munmap+reuse, RW->RO, concurrent deadlock, MMIO) --- */
+static int g_tlb_conc_go   = 0;
+static int g_tlb_conc_done = 0;
+
+static void selftest_tlb_conc_worker(void) {
+    while (!atomic_load_acquire(&g_tlb_conc_go)) cpu_relax();
+    for (uint32_t r = 0; r < 64u; r++) {
+        size_t pages = (r & 1u) ? 1u : 32u;
+        int is_glob  = ((r & 3u) == 0u) ? 1 : 0;
+        if ((r & 2u) != 0u) {
+            /* Exercise concurrent shootdown initiated with IF=0 (classic AB-BA deadlock hazard). */
+            uintptr_t fl = irq_save();
+            vmm_tlb_shootdown(NULL, (uintptr_t)MMIO_VIRT_BASE, pages, is_glob);
+            irq_restore(fl);
+        } else {
+            vmm_tlb_shootdown(NULL, (uintptr_t)MMIO_VIRT_BASE, pages, is_glob);
+        }
+    }
+    atomic_fetch_add_acq_rel(&g_tlb_conc_done, 1);
+}
+
+static void selftest_smp_tlb(void) {
+    uint64_t free_before   = pmm_free_frames();
+    uint64_t budget_before = mm_user_global_pages();
+    uint32_t total         = cpu_count_total();
+    uint32_t online        = cpu_count_online();
+    if (online < 4u) selftest_fail("smp_tlb", "expected >= 4 online CPUs for smp_tlb");
+
+    const uintptr_t test_va = (uintptr_t)0x0000000080000000ULL;
+
+    /* 1. Live remote unmap + immediate frame reuse: user thread on CPU 1 tight-reads page
+     *    while CPU 0 unmaps it, shoots down CPU 1, poisons & reuses the frame -> must #PF! */
+    {
+        uint64_t pa1 = pmm_alloc_frame();
+        volatile uint64_t *hh1 = pa1 ? (volatile uint64_t *)vmm_phys_to_hhdm(pa1) : NULL;
+        if (!pa1 || !hh1) selftest_fail("smp_tlb", "alloc pa1 failed");
+        memset((void *)(uintptr_t)hh1, 0, PAGE_SIZE);
+
+        int vpid = process_spawn_elf_fs_ex("/BIN/TLBRD.ELF", 0, 1, test_va, pa1,
+                                           PTE_WRITABLE | PTE_NX | PTE_OWNED);
+        if (vpid <= 0) {
+            pmm_free_frame(pa1);
+            selftest_fail("smp_tlb", "failed to spawn /BIN/TLBRD.ELF");
+        }
+        (void)thread_set_affinity(vpid, 1ULL << 1);
+
+        uint32_t t0 = kernel_get_ticks_ms();
+        while (atomic_load_acquire(hh1) != 0x1122334455667788ULL ||
+               atomic_load_acquire(&g_threads[vpid].last_cpu) != 1u) {
+            if (kernel_get_ticks_ms() - t0 > 5000u) {
+                selftest_fail("smp_tlb", "TLBRD.ELF never became active on CPU 1");
+            }
+            selftest_pause_yield();
+        }
+        /* Let CPU 1 execute tight reads for a few ms so test_va is guaranteed hot in CPU 1 TLB. */
+        apic_delay_us(5000u);
+
+        uint64_t unmapped_pa = 0ULL;
+        if (vmm_as_unmap_user_page(g_threads[vpid].as, test_va, &unmapped_pa) != 0 || unmapped_pa != pa1) {
+            selftest_fail("smp_tlb", "vmm_as_unmap_user_page failed on live TLBRD.ELF");
+        }
+        /* Immediately overwrite & reuse the freed frame after shootdown acks completed. */
+        atomic_store_release(hh1, 0xDEADBEEFCAFEBABEULL);
+        pmm_free_frame(pa1);
+
+        t0 = kernel_get_ticks_ms();
+        while (selftest_user_count() > 0) {
+            if (kernel_get_ticks_ms() - t0 > 3000u) {
+                selftest_fail("smp_tlb", "TLBRD.ELF on CPU 1 did not fault within 3s after unmap shootdown");
+            }
+            selftest_pause_yield();
+        }
+    }
+
+    /* 2. Cross-CPU SYS_MEM_UNMAP + immediate frame reuse: TLBUNMAP.ELF maps on CPU 1,
+     *    migrates to CPU 2, calls SYS_MEM_UNMAP (shooting down CPU 1), kernel immediately
+     *    allocates & poisons frames, migrates back to CPU 1 -> stale read MUST #PF! */
+    {
+        uint64_t ctrl_pa = pmm_alloc_frame();
+        volatile uint64_t *ctrl = ctrl_pa ? (volatile uint64_t *)vmm_phys_to_hhdm(ctrl_pa) : NULL;
+        if (!ctrl_pa || !ctrl) selftest_fail("smp_tlb", "alloc ctrl_pa failed");
+        memset((void *)(uintptr_t)ctrl, 0, PAGE_SIZE);
+
+        int upid = process_spawn_elf_fs_ex("/BIN/TLBUNMAP.ELF", 0, 1, test_va, ctrl_pa,
+                                           PTE_WRITABLE | PTE_NX | PTE_OWNED);
+        if (upid <= 0) {
+            pmm_free_frame(ctrl_pa);
+            selftest_fail("smp_tlb", "failed to spawn /BIN/TLBUNMAP.ELF");
+        }
+        (void)thread_set_affinity(upid, 1ULL << 1);
+
+        uint32_t t0 = kernel_get_ticks_ms();
+        while (atomic_load_acquire(&ctrl[0]) < 1ULL) {
+            if (kernel_get_ticks_ms() - t0 > 5000u) selftest_fail("smp_tlb", "TLBUNMAP.ELF phase 1 timeout");
+            selftest_pause_yield();
+        }
+        (void)thread_set_affinity(upid, 1ULL << 2);
+        atomic_store_release(&ctrl[2], 1ULL);
+
+        t0 = kernel_get_ticks_ms();
+        while (atomic_load_acquire(&ctrl[0]) < 2ULL) {
+            if (kernel_get_ticks_ms() - t0 > 5000u) selftest_fail("smp_tlb", "TLBUNMAP.ELF phase 2 timeout");
+            selftest_pause_yield();
+        }
+        /* Immediately allocate and poison 4 frames to force physical frame reuse. */
+        uint64_t reuse_pas[4] = { 0, 0, 0, 0 };
+        for (int i = 0; i < 4; i++) {
+            reuse_pas[i] = pmm_alloc_frame();
+            if (reuse_pas[i]) memset(vmm_phys_to_hhdm(reuse_pas[i]), 0x55, PAGE_SIZE);
+        }
+        (void)thread_set_affinity(upid, 1ULL << 1);
+        atomic_store_release(&ctrl[2], 2ULL);
+
+        t0 = kernel_get_ticks_ms();
+        while (selftest_user_count() > 0) {
+            if (kernel_get_ticks_ms() - t0 > 3000u) {
+                selftest_fail("smp_tlb", "TLBUNMAP.ELF did not fault on CPU 1 after cross-CPU munmap");
+            }
+            selftest_pause_yield();
+        }
+        for (int i = 0; i < 4; i++) {
+            if (reuse_pas[i]) pmm_free_frame(reuse_pas[i]);
+        }
+    }
+
+    /* 3. Live remote RW -> RO permission downgrade: TLBWR.ELF on CPU 1 tight-writes test_va
+     *    while CPU 0 downgrades PTE to RO -> must fault with #PF Err=0x7 within bounded time! */
+    {
+        uint64_t pa3 = pmm_alloc_frame();
+        volatile uint64_t *hh3 = pa3 ? (volatile uint64_t *)vmm_phys_to_hhdm(pa3) : NULL;
+        if (!pa3 || !hh3) selftest_fail("smp_tlb", "alloc pa3 failed");
+        memset((void *)(uintptr_t)hh3, 0, PAGE_SIZE);
+
+        int wpid = process_spawn_elf_fs_ex("/BIN/TLBWR.ELF", 0, 1, test_va, pa3,
+                                           PTE_WRITABLE | PTE_NX | PTE_OWNED);
+        if (wpid <= 0) {
+            pmm_free_frame(pa3);
+            selftest_fail("smp_tlb", "failed to spawn /BIN/TLBWR.ELF");
+        }
+        (void)thread_set_affinity(wpid, 1ULL << 1);
+
+        uint32_t t0 = kernel_get_ticks_ms();
+        while (atomic_load_acquire(hh3) < 100ULL ||
+               atomic_load_acquire(&g_threads[wpid].last_cpu) != 1u) {
+            if (kernel_get_ticks_ms() - t0 > 5000u) {
+                selftest_fail("smp_tlb", "TLBWR.ELF never became active on CPU 1");
+            }
+            selftest_pause_yield();
+        }
+        if (vmm_as_protect_user_page(g_threads[wpid].as, test_va, PTE_NX | PTE_OWNED) != 0) {
+            selftest_fail("smp_tlb", "vmm_as_protect_user_page RW->RO failed on live TLBWR.ELF");
+        }
+
+        t0 = kernel_get_ticks_ms();
+        while (selftest_user_count() > 0) {
+            if (kernel_get_ticks_ms() - t0 > 3000u) {
+                selftest_fail("smp_tlb", "TLBWR.ELF on CPU 1 did not fault after RW->RO downgrade");
+            }
+            selftest_pause_yield();
+        }
+    }
+
+    /* 4. Concurrent cross-CPU shootdowns from CPUs 0, 1, 2 (AB-BA deadlock test) */
+    uint64_t sd_before = vmm_tlb_shootdown_count();
+    atomic_store_release(&g_tlb_conc_go, 0);
+    atomic_store_release(&g_tlb_conc_done, 0);
+    int c1 = thread_create_affinity("tlb_c1", selftest_tlb_conc_worker, 1ULL << 1);
+    int c2 = thread_create_affinity("tlb_c2", selftest_tlb_conc_worker, 1ULL << 2);
+    if (c1 <= 0 || c2 <= 0) selftest_fail("smp_tlb", "failed to spawn concurrent shootdown workers");
+    atomic_store_release(&g_tlb_conc_go, 1);
+    for (uint32_t r = 0; r < 64u; r++) {
+        uintptr_t fl = irq_save();
+        vmm_tlb_shootdown(NULL, (uintptr_t)MMIO_VIRT_BASE, (r & 1u) ? 1u : 32u, (r & 3u) == 0u);
+        irq_restore(fl);
+    }
+    int cpids[2] = { c1, c2 };
+    uint32_t t0 = kernel_get_ticks_ms();
+    while (atomic_load_acquire(&g_tlb_conc_done) < 2) {
+        if (kernel_get_ticks_ms() - t0 > 10000u) {
+            selftest_fail("smp_tlb", "concurrent TLB shootdown workers timed out");
+        }
+        selftest_pause_yield();
+    }
+    selftest_wait_pids_free(cpids, 2, 5000u, "smp_tlb");
+    uint64_t sd_conc = vmm_tlb_shootdown_count() - sd_before;
+
+    /* 5. Kernel mapping unmap through vmm_unmap_mmio() */
+    static uint64_t tlb_b[SMP_MAX_CPUS];
+    for (uint32_t i = 0; i < total; i++) {
+        tlb_b[i] = atomic_load_acquire(&g_cpus[i].ipi_tlb_count);
+    }
+    void *mp = vmm_map_mmio(0xFED40000ULL, PAGE_SIZE, VMM_CACHE_UC);
+    if (!mp || vmm_unmap_mmio(mp, PAGE_SIZE) != 0) {
+        selftest_fail("smp_tlb", "vmm_map_mmio / vmm_unmap_mmio failed");
+    }
+    for (uint32_t i = 1u; i < total; i++) {
+        if (atomic_load_acquire(&g_cpus[i].state) != CPU_ONLINE) continue;
+        if (atomic_load_acquire(&g_cpus[i].ipi_tlb_count) <= tlb_b[i]) {
+            selftest_fail("smp_tlb", "AP missed TLB shootdown IPI from vmm_unmap_mmio");
+        }
+    }
+
+    if (pmm_free_frames() != free_before || mm_user_global_pages() != budget_before) {
+        selftest_fail("smp_tlb", "frame or user budget leak after smp_tlb");
+    }
+    serial_printf("[TEST] smp_tlb PASS: remote_unmap_pf=OK munmap_reuse_pf=OK rw_to_ro_pf=OK concurrent_sd=%llu mmio_sd=OK leak=0\n",
+                  (unsigned long long)sd_conc);
+}
+
+/* --- I.6: NMI storm during concurrent lock torture + TLB shootdowns (0 nesting violations) --- */
+static int      g_storm_stop = 0;
+static uint64_t g_storm_expected_spin = 0ULL;
+static uint64_t g_storm_expected_mtx  = 0ULL;
+
+static void selftest_smp_storm_worker(void) {
+    uint64_t local_spin = 0ULL;
+    uint64_t local_mtx  = 0ULL;
+    while (!atomic_load_acquire(&g_storm_stop)) {
+        spin_lock(&g_lt_spin);
+        g_lt_spin_cnt++;
+        spin_unlock(&g_lt_spin);
+        local_spin++;
+
+        uintptr_t fl = spin_lock_irqsave(&g_lt_irqspin);
+        g_lt_irqspin_cnt++;
+        spin_unlock_irqrestore(&g_lt_irqspin, fl);
+
+        if ((local_spin & 7u) == 0u) {
+            mutex_lock(&g_lt_mtx);
+            g_lt_mtx_cnt++;
+            mutex_unlock(&g_lt_mtx);
+            local_mtx++;
+        }
+        if ((local_spin & 31u) == 0u) {
+            vmm_tlb_shootdown(NULL, (uintptr_t)MMIO_VIRT_BASE, 1u, 0);
+        }
+        thread_yield();
+    }
+    atomic_fetch_add_acq_rel(&g_storm_expected_spin, local_spin);
+    atomic_fetch_add_acq_rel(&g_storm_expected_mtx,  local_mtx);
+}
+
+static void selftest_smp_storm(void) {
+    uint64_t free_before = pmm_free_frames();
+    uint32_t total       = cpu_count_total();
+    uint32_t online      = cpu_count_online();
+    if (online < 4u) selftest_fail("smp_storm", "expected >= 4 online CPUs for smp_storm");
+
+    static uint64_t nmi_before[SMP_MAX_CPUS];
+    for (uint32_t i = 0; i < total; i++) {
+        nmi_before[i] = atomic_load_acquire(&g_cpus[i].nmi_count);
+        atomic_store_release(&g_cpus[i].nmi_gs_ok, 0u);
+    }
+
+    g_lt_spin_cnt    = 0ULL;
+    g_lt_irqspin_cnt = 0ULL;
+    g_lt_mtx_cnt     = 0ULL;
+    atomic_store_release(&g_storm_expected_spin, 0ULL);
+    atomic_store_release(&g_storm_expected_mtx,  0ULL);
+    atomic_store_release(&g_storm_stop, 0);
+    uint64_t sd0 = vmm_tlb_shootdown_count();
+
+    static int spids[SMP_MAX_CPUS];
+    int nw = 0;
+    for (uint32_t i = 1u; i < total && nw < (int)SMP_MAX_CPUS; i++) {
+        if (atomic_load_acquire(&g_cpus[i].state) != CPU_ONLINE) continue;
+        int p = thread_create_affinity("st_w", selftest_smp_storm_worker, 1ULL << i);
+        if (p <= 0) selftest_fail("smp_storm", "failed to create storm worker");
+        spids[nw++] = p;
+    }
+
+    serial_printf("[TEST] smp_storm_ready online=%u\n", (unsigned)online);
+
+    uint64_t bsp_spin = 0ULL, bsp_mtx = 0ULL;
+    uint32_t t0 = kernel_get_ticks_ms();
+    for (;;) {
+        spin_lock(&g_lt_spin);
+        g_lt_spin_cnt++;
+        spin_unlock(&g_lt_spin);
+        bsp_spin++;
+
+        uintptr_t fl = spin_lock_irqsave(&g_lt_irqspin);
+        g_lt_irqspin_cnt++;
+        spin_unlock_irqrestore(&g_lt_irqspin, fl);
+
+        if ((bsp_spin & 7u) == 0u) {
+            mutex_lock(&g_lt_mtx);
+            g_lt_mtx_cnt++;
+            mutex_unlock(&g_lt_mtx);
+            bsp_mtx++;
+        }
+        if ((bsp_spin & 31u) == 0u) {
+            vmm_tlb_shootdown(NULL, (uintptr_t)MMIO_VIRT_BASE, 1u, 0);
+        }
+
+        int all_hit = 1;
+        for (uint32_t i = 0; i < total; i++) {
+            if (atomic_load_acquire(&g_cpus[i].state) != CPU_ONLINE) continue;
+            if (atomic_load_acquire(&g_cpus[i].nmi_count) < nmi_before[i] + 3ULL ||
+                atomic_load_acquire(&g_cpus[i].nmi_gs_ok) != 1u) {
+                all_hit = 0;
+                break;
+            }
+        }
+        if (all_hit && bsp_spin >= 200ULL) break;
+        if (kernel_get_ticks_ms() - t0 > 15000u) {
+            atomic_store_release(&g_storm_stop, 1);
+            selftest_wait_pids_free(spids, nw, 5000u, "smp_storm");
+            selftest_fail("smp_storm", "timeout waiting for >= 3 NMIs on every online CPU");
+        }
+        selftest_pause_yield();
+    }
+
+    atomic_store_release(&g_storm_stop, 1);
+    selftest_wait_pids_free(spids, nw, 5000u, "smp_storm");
+    nmi_flush_log();
+
+    uint64_t exp_s = bsp_spin + atomic_load_acquire(&g_storm_expected_spin);
+    uint64_t exp_m = bsp_mtx  + atomic_load_acquire(&g_storm_expected_mtx);
+    uint64_t sd_d  = vmm_tlb_shootdown_count() - sd0;
+    if (g_lt_spin_cnt != exp_s || g_lt_irqspin_cnt != exp_s || g_lt_mtx_cnt != exp_m) {
+        selftest_fail("smp_storm", "lock counter corrupted during NMI storm");
+    }
+
+    uint64_t min_nmi = ~0ULL, total_nmi = 0ULL;
+    for (uint32_t i = 0; i < total; i++) {
+        if (atomic_load_acquire(&g_cpus[i].state) != CPU_ONLINE) continue;
+        uint64_t d = atomic_load_acquire(&g_cpus[i].nmi_count) - nmi_before[i];
+        int32_t  depth = atomic_load_acquire(&g_cpus[i].nmi_depth);
+        uint64_t nests = atomic_load_acquire(&g_cpus[i].nmi_nest_violations);
+        if (d < 3ULL || atomic_load_acquire(&g_cpus[i].nmi_gs_ok) != 1u || depth != 0 || nests != 0ULL) {
+            selftest_fail("smp_storm", "CPU missing NMI, bad GS, or NMI nesting violation during storm");
+        }
+        if (d < min_nmi) min_nmi = d;
+        total_nmi += d;
+    }
+
+    if (pmm_free_frames() != free_before) {
+        selftest_fail("smp_storm", "frame leak after smp_storm");
+    }
+    serial_printf("[TEST] smp_storm PASS: online=%u total_nmi=%llu min_nmi=%llu nest_violations=0 locks=OK sd=%llu leak=0\n",
+                  (unsigned)online, (unsigned long long)total_nmi, (unsigned long long)min_nmi,
+                  (unsigned long long)sd_d);
+}
 #endif
 
 /* --- Kernel Main --- */
@@ -7043,6 +7825,21 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     }
     if (cmdline_has_token("test=smp_1e3a")) {
         selftest_smp_1e3a();
+    }
+    if (cmdline_has_token("test=smp_locks")) {
+        selftest_smp_locks();
+    }
+    if (cmdline_has_token("test=smp_sched")) {
+        selftest_smp_sched();
+    }
+    if (cmdline_has_token("test=smp_fpu")) {
+        selftest_smp_fpu();
+    }
+    if (cmdline_has_token("test=smp_tlb")) {
+        selftest_smp_tlb();
+    }
+    if (cmdline_has_token("test=smp_storm")) {
+        selftest_smp_storm();
     }
     if (apic_fault_name != NULL) {
         if (apic_is_active()) {

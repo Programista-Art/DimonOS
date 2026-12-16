@@ -70,6 +70,30 @@ SMP_1E3A_RE = re.compile(
     r"mmio_sd=OK range_global_sd=OK downgrade_vs_upgrade=OK leak=0"
 )
 
+SMP_LOCKS_RE = re.compile(
+    r"\[TEST\] smp_locks PASS: online=(\d+) spin=(\d+)\(cont=(\d+)\) "
+    r"irqspin=(\d+)\(cont=(\d+)\) mtx=(\d+)\(cont=(\d+)\) rank_check=OK leak=0"
+)
+
+SMP_SCHED_RE = re.compile(
+    r"\[TEST\] smp_sched PASS: online=(\d+) all_cpus_ran=1 forced_mig=(\d+) "
+    r"aff_kern=OK aff_user=OK xcpu_wake=8\(cont=(\d+)\) xcpu_reap=OK leak=0"
+)
+
+SMP_FPU_RE = re.compile(
+    r"\[TEST\] smp_fpu PASS: mode=(\S+) avx=(\S+) migrations=(\d+) user_cpus_used=(\d+) leak=0"
+)
+
+SMP_TLB_RE = re.compile(
+    r"\[TEST\] smp_tlb PASS: remote_unmap_pf=OK munmap_reuse_pf=OK rw_to_ro_pf=OK "
+    r"concurrent_sd=(\d+) mmio_sd=OK leak=0"
+)
+
+SMP_STORM_RE = re.compile(
+    r"\[TEST\] smp_storm PASS: online=(\d+) total_nmi=(\d+) min_nmi=(\d+) "
+    r"nest_violations=0 locks=OK sd=(\d+) leak=0"
+)
+
 
 def qemu_debug_args(out):
     if os.environ.get("DIMON_QEMU_DEBUG") == "1" or os.environ.get("CI", "").lower() in ("1", "true", "yes"):
@@ -582,12 +606,194 @@ def run_smp_1e3a_case(root, kernel_elf, grub_cfg, out):
     print(f"PASS {label} (online={online} lockdep=5/5 mtx_cont={mtx_cont} mmio_sd=OK range_global_sd=OK downgrade_vs_upgrade=OK leak=0 desktop=OK)")
 
 
+def run_smp_locks_case(root, kernel_elf, grub_cfg, out):
+    """I.1: 4-CPU lock torture (SpinLock, spin_lock_irqsave, Mutex) + rank violation check."""
+    label = "smp_locks_q35_4cpu"
+    iso = make_test_iso(kernel_elf, grub_cfg, out / "iso_build", "test=smp_locks")
+    proc, log_f, serial, monitor, qemu_log = launch_qemu(
+        root, iso, out, machine="q35", cpu="qemu64,+smep,+smap", smp="4", ovmf=False
+    )
+    hmp = HMP(monitor)
+    try:
+        verify_desktop_responsive(hmp, out, label)
+    except Exception:
+        hmp.close()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+        log_f.close()
+        stop_watchdog(proc)
+        raise
+
+    serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
+    m = SMP_LOCKS_RE.search(serial_text)
+    assert m, f"[{label}] Missing [TEST] smp_locks PASS marker:\n{serial_text}"
+    online = int(m.group(1))
+    assert online == 4 and int(m.group(2)) == 6000 and int(m.group(4)) == 6000 and int(m.group(6)) == 1200, m.groups()
+    assert int(m.group(7)) > 0, f"[{label}] expected mutex contention > 0: {m.group(0)}"
+    print(
+        f"PASS {label} (online={online} spin={m.group(2)}[cont={m.group(3)}] "
+        f"irqspin={m.group(4)}[cont={m.group(5)}] mtx={m.group(6)}[cont={m.group(7)}] "
+        f"rank_check=OK leak=0 desktop=OK)"
+    )
+
+
+def run_smp_sched_case(root, kernel_elf, grub_cfg, out):
+    """I.2: SMP scheduler spread, forced migration, kernel+user affinity, cross-CPU wake & reap."""
+    label = "smp_sched_q35_4cpu"
+    iso = make_test_iso(kernel_elf, grub_cfg, out / "iso_build", "test=smp_sched")
+    proc, log_f, serial, monitor, qemu_log = launch_qemu(
+        root, iso, out, machine="q35", cpu="qemu64,+smep,+smap", smp="4", ovmf=False
+    )
+    hmp = HMP(monitor)
+    try:
+        verify_desktop_responsive(hmp, out, label)
+    except Exception:
+        hmp.close()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+        log_f.close()
+        stop_watchdog(proc)
+        raise
+
+    serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
+    assert "[USER] smp_aff PASS (narrow=OK cpu_check=OK widen_eperm=OK)" in serial_text, serial_text
+    assert re.search(r"\[USER\] Process pid=\d+ \(SMPAFF\.ELF\) exited \(code=0\)", serial_text), serial_text
+    m = SMP_SCHED_RE.search(serial_text)
+    assert m, f"[{label}] Missing [TEST] smp_sched PASS marker:\n{serial_text}"
+    online, migs, xcont = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    assert online == 4 and migs >= 6 and xcont >= 8, (online, migs, xcont)
+    print(
+        f"PASS {label} (online={online} all_cpus_ran=1 forced_mig={migs} "
+        f"aff_kern=OK aff_user=OK xcpu_wake=8[cont={xcont}] xcpu_reap=OK leak=0 desktop=OK)"
+    )
+
+
+def run_smp_fpu_case(root, kernel_elf, grub_cfg, out):
+    """I.4: User x87/SSE/AVX register isolation under repeated forced cross-CPU migrations."""
+    label = "smp_fpu_broadwell_4cpu"
+    iso = make_test_iso(kernel_elf, grub_cfg, out / "iso_build", "test=smp_fpu")
+    proc, log_f, serial, monitor, qemu_log = launch_qemu(
+        root, iso, out, machine="q35", cpu="Broadwell", smp="4", ovmf=False
+    )
+    hmp = HMP(monitor)
+    try:
+        verify_desktop_responsive(hmp, out, label)
+    except Exception:
+        hmp.close()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+        log_f.close()
+        stop_watchdog(proc)
+        raise
+
+    serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
+    assert "[FPU-MIG] PASS (x87=OK sse=OK avx=ON mxcsr=OK)" in serial_text, serial_text
+    assert "[FPU-B] PASS (x87=OK sse=OK avx=ON mxcsr=OK)" in serial_text, serial_text
+    assert "[FPU-MIG] FAIL" not in serial_text and "[FPU-B] FAIL" not in serial_text, serial_text
+    m = SMP_FPU_RE.search(serial_text)
+    assert m, f"[{label}] Missing [TEST] smp_fpu PASS marker:\n{serial_text}"
+    mode, avx, migs, cpus_used = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+    assert mode == "XSAVE" and avx == "ON" and migs >= 6 and cpus_used >= 2, m.groups()
+    print(
+        f"PASS {label} (mode={mode} avx={avx} forced_migrations={migs} "
+        f"user_cpus_used={cpus_used} x87+sse+avx+mxcsr=OK leak=0 desktop=OK)"
+    )
+
+
+def run_smp_tlb_case(root, kernel_elf, grub_cfg, out):
+    """I.5: Cross-CPU TLB shootdown torture (live unmap fault, munmap+reuse, RW->RO, concurrent, MMIO)."""
+    label = "smp_tlb_q35_4cpu"
+    iso = make_test_iso(kernel_elf, grub_cfg, out / "iso_build", "test=smp_tlb")
+    proc, log_f, serial, monitor, qemu_log = launch_qemu(
+        root, iso, out, machine="q35", cpu="qemu64,+smep,+smap", smp="4", ovmf=False
+    )
+    hmp = HMP(monitor)
+    try:
+        verify_desktop_responsive(hmp, out, label)
+    except Exception:
+        hmp.close()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+        log_f.close()
+        stop_watchdog(proc)
+        raise
+
+    serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
+    assert "[TLB-RD] FAIL" not in serial_text and "[TLB-UNMAP] FAIL" not in serial_text, serial_text
+    assert re.search(
+        r"\[USER\] Process pid=\d+ \(TLBRD\.ELF\) killed by exception 14 \(Page Fault \(#PF\)\).*CR2=0x80000000",
+        serial_text,
+    ), serial_text
+    assert re.search(
+        r"\[USER\] Process pid=\d+ \(TLBUNMAP\.ELF\) killed by exception 14 \(Page Fault \(#PF\)\)",
+        serial_text,
+    ), serial_text
+    assert re.search(
+        r"\[USER\] Process pid=\d+ \(TLBWR\.ELF\) killed by exception 14 \(Page Fault \(#PF\)\).*Err=0x7.*CR2=0x80000000",
+        serial_text,
+    ), serial_text
+    m = SMP_TLB_RE.search(serial_text)
+    assert m, f"[{label}] Missing [TEST] smp_tlb PASS marker:\n{serial_text}"
+    conc_sd = int(m.group(1))
+    assert conc_sd >= 192, f"[{label}] expected >=192 concurrent shootdowns, got {conc_sd}"
+    print(
+        f"PASS {label} (remote_unmap_pf=OK munmap_reuse_pf=OK rw_to_ro_pf=OK "
+        f"concurrent_sd={conc_sd} mmio_sd=OK leak=0 desktop=OK)"
+    )
+
+
+def run_smp_storm_case(root, kernel_elf, grub_cfg, out):
+    """I.6: Repeated HMP NMI storm during concurrent 4-CPU lock torture + TLB shootdowns."""
+    label = "smp_storm_q35_4cpu"
+    iso = make_test_iso(kernel_elf, grub_cfg, out / "iso_build", "test=smp_storm")
+    proc, log_f, serial, monitor, qemu_log = launch_qemu(
+        root, iso, out, machine="q35", cpu="qemu64,+smep,+smap", smp="4",
+        ovmf=False, wait_marker="[TEST] smp_storm_ready online=4",
+    )
+    hmp = HMP(monitor)
+    try:
+        for _ in range(6):
+            time.sleep(0.15)
+            hmp.cmd("nmi")
+        wait_for(
+            lambda: "Starting native C desktop" in serial.read_text(errors="replace"),
+            45,
+            f"[{label}] desktop start after smp_storm",
+            serial_path=serial,
+        )
+        verify_desktop_responsive(hmp, out, label)
+    except Exception:
+        hmp.close()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+        log_f.close()
+        stop_watchdog(proc)
+        raise
+
+    serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
+    m = SMP_STORM_RE.search(serial_text)
+    assert m, f"[{label}] Missing [TEST] smp_storm PASS marker:\n{serial_text}"
+    online, total_nmi, min_nmi, sd = (int(m.group(i)) for i in range(1, 5))
+    assert online == 4 and min_nmi >= 3 and total_nmi >= 12 and sd > 0, (online, total_nmi, min_nmi, sd)
+    print(
+        f"PASS {label} (online={online} total_nmi={total_nmi} min_nmi={min_nmi} "
+        f"nest_violations=0 locks=OK sd={sd} leak=0 desktop=OK)"
+    )
+
+
 def run_release_smp_checks(root, grub_cfg, out):
     rel_elf = root / "dimon-kernel.elf"
     assert rel_elf.exists(), f"missing release kernel {rel_elf}"
     nm = subprocess.run(["nm", str(rel_elf)], capture_output=True, text=True, check=True)
     for forbidden in ("selftest_smp", "selftest_smp_nmi", "selftest_panic_smp",
-                      "selftest_smp_1e3a", "lockdep_expect_violation",
+                      "selftest_smp_1e3a", "selftest_smp_locks", "selftest_smp_sched",
+                      "selftest_smp_fpu", "selftest_smp_tlb", "selftest_smp_storm",
+                      "lockdep_expect_violation",
                       "smp_test_unresponsive_ap", "smp_set_selftest_fail_ap",
                       "smp_trigger_selftest_panic"):
         assert forbidden not in nm.stdout, f"release ELF contains selftest symbol {forbidden}"
@@ -689,6 +895,13 @@ def main():
 
     # 5d. 1E-3a: Lockdep, sleeping mutexes, and cross-CPU TLB shootdown (MMIO, range/global, downgrade vs upgrade).
     run_smp_1e3a_case(root, kernel_elf, grub_cfg, out_base / "smp_1e3a")
+
+    # 5e. 1E-3b (I.1, I.2, I.4, I.5, I.6): Full 4-CPU SMP torture suites.
+    run_smp_locks_case(root, kernel_elf, grub_cfg, out_base / "smp_locks")
+    run_smp_sched_case(root, kernel_elf, grub_cfg, out_base / "smp_sched")
+    run_smp_fpu_case(root, kernel_elf, grub_cfg, out_base / "smp_fpu")
+    run_smp_tlb_case(root, kernel_elf, grub_cfg, out_base / "smp_tlb")
+    run_smp_storm_case(root, kernel_elf, grub_cfg, out_base / "smp_storm")
 
     # 6. x2APIC SMP (-smp 4 +x2apic) on q35 BIOS and q35 OVMF.
     for ovmf in (False, True):

@@ -173,7 +173,12 @@ REG_USER_ELFS = \
 	$(REG_BUILD)/user/FPUA.ELF \
 	$(REG_BUILD)/user/FPUB.ELF \
 	$(REG_BUILD)/user/FPUCLEAN.ELF \
-	$(REG_BUILD)/user/FSPAWNR.ELF
+	$(REG_BUILD)/user/FSPAWNR.ELF \
+	$(REG_BUILD)/user/SMPAFF.ELF \
+	$(REG_BUILD)/user/FPUMIG.ELF \
+	$(REG_BUILD)/user/TLBRD.ELF \
+	$(REG_BUILD)/user/TLBWR.ELF \
+	$(REG_BUILD)/user/TLBUNMAP.ELF
 
 REG_BAD_ELFS = \
 	TRUNC.ELF MAGIC.ELF CLASS32.ELF MACH.ELF OVERLAP.ELF WXSEG.ELF \
@@ -273,6 +278,26 @@ $(REG_BUILD)/user/FPUCLEAN.ELF: user/fpu_clean.c user/libdimon.h arch/x86/syscal
 $(REG_BUILD)/user/FSPAWNR.ELF: user/fs_spawner.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
 	$(APP_CC) $(USER_CFLAGS) -c user/fs_spawner.c -o $(REG_BUILD)/user/fs_spawner.o
 	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/fs_spawner.o
+
+$(REG_BUILD)/user/SMPAFF.ELF: user/smp_aff.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -c user/smp_aff.c -o $(REG_BUILD)/user/smp_aff.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/smp_aff.o
+
+$(REG_BUILD)/user/FPUMIG.ELF: user/fpu_mig.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/fpu_asm.o
+	$(APP_CC) $(USER_CFLAGS) -c user/fpu_mig.c -o $(REG_BUILD)/user/fpu_mig.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/fpu_asm.o $(REG_BUILD)/user/fpu_mig.o
+
+$(REG_BUILD)/user/TLBRD.ELF: user/tlb_vic.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -DTLB_VIC_MODE=1 -c user/tlb_vic.c -o $(REG_BUILD)/user/tlb_rd.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/tlb_rd.o
+
+$(REG_BUILD)/user/TLBWR.ELF: user/tlb_vic.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -DTLB_VIC_MODE=2 -c user/tlb_vic.c -o $(REG_BUILD)/user/tlb_wr.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/tlb_wr.o
+
+$(REG_BUILD)/user/TLBUNMAP.ELF: user/tlb_unmap.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
+	$(APP_CC) $(USER_CFLAGS) -c user/tlb_unmap.c -o $(REG_BUILD)/user/tlb_unmap.o
+	$(APP_CC) $(USER_LDFLAGS) -o $@ $(USER_RUNTIME_OBJS) $(REG_BUILD)/user/tlb_unmap.o
 
 $(REG_BUILD)/user/ASLRCHK.ELF: user/aslr_chk.c user/libdimon.h arch/x86/syscall.h $(USER_RUNTIME_OBJS)
 	$(APP_CC) $(USER_CFLAGS) -c user/aslr_chk.c -o $(REG_BUILD)/user/aslr_chk.o
