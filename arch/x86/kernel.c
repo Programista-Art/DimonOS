@@ -8136,23 +8136,130 @@ static void selftest_s0_3_sched_kill_race(void) {
     }
 }
 
+/* S0.4: Verify TLB shootdown ack-timeout IPI retry + g_tlb_lock timeout retry
+ * and permanent PMM frame quarantine (never freed or reallocated). */
+static void selftest_s0_4_tlb_quarantine(void) {
+    VmmAddressSpace *kas = vmm_kernel_as();
+    VmmAddressSpace as;
+    memset(&as, 0, sizeof(as));
+    if (vmm_as_create(&as) != 0) {
+        selftest_fail("smp_s0", "S0.4: vmm_as_create failed");
+    }
+
+    uint64_t pa1 = pmm_alloc_frame();
+    uint64_t pa2 = pmm_alloc_frame();
+    if (!pa1 || !pa2) {
+        selftest_fail("smp_s0", "S0.4: pmm_alloc_frame failed");
+    }
+    uintptr_t va1 = (uintptr_t)USER_MMAP_BASE;
+    uintptr_t va2 = (uintptr_t)(USER_MMAP_BASE + PAGE_SIZE);
+    if (vmm_as_map_user_page(&as, va1, pa1, PTE_WRITABLE | PTE_NX | PTE_OWNED) != 0 ||
+        vmm_as_map_user_page(&as, va2, pa2, PTE_WRITABLE | PTE_NX | PTE_OWNED) != 0) {
+        selftest_fail("smp_s0", "S0.4: vmm_as_map_user_page failed");
+    }
+    /* Load AS briefly so active_cpus != 0, then return to kernel AS. */
+    if (vmm_as_switch(&as) != 0 || vmm_as_switch(kas) != 0) {
+        selftest_fail("smp_s0", "S0.4: vmm_as_switch failed");
+    }
+
+    uint64_t free0   = pmm_free_frames();
+    uint64_t q0      = pmm_quarantined_frames();
+    uint64_t ack_to0 = vmm_tlb_ack_timeout_count();
+    uint64_t retry0  = vmm_tlb_ipi_retry_count();
+
+    /* Part A: Ack timeout -> IPI retries -> quarantine on unmap and AS destroy. */
+    vmm_tlb_selftest_set_inject(1);
+
+    uint64_t out_pa = 0xDEADBEEFULL;
+    if (vmm_as_unmap_user_page(&as, va1, &out_pa) != 0 || out_pa != 0ULL) {
+        vmm_tlb_selftest_set_inject(0);
+        selftest_fail("smp_s0", "S0.4: failed unmap did not suppress out_phys");
+    }
+    if (pmm_free_frames() != free0 ||
+        pmm_quarantined_frames() != q0 + 1ULL ||
+        !pmm_is_frame_quarantined(pa1) ||
+        vmm_tlb_ipi_retry_count() != retry0 + 3ULL ||
+        vmm_tlb_ack_timeout_count() != ack_to0 + 1ULL) {
+        vmm_tlb_selftest_set_inject(0);
+        selftest_fail("smp_s0", "S0.4: ack timeout did not retry IPIs and quarantine unmapped frame");
+    }
+
+    /* Defensive check: attempting pmm_free_frame on a quarantined frame must be a no-op. */
+    pmm_free_frame(pa1);
+    if (pmm_free_frames() != free0) {
+        vmm_tlb_selftest_set_inject(0);
+        selftest_fail("smp_s0", "S0.4: quarantined frame was freed by pmm_free_frame");
+    }
+
+    /* Destroying the AS under ack timeout must quarantine pa2 + PT + PD + PDPT + PML4 (5 frames). */
+    if (vmm_as_destroy(&as) != 0) {
+        vmm_tlb_selftest_set_inject(0);
+        selftest_fail("smp_s0", "S0.4: vmm_as_destroy failed under ack timeout");
+    }
+    if (pmm_free_frames() != free0 ||
+        pmm_quarantined_frames() != q0 + 6ULL ||
+        !pmm_is_frame_quarantined(pa2) ||
+        vmm_tlb_ipi_retry_count() != retry0 + 6ULL ||
+        vmm_tlb_ack_timeout_count() != ack_to0 + 2ULL) {
+        vmm_tlb_selftest_set_inject(0);
+        selftest_fail("smp_s0", "S0.4: vmm_as_destroy failed to quarantine leaf and page-table frames");
+    }
+
+    /* Part B: g_tlb_lock acquire timeout -> retries -> quarantine on thread stack free.
+     * Reuse slot 2 (whose KSTACK page tables are already allocated from S0.1..S0.3). */
+    vmm_tlb_selftest_set_inject(0);
+    void *stk = vmm_alloc_thread_stack(2, TH_STACK_BYTES);
+    if (!stk) selftest_fail("smp_s0", "S0.4: vmm_alloc_thread_stack(2) failed");
+
+    uint64_t free_stk = pmm_free_frames();
+    uint64_t q1       = pmm_quarantined_frames();
+    uint64_t lk_to0   = vmm_tlb_lock_timeout_count();
+
+    vmm_tlb_selftest_set_inject(2);
+    vmm_free_thread_stack(2);
+    vmm_tlb_selftest_set_inject(0);
+
+    size_t stk_pages = (TH_STACK_BYTES + PAGE_SIZE - 1ULL) / PAGE_SIZE;
+    if (vmm_tlb_lock_timeout_count() != lk_to0 + 1ULL ||
+        pmm_free_frames() != free_stk ||
+        pmm_quarantined_frames() != q1 + (uint64_t)stk_pages) {
+        selftest_fail("smp_s0", "S0.4: g_tlb_lock timeout did not quarantine thread stack frames");
+    }
+
+    /* Part C: Allocate and free 64 fresh frames and confirm none are quarantined. */
+    static uint64_t probe[64];
+    for (int i = 0; i < 64; i++) {
+        probe[i] = pmm_alloc_frame();
+        if (!probe[i] || probe[i] == pa1 || probe[i] == pa2 ||
+            pmm_is_frame_quarantined(probe[i])) {
+            selftest_fail("smp_s0", "S0.4: quarantined frame was reused by pmm_alloc_frame");
+        }
+    }
+    for (int i = 0; i < 64; i++) {
+        pmm_free_frame(probe[i]);
+    }
+}
+
 static void selftest_smp_s0(void) {
     uint64_t free_before = pmm_free_frames();
+    uint64_t q_before    = pmm_quarantined_frames();
     uint32_t online      = cpu_count_online();
     if (online < 4u) selftest_fail("smp_s0", "expected >= 4 online CPUs for smp_s0");
 
     selftest_s0_1_mutex_kill();
     selftest_s0_2_safe_kill();
     selftest_s0_3_sched_kill_race();
+    selftest_s0_4_tlb_quarantine();
 
     if (atomic_load_acquire(&g_zombie_count) != 0) {
         selftest_fail("smp_s0", "non-zero g_zombie_count after smp_s0");
     }
-    if (pmm_free_frames() != free_before) {
+    uint64_t q_delta = pmm_quarantined_frames() - q_before;
+    if (pmm_free_frames() + q_delta != free_before) {
         selftest_fail("smp_s0", "frame leak after smp_s0");
     }
-    serial_printf("[TEST] smp_s0 PASS: online=%u s0_1_mutex_kill=OK s0_2_safe_kill=OK s0_3_kill_race=OK zombies=0 leak=0\n",
-                  (unsigned)online);
+    serial_printf("[TEST] smp_s0 PASS: online=%u s0_1_mutex_kill=OK s0_2_safe_kill=OK s0_3_kill_race=OK s0_4_tlb_quarantine=%llu zombies=0 leak=0\n",
+                  (unsigned)online, (unsigned long long)q_delta);
 }
 #endif
 
