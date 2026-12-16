@@ -58,6 +58,11 @@ void ipi_ping_c_handler(void);
 void ipi_tlb_c_handler(void);
 void ipi_resched_c_handler(void);
 
+/* 1E-3b: SMP scheduler handoff callbacks (implemented in arch/x86/kernel.c). */
+int  smp_sched_is_enabled(void);
+void smp_ap_sched_enter(void) __attribute__((noreturn));
+void sched_resched_from_irq(void);
+
 #ifdef DIMON_SELFTEST
 /* Selftest hook: run the real INIT-SIPI-SIPI timeout path targeting a non-existent
  * APIC ID and return the resulting CpuState (expected: CPU_FAILED) without hanging. */

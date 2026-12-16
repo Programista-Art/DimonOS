@@ -123,7 +123,7 @@ def verify_usermode_log(text, label):
     assert "KERNEL PANIC" not in text, text
     assert "[TEST] usermode FAIL" not in text, text
     assert "[USER] syscall_neg FAIL" not in text, text
-    assert "[DimonOS] Syscall ABI v3 active" in text, text
+    assert "[DimonOS] Syscall ABI v4 active" in text, text
 
     # Batch 1: concurrent user processes A & B interleaved via yield + debug_write.
     for tag in ("A", "B"):

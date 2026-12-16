@@ -36,6 +36,18 @@ int64_t dimon_spawn_limit(const char *path, uint64_t max_pages) {
     return dimon_syscall2(DIMON_SYS_SPAWN, (uint64_t)(uintptr_t)path, max_pages);
 }
 
+int64_t dimon_set_affinity(uint64_t cpu_mask) {
+    return dimon_syscall1(DIMON_SYS_SET_AFFINITY, cpu_mask);
+}
+
+int64_t dimon_get_affinity(void) {
+    return dimon_syscall0(DIMON_SYS_GET_AFFINITY);
+}
+
+int64_t dimon_get_cpu(void) {
+    return dimon_syscall0(DIMON_SYS_GET_CPU);
+}
+
 size_t dimon_strlen(const char *s) {
     size_t n = 0;
     while (s[n] != '\0') n++;
