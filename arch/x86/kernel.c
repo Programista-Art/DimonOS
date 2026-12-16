@@ -2313,7 +2313,7 @@ static void sched_enqueue_thread_pinned(Thread *t, int send_ipi, int already_pin
     uint32_t self_idx = (self && self->self == self) ? self->cpu_index : dst_idx;
     if (self && self->self == self && dst_idx == self_idx) {
         Thread *cur = (Thread *)self->current_thread;
-        if (cur && cur->is_idle) {
+        if (cur && (cur->is_idle || send_ipi)) {
             atomic_store_release(&self->need_resched, 1);
         }
     }
@@ -2972,11 +2972,21 @@ void thread_tick(void) {
     if (!cpu || cpu->self != cpu) return;
     Thread *cur = (Thread *)cpu->current_thread;
     if (!cur) return;
-    if (preempt_count_get() != 0 || irq_depth_get() != 0) return;
 
     if (!cur->is_idle) {
         cur->ticks++;
         cpu->slice++;
+    }
+
+    int tick_need = (cpu->slice >= TH_TICK_SLICE) ||
+                    (cur->is_idle && atomic_load_acquire(&cpu->rq.count) > 0u) ||
+                    (!cur->is_idle && (atomic_load_acquire(&cur->affinity_mask) & (1ULL << cpu->cpu_index)) == 0ULL);
+
+    if (preempt_count_get() != 0 || irq_depth_get() != 0) {
+        if (tick_need) {
+            atomic_store_release(&cpu->need_resched, 1);
+        }
+        return;
     }
 
     /* Periodic pull balancing every SCHED_BALANCE_PERIOD ms (with hysteresis >= 2). */
@@ -2985,10 +2995,7 @@ void thread_tick(void) {
         sched_try_pull_balance(cpu);
     }
 
-    int need = (cpu->slice >= TH_TICK_SLICE) ||
-               (atomic_load_acquire(&cpu->need_resched) != 0) ||
-               (cur->is_idle && atomic_load_acquire(&cpu->rq.count) > 0u) ||
-               (!cur->is_idle && (atomic_load_acquire(&cur->affinity_mask) & (1ULL << cpu->cpu_index)) == 0ULL);
+    int need = tick_need || (atomic_load_acquire(&cpu->need_resched) != 0);
     if (need) {
         schedule_locked(0);
     }
@@ -3002,6 +3009,30 @@ void sched_resched_from_irq(void) {
     if (!cpu->current_thread) return;
     if (preempt_count_get() != 0 || irq_depth_get() != 0) return;
     schedule_locked(0);
+}
+
+static uint64_t g_sched_preempt_unlock_count = 0ULL;
+
+/* S0.6: Called from spin_unlock() / spin_unlock_irqrestore() / preempt_enable()
+ * when preempt_count drops to 0 with IF=1, irq_depth == 0, nmi_depth == 0, and
+ * need_resched != 0. Invokes schedule_locked(0) directly (not voluntary exit). */
+void sched_preempt_schedule(void) {
+    if (!atomic_load_acquire(&g_smp_sched_enabled)) return;
+    if (kernel_panic_is_active()) return;
+    uintptr_t fl = irq_save();
+    if ((fl & 0x200ULL) == 0ULL) {
+        irq_restore(fl);
+        return;
+    }
+    for (;;) {
+        CpuLocal *cpu = this_cpu();
+        if (!cpu || cpu->self != cpu || !cpu->current_thread) break;
+        if (cpu->preempt_count != 0 || cpu->irq_depth != 0 || cpu->nmi_depth != 0) break;
+        if (atomic_load_acquire(&cpu->need_resched) == 0) break;
+        atomic_fetch_add_relaxed(&g_sched_preempt_unlock_count, 1ULL);
+        schedule_locked(0);
+    }
+    irq_restore(fl);
 }
 
 /* Cooperative yield (used by workers and mutex/wait loops). */
@@ -8262,6 +8293,163 @@ static void selftest_s0_5_get_affinity(void) {
     atomic_store_release(&g_selftest_get_aff_or_mask, 0ULL);
 }
 
+/* S0.6: Verify immediate preemption when preempt_count drops to 0 with IF=1
+ * and need_resched set in spin_unlock(), preempt_enable(), and
+ * spin_unlock_irqrestore(), while staying strictly out of IRQ and IF=0 context. */
+static SpinLock g_s06_spin = SPINLOCK_INIT_RANK(LOCK_RANK_TEST_SPIN1, "s06_spin");
+static int      g_s06_stage = 0;
+static int      g_s06_waiter1_ran = 0;
+static int      g_s06_waiter2_ran = 0;
+static int      g_s06_waiter3_ran = 0;
+static int      g_s06_fail_code = 0;
+
+static void selftest_s06_waiter1_fn(void) { atomic_store_release(&g_s06_waiter1_ran, 1); }
+static void selftest_s06_waiter2_fn(void) { atomic_store_release(&g_s06_waiter2_ran, 1); }
+static void selftest_s06_waiter3_fn(void) { atomic_store_release(&g_s06_waiter3_ran, 1); }
+
+static void selftest_s06_holder_fn(void) {
+    CpuLocal *cpu = this_cpu();
+    /* 1. spin_unlock() immediate preemption on remote reschedule IPI. */
+    spin_lock(&g_s06_spin);
+    atomic_store_release(&g_s06_stage, 1);
+    while (atomic_load_acquire(&cpu->need_resched) == 0) {
+        cpu_relax();
+    }
+    if (atomic_load_acquire(&g_s06_waiter1_ran) != 0) {
+        spin_unlock(&g_s06_spin);
+        atomic_store_release(&g_s06_fail_code, 1);
+        return;
+    }
+    spin_unlock(&g_s06_spin);
+    if (atomic_load_acquire(&g_s06_waiter1_ran) != 1) {
+        atomic_store_release(&g_s06_fail_code, 2);
+        return;
+    }
+
+    /* 2. Nested preempt_disable() depth 2 -> inner preempt_enable() must NOT
+     *    preempt; outer preempt_enable() (1 -> 0) MUST preempt immediately. */
+    preempt_disable();
+    preempt_disable();
+    atomic_store_release(&g_s06_stage, 2);
+    while (atomic_load_acquire(&cpu->need_resched) == 0) {
+        cpu_relax();
+    }
+    if (atomic_load_acquire(&g_s06_waiter2_ran) != 0) {
+        preempt_enable();
+        preempt_enable();
+        atomic_store_release(&g_s06_fail_code, 3);
+        return;
+    }
+    preempt_enable(); /* depth 2 -> 1 */
+    if (atomic_load_acquire(&g_s06_waiter2_ran) != 0) {
+        preempt_enable();
+        atomic_store_release(&g_s06_fail_code, 4);
+        return;
+    }
+    preempt_enable(); /* depth 1 -> 0 -> immediate preempt */
+    if (atomic_load_acquire(&g_s06_waiter2_ran) != 1) {
+        atomic_store_release(&g_s06_fail_code, 5);
+        return;
+    }
+
+    /* 3. IRQ context (irq_depth > 0) and IF=0 MUST NOT preempt on unlock/enable;
+     *    subsequent spin_unlock_irqrestore() restoring IF=1 MUST preempt immediately. */
+    irq_enter();
+    spin_lock(&g_s06_spin);
+    atomic_store_release(&g_s06_stage, 3);
+    while (atomic_load_acquire(&cpu->need_resched) == 0) {
+        cpu_relax();
+    }
+    spin_unlock(&g_s06_spin); /* preempt_count 1->0, IF=1, irq_depth=1 -> NO preempt */
+    if (atomic_load_acquire(&g_s06_waiter3_ran) != 0 ||
+        atomic_load_acquire(&cpu->need_resched) == 0) {
+        irq_exit();
+        atomic_store_release(&g_s06_fail_code, 6);
+        return;
+    }
+
+    uintptr_t fl = irq_save(); /* fl has IF=1; now IF=0 */
+    irq_exit();                /* irq_depth 1->0 while IF=0 */
+    preempt_disable();
+    preempt_enable();          /* preempt_count 1->0, irq_depth=0, IF=0 -> NO preempt */
+    if (atomic_load_acquire(&g_s06_waiter3_ran) != 0 ||
+        atomic_load_acquire(&cpu->need_resched) == 0) {
+        irq_restore(fl);
+        atomic_store_release(&g_s06_fail_code, 7);
+        return;
+    }
+
+    spin_lock(&g_s06_spin);
+    spin_unlock_irqrestore(&g_s06_spin, fl); /* preempt_count 1->0 + IF=1 -> immediate preempt */
+    if (atomic_load_acquire(&g_s06_waiter3_ran) != 1) {
+        atomic_store_release(&g_s06_fail_code, 8);
+        return;
+    }
+    atomic_store_release(&g_s06_stage, 4);
+}
+
+static void selftest_s0_6_preempt_latency(void) {
+    uint64_t unlock_resched0 = atomic_load_acquire(&g_sched_preempt_unlock_count);
+
+    for (int iter = 0; iter < 2; iter++) {
+        atomic_store_release(&g_s06_stage, 0);
+        atomic_store_release(&g_s06_waiter1_ran, 0);
+        atomic_store_release(&g_s06_waiter2_ran, 0);
+        atomic_store_release(&g_s06_waiter3_ran, 0);
+        atomic_store_release(&g_s06_fail_code, 0);
+
+        int hpid = thread_create_affinity("s06_hld", selftest_s06_holder_fn, 1ULL << 1);
+        if (hpid <= 0) selftest_fail("smp_s0", "S0.6: failed to spawn holder");
+
+        uint32_t t0 = kernel_get_ticks_ms();
+        while (atomic_load_acquire(&g_s06_stage) < 1) {
+            if (kernel_get_ticks_ms() - t0 > 3000u) selftest_fail("smp_s0", "S0.6: stage 1 timeout");
+            selftest_pause_yield();
+        }
+        int w1 = thread_create_affinity("s06_w1", selftest_s06_waiter1_fn, 1ULL << 1);
+        if (w1 <= 0) selftest_fail("smp_s0", "S0.6: failed to spawn waiter1");
+
+        t0 = kernel_get_ticks_ms();
+        while (atomic_load_acquire(&g_s06_stage) < 2 && atomic_load_acquire(&g_s06_fail_code) == 0) {
+            if (kernel_get_ticks_ms() - t0 > 3000u) selftest_fail("smp_s0", "S0.6: stage 2 timeout");
+            selftest_pause_yield();
+        }
+        if (atomic_load_acquire(&g_s06_fail_code) != 0) {
+            selftest_fail("smp_s0", "S0.6: spin_unlock immediate preemption check failed");
+        }
+        int w2 = thread_create_affinity("s06_w2", selftest_s06_waiter2_fn, 1ULL << 1);
+        if (w2 <= 0) selftest_fail("smp_s0", "S0.6: failed to spawn waiter2");
+
+        t0 = kernel_get_ticks_ms();
+        while (atomic_load_acquire(&g_s06_stage) < 3 && atomic_load_acquire(&g_s06_fail_code) == 0) {
+            if (kernel_get_ticks_ms() - t0 > 3000u) selftest_fail("smp_s0", "S0.6: stage 3 timeout");
+            selftest_pause_yield();
+        }
+        if (atomic_load_acquire(&g_s06_fail_code) != 0) {
+            selftest_fail("smp_s0", "S0.6: preempt_enable immediate preemption check failed");
+        }
+        int w3 = thread_create_affinity("s06_w3", selftest_s06_waiter3_fn, 1ULL << 1);
+        if (w3 <= 0) selftest_fail("smp_s0", "S0.6: failed to spawn waiter3");
+
+        int pids[4] = { hpid, w1, w2, w3 };
+        selftest_wait_pids_free(pids, 4, 5000u, "smp_s0");
+
+        int fc = atomic_load_acquire(&g_s06_fail_code);
+        if (fc != 0 || atomic_load_acquire(&g_s06_stage) != 4) {
+            serial_printf("[TEST] smp_s0 S0.6 FAIL: fail_code=%d stage=%d\n",
+                          fc, atomic_load_acquire(&g_s06_stage));
+            selftest_fail("smp_s0", "S0.6: unlock/IRQ/IF preemption check failed");
+        }
+    }
+
+    uint64_t unlock_delta = atomic_load_acquire(&g_sched_preempt_unlock_count) - unlock_resched0;
+    if (unlock_delta < 4ULL) {
+        serial_printf("[TEST] smp_s0 S0.6 FAIL: unlock_resched_delta=%llu (< 4)\n",
+                      (unsigned long long)unlock_delta);
+        selftest_fail("smp_s0", "S0.6: expected >= 4 synchronous unlock/preempt_enable reschedules");
+    }
+}
+
 static void selftest_smp_s0(void) {
     uint64_t free_before = pmm_free_frames();
     uint64_t q_before    = pmm_quarantined_frames();
@@ -8273,6 +8461,7 @@ static void selftest_smp_s0(void) {
     selftest_s0_3_sched_kill_race();
     selftest_s0_4_tlb_quarantine();
     selftest_s0_5_get_affinity();
+    selftest_s0_6_preempt_latency();
 
     if (atomic_load_acquire(&g_zombie_count) != 0) {
         selftest_fail("smp_s0", "non-zero g_zombie_count after smp_s0");
@@ -8281,7 +8470,7 @@ static void selftest_smp_s0(void) {
     if (pmm_free_frames() + q_delta != free_before) {
         selftest_fail("smp_s0", "frame leak after smp_s0");
     }
-    serial_printf("[TEST] smp_s0 PASS: online=%u s0_1_mutex_kill=OK s0_2_safe_kill=OK s0_3_kill_race=OK s0_4_tlb_quarantine=%llu s0_5_get_aff=OK zombies=0 leak=0\n",
+    serial_printf("[TEST] smp_s0 PASS: online=%u s0_1_mutex_kill=OK s0_2_safe_kill=OK s0_3_kill_race=OK s0_4_tlb_quarantine=%llu s0_5_get_aff=OK s0_6_preempt=OK zombies=0 leak=0\n",
                   (unsigned)online, (unsigned long long)q_delta);
 }
 #endif

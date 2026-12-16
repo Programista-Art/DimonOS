@@ -142,6 +142,7 @@ int       sched_kernel_should_abort_sleep(void);
 void      sched_kernel_thread_exit(void) __attribute__((noreturn));
 void      sched_sleep_unlock_waitq(SpinLock *waitq_lock, uintptr_t irq_flags);
 void      sched_wakeup_thread(void *th);
+void      sched_preempt_schedule(void);
 void      sched_thread_mutex_push(void *th, const void *m, uint16_t rank,
                                   const char *name, uint64_t rip);
 void      sched_thread_mutex_pop(void *th, const void *m);

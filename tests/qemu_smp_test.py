@@ -95,7 +95,7 @@ SMP_STORM_RE = re.compile(
 )
 
 SMP_S0_RE = re.compile(
-    r"\[TEST\] smp_s0 PASS: online=(\d+) s0_1_mutex_kill=OK s0_2_safe_kill=OK s0_3_kill_race=OK s0_4_tlb_quarantine=(\d+) s0_5_get_aff=OK zombies=0 leak=0"
+    r"\[TEST\] smp_s0 PASS: online=(\d+) s0_1_mutex_kill=OK s0_2_safe_kill=OK s0_3_kill_race=OK s0_4_tlb_quarantine=(\d+) s0_5_get_aff=OK s0_6_preempt=OK zombies=0 leak=0"
 )
 
 
@@ -832,6 +832,7 @@ def run_release_smp_checks(root, grub_cfg, out):
                       "selftest_s0_3_sched_kill_race", "selftest_s03_force_zombie",
                       "selftest_s0_4_tlb_quarantine", "vmm_tlb_selftest_set_inject",
                       "selftest_s0_5_get_affinity", "g_selftest_get_aff_or_mask",
+                      "selftest_s0_6_preempt_latency",
                       "lockdep_expect_violation",
                       "smp_test_unresponsive_ap", "smp_set_selftest_fail_ap",
                       "smp_trigger_selftest_panic"):
