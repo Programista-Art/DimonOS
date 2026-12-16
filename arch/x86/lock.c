@@ -453,6 +453,7 @@ void mutex_lock(Mutex *m) {
         if (m->owner == NULL) {
             atomic_store_release(&m->owner, cur);
             m->acquires++;
+            sched_thread_mutex_push(cur, m, m->rank, m->name, rip);
             spin_unlock_irqrestore(&m->waitq_lock, fl);
             break;
         }
@@ -492,6 +493,8 @@ void mutex_lock(Mutex *m) {
         sched_thread_wait_cancel_barrier(cur);
 
         if (atomic_load_acquire(&m->owner) == cur) {
+            /* Ownership and held_mutex_depth were transferred atomically by
+             * mutex_unlock() under waitq_lock during direct handoff. */
             break;
         }
         if (sched_kernel_should_abort_sleep()) {
@@ -499,12 +502,6 @@ void mutex_lock(Mutex *m) {
         }
         fl = spin_lock_irqsave(&m->waitq_lock);
     }
-
-#ifdef DIMON_SELFTEST
-    sched_thread_mutex_push(cur, m, m->rank, m->name, rip);
-#else
-    (void)rip;
-#endif
 }
 
 int mutex_remove_waiter(Mutex *m, void *th) {
@@ -559,6 +556,7 @@ void mutex_unlock(Mutex *m) {
 #endif
     }
 
+    sched_thread_mutex_pop(cur, m);
     void *next = m->wait_head;
     if (next) {
         m->wait_head = sched_thread_get_wait_next(next);
@@ -567,14 +565,12 @@ void mutex_unlock(Mutex *m) {
         sched_thread_set_wait_mutex(next, NULL);
         atomic_store_release(&m->owner, next);
         m->acquires++;
+        sched_thread_mutex_push(next, m, m->rank, m->name, sched_thread_get_wait_rip(next));
     } else {
         atomic_store_release(&m->owner, NULL);
     }
     spin_unlock_irqrestore(&m->waitq_lock, fl);
 
-#ifdef DIMON_SELFTEST
-    sched_thread_mutex_pop(cur, m);
-#endif
     if (next) {
         sched_wakeup_thread(next);
     }

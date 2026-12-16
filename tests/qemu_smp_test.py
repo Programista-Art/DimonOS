@@ -95,7 +95,7 @@ SMP_STORM_RE = re.compile(
 )
 
 SMP_S0_RE = re.compile(
-    r"\[TEST\] smp_s0 PASS: online=(\d+) s0_1_mutex_kill=OK zombies=0 leak=0"
+    r"\[TEST\] smp_s0 PASS: online=(\d+) s0_1_mutex_kill=OK s0_2_safe_kill=OK zombies=0 leak=0"
 )
 
 
@@ -824,7 +824,7 @@ def run_release_smp_checks(root, grub_cfg, out):
     for forbidden in ("selftest_smp", "selftest_smp_nmi", "selftest_panic_smp",
                       "selftest_smp_1e3a", "selftest_smp_locks", "selftest_smp_sched",
                       "selftest_smp_fpu", "selftest_smp_tlb", "selftest_smp_storm",
-                      "selftest_smp_s0", "selftest_s0_1_mutex_kill",
+                      "selftest_smp_s0", "selftest_s0_1_mutex_kill", "selftest_s0_2_safe_kill",
                       "lockdep_expect_violation",
                       "smp_test_unresponsive_ap", "smp_set_selftest_fail_ap",
                       "smp_trigger_selftest_panic"):

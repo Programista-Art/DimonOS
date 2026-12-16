@@ -1814,10 +1814,41 @@ static void term_exec(char *cmdline) {
         }
     } else if (str_eq(argv[0], "kill")) {
         if (argc < 2) { term_print("kill <pid>"); return; }
-        int pid = 0;
         char *p = argv[1];
-        while (*p >= '0' && *p <= '9') { pid = pid * 10 + (*p - '0'); p++; }
-        term_print(thread_kill(pid) == 0 ? "killed" : "kill: no such pid");
+        int neg = 0;
+        if (*p == '-') { neg = 1; p++; }
+        if (*p < '0' || *p > '9') { term_print("kill: invalid pid"); return; }
+        int pid = 0;
+        while (*p >= '0' && *p <= '9') {
+            if (pid < 100000) pid = pid * 10 + (*p - '0');
+            p++;
+        }
+        if (*p != '\0') { term_print("kill: invalid pid"); return; }
+        if (neg) pid = -pid;
+        if (pid == 0) {
+            term_print("kill: refused (cannot kill desktop thread pid 0)");
+            return;
+        }
+        if (pid < 0) {
+            term_print("kill: refused (cannot kill idle thread)");
+            return;
+        }
+        int rc = thread_kill(pid);
+        char num[12];
+        num_to_dec(pid, num);
+        if (rc == THREAD_KILL_OK) {
+            str_copy(out, "kill: queued safe-point kill for pid ");
+            str_append(out, num, sizeof(out));
+            term_print(out);
+        } else if (rc == THREAD_KILL_REFUSED) {
+            str_copy(out, "kill: refused protected pid ");
+            str_append(out, num, sizeof(out));
+            term_print(out);
+        } else {
+            str_copy(out, "kill: no such pid ");
+            str_append(out, num, sizeof(out));
+            term_print(out);
+        }
     } else {
         str_copy(out, "Unknown: ");
         str_append(out, argv[0], sizeof(out));

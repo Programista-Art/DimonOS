@@ -99,6 +99,10 @@ void thread_yield(void);
 int  thread_create(const char *name, void (*entry)(void));
 int  thread_count(void);
 int  thread_info(int idx, int *pid, const char **name, int *state, uint64_t *ticks);
+#define THREAD_KILL_OK       0
+#define THREAD_KILL_NO_PID  -1
+#define THREAD_KILL_REFUSED -2
+
 int  thread_kill(int pid);
 uint32_t thread_uptime_secs(void);
 
