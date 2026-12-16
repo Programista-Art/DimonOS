@@ -34,6 +34,8 @@ import sys
 import time
 from pathlib import Path
 
+from qemu_watchdog import HARD_CASE_TIMEOUT, attach_watchdog, read_serial_tail, stop_watchdog
+
 WIDTH = 800
 TITLE = (0x25, 0x63, 0xEB)
 
@@ -127,17 +129,14 @@ def pixel(data, x, y):
     return tuple(data[pos:pos + 3])
 
 
-def wait_for(predicate, timeout, description):
-    elapsed = 0.0
-    prev = time.monotonic()
-    while elapsed < timeout:
+def wait_for(predicate, timeout, description, serial_path=None):
+    end = time.monotonic() + min(float(timeout), HARD_CASE_TIMEOUT)
+    while time.monotonic() < end:
         if predicate():
             return
         time.sleep(0.05)
-        now = time.monotonic()
-        elapsed += min(max(0.0, now - prev), 1.0)
-        prev = now
-    raise AssertionError(f"timeout waiting for {description}")
+    tail = f"\n--- serial.log tail ---\n{read_serial_tail(serial_path)}" if serial_path else ""
+    raise AssertionError(f"timeout waiting for {description}{tail}")
 
 
 def get_qemu_version():
@@ -240,15 +239,20 @@ def launch_qemu(root, iso, out, machine="pc", cpu="qemu64,+smep,+smap", smp="4",
 
         log_f = qemu_log.open("w")
         proc = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT)
+        wd = attach_watchdog(proc, serial, out.name, HARD_CASE_TIMEOUT)
 
         def wait_boot(pred, timeout, desc):
-            elapsed = 0.0
-            prev = time.monotonic()
-            while elapsed < timeout:
+            end = time.monotonic() + min(float(timeout), HARD_CASE_TIMEOUT)
+            while time.monotonic() < end:
                 if pred():
                     return True
+                if wd.timed_out:
+                    log_f.close()
+                    wd.stop()
+                    wd.check()
                 if proc.poll() is not None:
-                    ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+                    wd.stop()
+                    ser = read_serial_tail(serial)
                     qlog = qemu_log.read_text(errors="replace") if qemu_log.exists() else ""
                     log_f.close()
                     if attempt == 0 and proc.returncode == -11 and "DimonOS-64 Native Bare-Metal Kernel" not in ser:
@@ -256,12 +260,10 @@ def launch_qemu(root, iso, out, machine="pc", cpu="qemu64,+smep,+smap", smp="4",
                         return False
                     raise AssertionError(
                         f"QEMU exited prematurely (rc={proc.returncode}) waiting for {desc}.\n"
-                        f"--- qemu.log ---\n{qlog}\n--- serial.log ---\n{ser}"
+                        f"--- qemu.log ---\n{qlog}\n--- serial.log tail ---\n{ser}"
                     )
                 time.sleep(0.08)
-                now = time.monotonic()
-                elapsed += min(max(0.0, now - prev), 1.0)
-                prev = now
+            wd.stop()
             proc.terminate()
             try:
                 proc.wait(timeout=3)
@@ -269,9 +271,9 @@ def launch_qemu(root, iso, out, machine="pc", cpu="qemu64,+smep,+smap", smp="4",
                 proc.kill()
                 proc.wait(timeout=3)
             log_f.close()
-            ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+            ser = read_serial_tail(serial)
             qlog = qemu_log.read_text(errors="replace") if qemu_log.exists() else ""
-            raise AssertionError(f"timeout waiting for {desc}:\n--- qemu.log ---\n{qlog}\n--- serial.log ---\n{ser}")
+            raise AssertionError(f"timeout waiting for {desc}:\n--- qemu.log ---\n{qlog}\n--- serial.log tail ---\n{ser}")
 
         timeout_boot = 90 if ovmf else 45
         if not wait_boot(monitor.exists, 10, "monitor socket"):
@@ -304,6 +306,7 @@ def shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label):
                 proc.kill()
                 proc.wait(timeout=3)
         log_f.close()
+        stop_watchdog(proc)
 
     assert proc.returncode == 0, f"[{label}] QEMU exit rc={proc.returncode}"
     serial_text = serial.read_text(errors="replace")
@@ -375,6 +378,7 @@ def run_smp_selftest_case(root, iso, out, label, machine, smp, expect_online,
             proc.terminate()
             proc.wait(timeout=3)
         log_f.close()
+        stop_watchdog(proc)
         raise
 
     serial_text, qemu_text = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
@@ -438,6 +442,7 @@ def run_smp_nmi_case(root, kernel_elf, grub_cfg, out):
             proc.terminate()
             proc.wait(timeout=3)
         log_f.close()
+        stop_watchdog(proc)
         raise
 
     serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
@@ -476,6 +481,7 @@ def run_smp_fail_ap_nmi_case(root, kernel_elf, grub_cfg, out):
             proc.terminate()
             proc.wait(timeout=3)
         log_f.close()
+        stop_watchdog(proc)
         raise
 
     serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
@@ -522,6 +528,7 @@ def run_panic_smp_case(root, kernel_elf, grub_cfg, out):
             proc.terminate()
             proc.wait(timeout=3)
         log_f.close()
+        stop_watchdog(proc)
 
     serial_text = serial.read_text(errors="replace")
     assert serial_text.count("*** KERNEL PANIC") == 1, f"[{label}] expected exactly 1 panic banner:\n{serial_text}"
@@ -563,6 +570,7 @@ def run_smp_1e3a_case(root, kernel_elf, grub_cfg, out):
             proc.terminate()
             proc.wait(timeout=3)
         log_f.close()
+        stop_watchdog(proc)
         raise
 
     serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)

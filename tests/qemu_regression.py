@@ -13,6 +13,8 @@ import time
 import zlib
 from pathlib import Path
 
+from qemu_watchdog import HARD_CASE_TIMEOUT, QemuCaseWatchdog, read_serial_tail
+
 WIDTH = 800
 TITLE = (0x25, 0x63, 0xEB)
 BG = (0x1E, 0x24, 0x30)
@@ -138,22 +140,26 @@ def main():
         "-monitor", f"unix:{monitor},server=on,wait=off", "-no-reboot",
     ] + qemu_debug_args(out)
     proc = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    wd = QemuCaseWatchdog(proc, serial, "qemu_regression", HARD_CASE_TIMEOUT)
     hmp = None
     shutdown_succeeded = False
     try:
         def wait_boot(pred, timeout, desc):
-            end = time.monotonic() + timeout
+            end = time.monotonic() + min(float(timeout), HARD_CASE_TIMEOUT)
             while time.monotonic() < end:
                 if pred():
                     return
+                if wd.timed_out:
+                    wd.stop()
+                    wd.check()
                 if proc.poll() is not None:
-                    ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+                    ser = read_serial_tail(serial)
                     raise AssertionError(
                         f"QEMU exited prematurely (rc={proc.returncode}) while waiting for {desc}.\n"
-                        f"--- serial.log ---\n{ser}"
+                        f"--- serial.log tail ---\n{ser}"
                     )
                 time.sleep(0.05)
-            raise AssertionError(f"timeout waiting for {desc}")
+            raise AssertionError(f"timeout waiting for {desc}:\n--- serial.log tail ---\n{read_serial_tail(serial)}")
 
         wait_boot(monitor.exists, 5, "QEMU monitor socket")
         wait_boot(lambda: serial.exists() and
@@ -232,6 +238,8 @@ def main():
             proc.terminate()
             proc.wait(timeout=3)
         log.close()
+        wd.stop()
+        wd.check()
 
     assert shutdown_succeeded, "QEMU did not reach the tested shutdown terminal condition"
     assert proc.returncode == 0, f"QEMU ACPI exit status {proc.returncode}; see {qemu_log}"

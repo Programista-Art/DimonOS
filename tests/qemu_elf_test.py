@@ -36,6 +36,8 @@ import sys
 import time
 from pathlib import Path
 
+from qemu_watchdog import HARD_CASE_TIMEOUT, QemuCaseWatchdog, read_serial_tail
+
 WIDTH = 800
 TITLE = (0x25, 0x63, 0xEB)
 
@@ -183,20 +185,24 @@ def main():
 
     log = qemu_log.open("w")
     proc = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    wd = QemuCaseWatchdog(proc, serial, "elf_suite", HARD_CASE_TIMEOUT)
     hmp = None
     try:
         def wait_boot(pred, timeout, desc):
-            end = time.monotonic() + timeout
+            end = time.monotonic() + min(float(timeout), HARD_CASE_TIMEOUT)
             while time.monotonic() < end:
                 if pred():
                     return
+                if wd.timed_out:
+                    wd.stop()
+                    wd.check()
                 if proc.poll() is not None:
-                    ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+                    ser = read_serial_tail(serial)
                     raise AssertionError(
                         f"[elf] QEMU exited prematurely (rc={proc.returncode}) waiting for {desc}:\n{ser}"
                     )
                 time.sleep(0.1)
-            ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+            ser = read_serial_tail(serial)
             raise AssertionError(f"[elf] timeout waiting for {desc}:\n{ser}")
 
         wait_boot(monitor.exists, 10, "elf monitor socket")
@@ -230,6 +236,8 @@ def main():
                 proc.kill()
                 proc.wait(timeout=3)
         log.close()
+        wd.stop()
+        wd.check()
 
     assert proc.returncode == 0, f"[elf] QEMU exit status {proc.returncode}; see {qemu_log}"
     text = serial.read_text(errors="replace")

@@ -29,6 +29,8 @@ import sys
 import time
 from pathlib import Path
 
+from qemu_watchdog import HARD_CASE_TIMEOUT, QemuCaseWatchdog, read_serial_tail
+
 WIDTH = 800
 TITLE = (0x25, 0x63, 0xEB)
 
@@ -191,20 +193,24 @@ def run_usermode_suite(root, kernel_elf, grub_cfg, base_out, name, cpu_arg, expe
 
     log = qemu_log.open("w")
     proc = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    wd = QemuCaseWatchdog(proc, serial, f"usermode_{name}", HARD_CASE_TIMEOUT)
     hmp = None
     try:
         def wait_boot(pred, timeout, desc):
-            end = time.monotonic() + timeout
+            end = time.monotonic() + min(float(timeout), HARD_CASE_TIMEOUT)
             while time.monotonic() < end:
                 if pred():
                     return
+                if wd.timed_out:
+                    wd.stop()
+                    wd.check()
                 if proc.poll() is not None:
-                    ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+                    ser = read_serial_tail(serial)
                     raise AssertionError(
                         f"[{name}] QEMU exited prematurely (rc={proc.returncode}) waiting for {desc}:\n{ser}"
                     )
                 time.sleep(0.1)
-            ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+            ser = read_serial_tail(serial)
             raise AssertionError(f"[{name}] timeout waiting for {desc}:\n{ser}")
 
         wait_boot(monitor.exists, 10, f"{name} monitor socket")
@@ -239,6 +245,8 @@ def run_usermode_suite(root, kernel_elf, grub_cfg, base_out, name, cpu_arg, expe
                 proc.kill()
                 proc.wait(timeout=3)
         log.close()
+        wd.stop()
+        wd.check()
 
     assert proc.returncode == 0, f"[{name}] QEMU exit status {proc.returncode}; see {qemu_log}"
     text = serial.read_text(errors="replace")
@@ -277,6 +285,7 @@ def run_strict_smep_test(root, kernel_elf, grub_cfg, base_out):
 
     log = qemu_log.open("w")
     proc = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    wd = QemuCaseWatchdog(proc, serial, "usermode_strict_smep", HARD_CASE_TIMEOUT)
     hmp = None
     try:
         end = time.monotonic() + 10
@@ -309,6 +318,8 @@ def run_strict_smep_test(root, kernel_elf, grub_cfg, base_out):
                 proc.kill()
                 proc.wait(timeout=3)
         log.close()
+        wd.stop()
+        wd.check()
 
     assert proc.returncode == 0, f"[strict_smep] QEMU exit status {proc.returncode}"
     text = serial.read_text(errors="replace")
@@ -335,6 +346,7 @@ def run_kernel_protection_panic(root, kernel_elf, grub_cfg, base_out, name, cmdl
         "-vga", "std", "-display", "none", "-monitor", "none",
         "-serial", f"file:{serial}", "-no-reboot",
     ] + qemu_debug_args(out), cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    wd = QemuCaseWatchdog(proc, serial, f"usermode_{name}", HARD_CASE_TIMEOUT)
     try:
         end = time.monotonic() + 45
         while time.monotonic() < end:
@@ -353,6 +365,8 @@ def run_kernel_protection_panic(root, kernel_elf, grub_cfg, base_out, name, cmdl
                 proc.kill()
                 proc.wait(timeout=3)
         log.close()
+        wd.stop()
+        wd.check()
 
     text = serial.read_text(errors="replace")
     assert "[DimonOS] CPU protections: SMEP=ON SMAP=ON" in text, text
@@ -384,20 +398,24 @@ def run_nmi_test(root, kernel_elf, grub_cfg, base_out):
 
     log = qemu_log.open("w")
     proc = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    wd = QemuCaseWatchdog(proc, serial, "usermode_nmi_injection", HARD_CASE_TIMEOUT)
     hmp = None
     try:
         def wait_boot(pred, timeout, desc):
-            end = time.monotonic() + timeout
+            end = time.monotonic() + min(float(timeout), HARD_CASE_TIMEOUT)
             while time.monotonic() < end:
                 if pred():
                     return
+                if wd.timed_out:
+                    wd.stop()
+                    wd.check()
                 if proc.poll() is not None:
-                    ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+                    ser = read_serial_tail(serial)
                     raise AssertionError(
                         f"[nmi_injection] QEMU exited prematurely (rc={proc.returncode}) waiting for {desc}:\n{ser}"
                     )
                 time.sleep(0.05)
-            ser = serial.read_text(errors="replace") if serial.exists() else "<no serial.log>"
+            ser = read_serial_tail(serial)
             raise AssertionError(f"[nmi_injection] timeout waiting for {desc}:\n{ser}")
 
         wait_boot(monitor.exists, 10, "nmi monitor socket")
@@ -444,6 +462,8 @@ def run_nmi_test(root, kernel_elf, grub_cfg, base_out):
                 proc.kill()
                 proc.wait(timeout=3)
         log.close()
+        wd.stop()
+        wd.check()
 
     assert proc.returncode == 0, f"[nmi_injection] QEMU exit status {proc.returncode}; see {qemu_log}"
     text = serial.read_text(errors="replace")
