@@ -220,7 +220,7 @@ A thread `prev` being switched out on CPU X must never start executing on CPU Y 
 - **Periodic Pull Balancing:** Every 20 ticks (`20 ms`) on the LAPIC timer tick (or when going idle), a CPU scans online peers for the busiest runqueue; if `busiest_nr >= my_nr + 2` (hysteresis preventing oscillation), it double-locks `(min, max)` and pulls one `TH_READY` thread whose `affinity_mask` permits the local CPU.
 - **Affinity API:**
   - Kernel: `thread_set_affinity(int pid, uint64_t mask)`, `thread_get_affinity(int pid)`.
-  - User syscalls: `DIMON_SYS_SET_AFFINITY` (can only **narrow** caller's current mask: `(new_mask & ~cur_mask) == 0` and `(new_mask & online_mask) != 0`), `DIMON_SYS_GET_AFFINITY`, `DIMON_SYS_GET_CPU`.
+  - User syscalls: `DIMON_SYS_SET_AFFINITY(uint64_t cpu_mask)` (can only **narrow** caller's current mask: `(new_mask & ~cur_mask) == 0` and `(new_mask & online_mask) != 0`), `DIMON_SYS_GET_AFFINITY(uint64_t *out_mask)` (writes the full 64-bit mask via `copy_to_user()` so bit 63 never collides with negative error codes), `DIMON_SYS_GET_CPU()`.
   - Desktop thread (`pid = 0`) is pinned to BSP (`affinity_mask = 1ULL << 0`).
 - **Per-CPU Calibrated 1000 Hz LAPIC Timers & Timekeeping:**
   - Each AP calibrates its own LAPIC timer ticks/ms against HPET (or serialized PIT channel 2 fallback) during bringup and logs `[SMP] AP cpu=%u LAPIC timer calibrated via %s: %u ticks/ms`.

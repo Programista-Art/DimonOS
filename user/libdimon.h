@@ -59,7 +59,7 @@ int64_t dimon_mem_unmap(uint64_t addr, size_t len);
 int64_t dimon_spawn(const char *path);
 int64_t dimon_spawn_limit(const char *path, uint64_t max_pages);
 int64_t dimon_set_affinity(uint64_t cpu_mask);
-int64_t dimon_get_affinity(void);
+int64_t dimon_get_affinity(uint64_t *out_mask);
 int64_t dimon_get_cpu(void);
 
 /* Minimal freestanding user helpers (no libc). */

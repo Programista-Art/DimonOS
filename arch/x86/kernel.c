@@ -3390,10 +3390,19 @@ static int64_t sys_set_affinity(uint64_t new_mask) {
     return (int64_t)thread_set_affinity(cur->pid, new_mask);
 }
 
-static int64_t sys_get_affinity(void) {
+#ifdef DIMON_SELFTEST
+static uint64_t g_selftest_get_aff_or_mask = 0ULL;
+#endif
+
+static int64_t sys_get_affinity(uint64_t user_out_mask) {
     Thread *cur = cur_thread();
     if (!cur || !cur->is_user) return -DIMON_EPERM;
-    return (int64_t)thread_get_affinity(cur->pid);
+    uint64_t mask = thread_get_affinity(cur->pid);
+#ifdef DIMON_SELFTEST
+    mask |= atomic_load_acquire(&g_selftest_get_aff_or_mask);
+#endif
+    int rc = copy_to_user((void *)(uintptr_t)user_out_mask, &mask, sizeof(mask));
+    return (rc == 0) ? 0 : (int64_t)rc;
 }
 
 static int64_t sys_get_cpu(void) {
@@ -3443,7 +3452,7 @@ void syscall_c_dispatch(struct syscall_frame *f) {
         ret = sys_set_affinity(f->rdi);
         break;
     case DIMON_SYS_GET_AFFINITY:
-        ret = sys_get_affinity();
+        ret = sys_get_affinity(f->rdi);
         break;
     case DIMON_SYS_GET_CPU:
         ret = sys_get_cpu();
@@ -8240,6 +8249,19 @@ static void selftest_s0_4_tlb_quarantine(void) {
     }
 }
 
+/* S0.5: Verify DIMON_SYS_GET_AFFINITY returns 0 and writes full 64-bit mask
+ * (including bit 63) through copy_to_user() while rejecting hostile pointers. */
+static void selftest_s0_5_get_affinity(void) {
+    atomic_store_release(&g_selftest_get_aff_or_mask, 1ULL << 63);
+    int pid = process_spawn_elf_fs("/BIN/SMPAFF.ELF", 0);
+    if (pid <= 0) {
+        atomic_store_release(&g_selftest_get_aff_or_mask, 0ULL);
+        selftest_fail("smp_s0", "S0.5: failed to spawn /BIN/SMPAFF.ELF");
+    }
+    selftest_wait_pids_free(&pid, 1, 5000u, "smp_s0");
+    atomic_store_release(&g_selftest_get_aff_or_mask, 0ULL);
+}
+
 static void selftest_smp_s0(void) {
     uint64_t free_before = pmm_free_frames();
     uint64_t q_before    = pmm_quarantined_frames();
@@ -8250,6 +8272,7 @@ static void selftest_smp_s0(void) {
     selftest_s0_2_safe_kill();
     selftest_s0_3_sched_kill_race();
     selftest_s0_4_tlb_quarantine();
+    selftest_s0_5_get_affinity();
 
     if (atomic_load_acquire(&g_zombie_count) != 0) {
         selftest_fail("smp_s0", "non-zero g_zombie_count after smp_s0");
@@ -8258,7 +8281,7 @@ static void selftest_smp_s0(void) {
     if (pmm_free_frames() + q_delta != free_before) {
         selftest_fail("smp_s0", "frame leak after smp_s0");
     }
-    serial_printf("[TEST] smp_s0 PASS: online=%u s0_1_mutex_kill=OK s0_2_safe_kill=OK s0_3_kill_race=OK s0_4_tlb_quarantine=%llu zombies=0 leak=0\n",
+    serial_printf("[TEST] smp_s0 PASS: online=%u s0_1_mutex_kill=OK s0_2_safe_kill=OK s0_3_kill_race=OK s0_4_tlb_quarantine=%llu s0_5_get_aff=OK zombies=0 leak=0\n",
                   (unsigned)online, (unsigned long long)q_delta);
 }
 #endif

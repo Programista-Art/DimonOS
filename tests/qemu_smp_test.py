@@ -95,7 +95,7 @@ SMP_STORM_RE = re.compile(
 )
 
 SMP_S0_RE = re.compile(
-    r"\[TEST\] smp_s0 PASS: online=(\d+) s0_1_mutex_kill=OK s0_2_safe_kill=OK s0_3_kill_race=OK s0_4_tlb_quarantine=(\d+) zombies=0 leak=0"
+    r"\[TEST\] smp_s0 PASS: online=(\d+) s0_1_mutex_kill=OK s0_2_safe_kill=OK s0_3_kill_race=OK s0_4_tlb_quarantine=(\d+) s0_5_get_aff=OK zombies=0 leak=0"
 )
 
 
@@ -662,7 +662,7 @@ def run_smp_sched_case(root, kernel_elf, grub_cfg, out):
         raise
 
     serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
-    assert "[USER] smp_aff PASS (narrow=OK cpu_check=OK widen_eperm=OK)" in serial_text, serial_text
+    assert "[USER] smp_aff PASS (narrow=OK cpu_check=OK widen_eperm=OK efault=OK)" in serial_text, serial_text
     assert re.search(r"\[USER\] Process pid=\d+ \(SMPAFF\.ELF\) exited \(code=0\)", serial_text), serial_text
     m = SMP_SCHED_RE.search(serial_text)
     assert m, f"[{label}] Missing [TEST] smp_sched PASS marker:\n{serial_text}"
@@ -810,6 +810,9 @@ def run_smp_s0_case(root, kernel_elf, grub_cfg, out):
         raise
 
     serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
+    assert "[USER] smp_aff PASS (bit63=OK efault=OK)" in serial_text, serial_text
+    assert "[USER] smp_aff FAIL" not in serial_text, serial_text
+    assert re.search(r"\[USER\] Process pid=\d+ \(SMPAFF\.ELF\) exited \(code=0\)", serial_text), serial_text
     m = SMP_S0_RE.search(serial_text)
     assert m, f"[{label}] Missing [TEST] smp_s0 PASS marker:\n{serial_text}"
     online = int(m.group(1))
@@ -828,6 +831,7 @@ def run_release_smp_checks(root, grub_cfg, out):
                       "selftest_smp_s0", "selftest_s0_1_mutex_kill", "selftest_s0_2_safe_kill",
                       "selftest_s0_3_sched_kill_race", "selftest_s03_force_zombie",
                       "selftest_s0_4_tlb_quarantine", "vmm_tlb_selftest_set_inject",
+                      "selftest_s0_5_get_affinity", "g_selftest_get_aff_or_mask",
                       "lockdep_expect_violation",
                       "smp_test_unresponsive_ap", "smp_set_selftest_fail_ap",
                       "smp_trigger_selftest_panic"):
