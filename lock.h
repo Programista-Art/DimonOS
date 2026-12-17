@@ -115,6 +115,7 @@ void      spin_force_unlock_for_panic(SpinLock *lk);
 void      mutex_init(Mutex *m, uint16_t rank, const char *name);
 void      mutex_lock(Mutex *m);
 void      mutex_unlock(Mutex *m);
+int       mutex_remove_waiter(Mutex *m, void *th);
 
 /* Per-CPU preemption and interrupt context tracking. */
 void      preempt_disable(void);
@@ -132,8 +133,19 @@ void      lock_dump_held_for_panic(void);
 void     *sched_current_thread_opaque(void);
 void      sched_thread_set_wait_next(void *th, void *next);
 void     *sched_thread_get_wait_next(void *th);
+void      sched_thread_set_wait_mutex(void *th, Mutex *m);
+Mutex    *sched_thread_get_wait_mutex(void *th);
+void      sched_thread_set_wait_rip(void *th, uint64_t rip);
+uint64_t  sched_thread_get_wait_rip(void *th);
+void      sched_thread_wait_cancel_barrier(void *th);
+int       sched_kernel_should_abort_sleep(void);
+void      sched_kernel_thread_exit(void) __attribute__((noreturn));
 void      sched_sleep_unlock_waitq(SpinLock *waitq_lock, uintptr_t irq_flags);
 void      sched_wakeup_thread(void *th);
+void      sched_preempt_schedule(void);
+void      sched_thread_mutex_push(void *th, const void *m, uint16_t rank,
+                                  const char *name, uint64_t rip);
+void      sched_thread_mutex_pop(void *th, const void *m);
 int       kernel_panic_is_active(void);
 void      vmm_tlb_poll_local(void);
 
@@ -143,9 +155,6 @@ uint32_t  lockdep_violations_caught(void);
 void      lockdep_reset_violations(void);
 void      lock_mark_percpu_ready(void);
 void      sched_thread_mutex_check_rank(void *th, uint16_t rank, const char *name, uint64_t rip);
-void      sched_thread_mutex_push(void *th, const void *m, uint16_t rank,
-                                  const char *name, uint64_t rip);
-void      sched_thread_mutex_pop(void *th, const void *m);
 void      sched_thread_mutex_dump_for_panic(void *th);
 #else
 void      lock_mark_percpu_ready(void);

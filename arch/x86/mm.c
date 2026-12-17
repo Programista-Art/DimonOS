@@ -390,12 +390,27 @@ void pmm_init(const PhysMemRegion *regions, uint32_t count,
 
 static SpinLock        g_pmm_lock          = SPINLOCK_INIT_RANK(LOCK_RANK_PMM, "pmm");
 
+/* S0.4: Permanent frame quarantine list for frames whose TLB shootdown failed.
+ * Metadata is stored out-of-band (never inside quarantined frames themselves)
+ * while the PMM bitmap bits remain permanently set so quarantined frames can
+ * never be reallocated. */
+#define PMM_QUARANTINE_CHUNK_CAP 510u
+typedef struct PmmQuarantineChunk {
+    uint64_t                   frames[PMM_QUARANTINE_CHUNK_CAP];
+    uint32_t                   count;
+    uint32_t                   pad;
+    struct PmmQuarantineChunk *next;
+} PmmQuarantineChunk;
+_Static_assert(sizeof(PmmQuarantineChunk) == PAGE_SIZE, "PmmQuarantineChunk must be 4096 bytes");
+
+static PmmQuarantineChunk  g_pmm_quarantine_head;
+static PmmQuarantineChunk *g_pmm_quarantine_tail  = &g_pmm_quarantine_head;
+static uint64_t            g_pmm_quarantine_count = 0ULL;
+
 uint64_t pmm_ap_trampoline_phys(void) { return g_ap_trampoline_phys; }
 
-uint64_t pmm_alloc_frame_range(uint64_t min_phys, uint64_t max_phys) {
-    uintptr_t flags = spin_lock_irqsave(&g_pmm_lock);
+static uint64_t pmm_alloc_frame_range_locked(uint64_t min_phys, uint64_t max_phys) {
     if (g_pmm_total_free == 0 || g_pmm_max_frame <= 256 || !g_pmm_bmp_phys) {
-        spin_unlock_irqrestore(&g_pmm_lock, flags);
         return 0;
     }
 
@@ -406,7 +421,6 @@ uint64_t pmm_alloc_frame_range(uint64_t min_phys, uint64_t max_phys) {
                     : (max_phys / PAGE_SIZE);
     if (fmax > g_pmm_max_frame) fmax = g_pmm_max_frame;
     if (fmin >= fmax) {
-        spin_unlock_irqrestore(&g_pmm_lock, flags);
         return 0;
     }
 
@@ -428,19 +442,72 @@ uint64_t pmm_alloc_frame_range(uint64_t min_phys, uint64_t max_phys) {
                 if (fmin == 256 && fmax == g_pmm_max_frame) {
                     g_pmm_next_hint = f + 1;
                 }
-                spin_unlock_irqrestore(&g_pmm_lock, flags);
                 return f * PAGE_SIZE;
             }
             f++;
         }
     }
-
-    spin_unlock_irqrestore(&g_pmm_lock, flags);
     return 0;
+}
+
+static int pmm_is_frame_quarantined_locked(uint64_t phys_addr) {
+    for (const PmmQuarantineChunk *c = &g_pmm_quarantine_head; c != NULL; c = c->next) {
+        for (uint32_t i = 0; i < c->count; i++) {
+            if (c->frames[i] == phys_addr) return 1;
+        }
+    }
+    return 0;
+}
+
+uint64_t pmm_alloc_frame_range(uint64_t min_phys, uint64_t max_phys) {
+    uintptr_t flags = spin_lock_irqsave(&g_pmm_lock);
+    uint64_t pa = pmm_alloc_frame_range_locked(min_phys, max_phys);
+    spin_unlock_irqrestore(&g_pmm_lock, flags);
+    return pa;
 }
 
 uint64_t pmm_alloc_frame(void) {
     return pmm_alloc_frame_range(0x100000ULL, ~0ULL);
+}
+
+void pmm_quarantine_frame(uint64_t phys_addr) {
+    if ((phys_addr & (PAGE_SIZE - 1ULL)) != 0) return;
+    uint64_t frame = phys_addr / PAGE_SIZE;
+    if (frame < 256 || frame >= g_pmm_max_frame || !g_pmm_bmp_phys) return;
+
+    uintptr_t flags = spin_lock_irqsave(&g_pmm_lock);
+    if (pmm_is_frame_quarantined_locked(phys_addr)) {
+        spin_unlock_irqrestore(&g_pmm_lock, flags);
+        return;
+    }
+    /* Keep the PMM bitmap bit permanently allocated so this frame is never reused. */
+    bmp_set(frame);
+    if (g_pmm_quarantine_tail->count >= PMM_QUARANTINE_CHUNK_CAP && g_phys_map_offset != 0) {
+        uint64_t chunk_pa = pmm_alloc_frame_range_locked(0x100000ULL, ~0ULL);
+        if (chunk_pa != 0ULL) {
+            PmmQuarantineChunk *nc = (PmmQuarantineChunk *)phys_to_virt(chunk_pa);
+            memset(nc, 0, sizeof(*nc));
+            g_pmm_quarantine_tail->next = nc;
+            g_pmm_quarantine_tail = nc;
+        }
+    }
+    if (g_pmm_quarantine_tail->count < PMM_QUARANTINE_CHUNK_CAP) {
+        g_pmm_quarantine_tail->frames[g_pmm_quarantine_tail->count++] = phys_addr;
+    }
+    atomic_fetch_add_acq_rel(&g_pmm_quarantine_count, 1ULL);
+    spin_unlock_irqrestore(&g_pmm_lock, flags);
+}
+
+uint64_t pmm_quarantined_frames(void) {
+    return atomic_load_acquire(&g_pmm_quarantine_count);
+}
+
+int pmm_is_frame_quarantined(uint64_t phys_addr) {
+    if (atomic_load_acquire(&g_pmm_quarantine_count) == 0ULL) return 0;
+    uintptr_t flags = spin_lock_irqsave(&g_pmm_lock);
+    int found = pmm_is_frame_quarantined_locked(phys_addr);
+    spin_unlock_irqrestore(&g_pmm_lock, flags);
+    return found;
 }
 
 void pmm_free_frame(uint64_t phys_addr) {
@@ -448,6 +515,11 @@ void pmm_free_frame(uint64_t phys_addr) {
     uint64_t frame = phys_addr / PAGE_SIZE;
     if (frame < 256 || frame >= g_pmm_max_frame || !g_pmm_bmp_phys) return;
     uintptr_t flags = spin_lock_irqsave(&g_pmm_lock);
+    if (__builtin_expect(atomic_load_relaxed(&g_pmm_quarantine_count) != 0ULL, 0) &&
+        pmm_is_frame_quarantined_locked(phys_addr)) {
+        spin_unlock_irqrestore(&g_pmm_lock, flags);
+        return;
+    }
     bmp_clear(frame);
     if (frame < g_pmm_next_hint) g_pmm_next_hint = frame;
     spin_unlock_irqrestore(&g_pmm_lock, flags);
@@ -486,7 +558,8 @@ static MmioAlloc       g_mmio_allocs[MMIO_MAX_ALLOCS];
 static SpinLock        g_mmio_lock         = SPINLOCK_INIT_RANK(LOCK_RANK_MMIO, "mmio");
 
 /* ---------------- Cross-CPU TLB Shootdown (Vector 0xF1) ---------------- */
-#define TLB_SHOOTDOWN_TIMEOUT_US 2000000ULL /* 2 seconds calibrated */
+#define TLB_SHOOTDOWN_TIMEOUT_US  2000000ULL /* 2 seconds calibrated */
+#define TLB_SHOOTDOWN_MAX_RETRIES 3u
 
 typedef struct {
     uint64_t         req_seq;
@@ -503,7 +576,21 @@ static TlbMailbox g_tlb_mailboxes[SMP_MAX_CPUS];
 static SpinLock   g_tlb_lock            = SPINLOCK_INIT_RANK(LOCK_RANK_TLB, "tlb_shootdown");
 static uint64_t   g_tlb_seq             = 0;
 static uint64_t   g_tlb_shootdowns      = 0;
+static uint64_t   g_tlb_ack_timeouts    = 0;
+static uint64_t   g_tlb_lock_timeouts   = 0;
+static uint64_t   g_tlb_ipi_retries     = 0;
 static int        g_tlb_ready           = 0;
+#ifdef DIMON_SELFTEST
+/* S0.4 fault-injection hook (selftest only; never compiled into release ELF):
+ * 0 = disabled (real timeouts panic as before)
+ * 1 = inject unacked target to exercise IPI retries + ack timeout + quarantine
+ * 2 = inject g_tlb_lock contention timeout to exercise retries + quarantine */
+static int        g_tlb_selftest_inject = 0;
+
+void vmm_tlb_selftest_set_inject(int mode) {
+    atomic_store_release(&g_tlb_selftest_inject, mode);
+}
+#endif
 
 static inline void invlpg_raw(uintptr_t addr) {
     __asm__ volatile("invlpg (%0)" : : "r"(addr) : "memory");
@@ -544,6 +631,18 @@ uint64_t vmm_tlb_shootdown_count(void) {
     return atomic_load_acquire(&g_tlb_shootdowns);
 }
 
+uint64_t vmm_tlb_ack_timeout_count(void) {
+    return atomic_load_acquire(&g_tlb_ack_timeouts);
+}
+
+uint64_t vmm_tlb_lock_timeout_count(void) {
+    return atomic_load_acquire(&g_tlb_lock_timeouts);
+}
+
+uint64_t vmm_tlb_ipi_retry_count(void) {
+    return atomic_load_acquire(&g_tlb_ipi_retries);
+}
+
 /* Lock-free local shootdown poll: called from ipi_tlb_c_handler() AND inside
  * spin-wait loops (vmm_tlb_shootdown / spin_lock_irqsave) to eliminate AB-BA
  * deadlock when two CPUs issue concurrent shootdowns with IF=0. */
@@ -564,11 +663,19 @@ void vmm_tlb_poll_local(void) {
         return;
     }
 
-    uint64_t         pml4_phys = mb->pml4_phys;
-    VmmAddressSpace *as_ptr    = mb->as_ptr;
-    uintptr_t        start_va  = mb->start_va;
-    size_t           pages     = mb->pages;
-    int              is_global = mb->is_global;
+    uint64_t         pml4_phys = atomic_load_relaxed(&mb->pml4_phys);
+    VmmAddressSpace *as_ptr    = atomic_load_relaxed(&mb->as_ptr);
+    uintptr_t        start_va  = atomic_load_relaxed(&mb->start_va);
+    size_t           pages     = atomic_load_relaxed(&mb->pages);
+    int              is_global = atomic_load_relaxed(&mb->is_global);
+
+    if (atomic_load_acquire(&mb->req_seq) != req) {
+        /* Mailbox was upgraded after an earlier timeout mid-read: flush globally. */
+        tlb_flush_local_range(0, 0, 1);
+        atomic_store_release(&mb->ack_seq, req);
+        irq_restore(fl);
+        return;
+    }
 
     if (pml4_phys == 0ULL) {
         tlb_flush_local_range(start_va, pages, is_global);
@@ -583,8 +690,8 @@ void vmm_tlb_poll_local(void) {
     irq_restore(fl);
 }
 
-void vmm_tlb_shootdown(VmmAddressSpace *as, uintptr_t start_va, size_t pages, int is_global) {
-    if (g_phys_map_offset == 0) return;
+int vmm_tlb_shootdown(VmmAddressSpace *as, uintptr_t start_va, size_t pages, int is_global) {
+    if (g_phys_map_offset == 0) return 0;
 
     int is_kern = (!as || as->is_kernel);
     atomic_fetch_add_relaxed(&g_tlb_shootdowns, 1ULL);
@@ -593,29 +700,59 @@ void vmm_tlb_shootdown(VmmAddressSpace *as, uintptr_t start_va, size_t pages, in
         if (is_kern || vmm_current_cr3() == as->pml4_phys) {
             tlb_flush_local_range(start_va, pages, is_global);
         }
-        return;
+        return 0;
     }
 
+    uint64_t timeout_us = TLB_SHOOTDOWN_TIMEOUT_US;
+#ifdef DIMON_SELFTEST
+    int inject_mode = atomic_load_acquire(&g_tlb_selftest_inject);
+    if (inject_mode != 0) {
+        timeout_us = 500ULL; /* 500 us window for deterministic selftest verification */
+    }
+#endif
+
     /* Acquire g_tlb_lock via deadlock-free trylock + poll loop so concurrent
-     * shootdowns from two CPUs with IF=0 keep servicing each other's mailboxes. */
+     * shootdowns from two CPUs with IF=0 keep servicing each other's mailboxes.
+     * S0.4: Retry up to TLB_SHOOTDOWN_MAX_RETRIES windows; if acquisition still
+     * fails in release (or injected selftest), return -1 so caller quarantines
+     * frames instead of freeing them to the PMM. */
     uintptr_t fl = 0;
     uint64_t lock_t0 = apic_time_stamp();
     uint32_t lock_spins = 0u;
-    while (!spin_trylock_irqsave(&g_tlb_lock, &fl)) {
+    uint32_t lock_retries = 0u;
+    for (;;) {
+#ifdef DIMON_SELFTEST
+        if (inject_mode != 2 && spin_trylock_irqsave(&g_tlb_lock, &fl)) break;
+#else
+        if (spin_trylock_irqsave(&g_tlb_lock, &fl)) break;
+#endif
         vmm_tlb_poll_local();
         cpu_relax();
         if ((++lock_spins & 1023u) == 0u && lock_t0 != 0ULL && !kernel_panic_is_active()) {
-            if (apic_elapsed_us(lock_t0) >= TLB_SHOOTDOWN_TIMEOUT_US) {
+            if (apic_elapsed_us(lock_t0) >= timeout_us) {
                 CpuLocal *cur_c = this_cpu();
                 uint32_t cidx = (cur_c && cur_c->self == cur_c) ? cur_c->cpu_index : 0u;
 #ifdef DIMON_SELFTEST
-                kernel_panic("TLB shootdown timeout waiting for g_tlb_lock on cpu=%u",
-                             (unsigned)cidx);
-#else
-                serial_printf("[ERROR] TLB shootdown timeout acquiring g_tlb_lock on cpu=%u\n",
-                              (unsigned)cidx);
-                lock_t0 = apic_time_stamp();
+                if (inject_mode == 0) {
+                    kernel_panic("TLB shootdown timeout waiting for g_tlb_lock on cpu=%u",
+                                 (unsigned)cidx);
+                }
 #endif
+                if (lock_retries < TLB_SHOOTDOWN_MAX_RETRIES) {
+                    lock_retries++;
+                    serial_printf("[WARN] TLB shootdown timeout acquiring g_tlb_lock on cpu=%u (retry %u/%u)\n",
+                                  (unsigned)cidx, (unsigned)lock_retries,
+                                  (unsigned)TLB_SHOOTDOWN_MAX_RETRIES);
+                    lock_t0 = apic_time_stamp();
+                } else {
+                    atomic_fetch_add_acq_rel(&g_tlb_lock_timeouts, 1ULL);
+                    serial_printf("[ERROR] TLB shootdown failed acquiring g_tlb_lock on cpu=%u after %u retries; quarantining frames\n",
+                                  (unsigned)cidx, (unsigned)TLB_SHOOTDOWN_MAX_RETRIES);
+                    if (is_kern || vmm_current_cr3() == as->pml4_phys) {
+                        tlb_flush_local_range(start_va, pages, is_global);
+                    }
+                    return -1;
+                }
             }
         }
     }
@@ -630,6 +767,13 @@ void vmm_tlb_shootdown(VmmAddressSpace *as, uintptr_t start_va, size_t pages, in
     uint64_t targets = is_kern
                        ? (online & ~(1ULL << self_idx))
                        : (atomic_load_acquire(&as->active_cpus) & online & ~(1ULL << self_idx));
+#ifdef DIMON_SELFTEST
+    if (inject_mode == 1) {
+        /* Force an unacked phantom target bit (offline slot) to exercise the
+         * real IPI retry loop, timeout counter, and frame quarantine path. */
+        targets |= (1ULL << (SMP_MAX_CPUS - 1u));
+    }
+#endif
 
     uint64_t seq = 0ULL;
     if (targets != 0ULL) {
@@ -637,11 +781,23 @@ void vmm_tlb_shootdown(VmmAddressSpace *as, uintptr_t start_va, size_t pages, in
         for (uint32_t i = 0; i < SMP_MAX_CPUS; i++) {
             if ((targets & (1ULL << i)) == 0ULL) continue;
             TlbMailbox *mb = &g_tlb_mailboxes[i];
-            mb->pml4_phys = is_kern ? 0ULL : as->pml4_phys;
-            mb->as_ptr    = is_kern ? NULL : as;
-            mb->start_va  = start_va;
-            mb->pages     = pages;
-            mb->is_global = is_global;
+            int prev_unacked = (atomic_load_acquire(&mb->ack_seq) != atomic_load_relaxed(&mb->req_seq));
+            if (prev_unacked) {
+                /* Upgrade to full global flush if CPU i missed an earlier shootdown. */
+                mb->pml4_phys = 0ULL;
+                mb->as_ptr    = NULL;
+                mb->start_va  = 0;
+                mb->pages     = 0;
+                mb->is_global = 1;
+            } else {
+                mb->pml4_phys = is_kern ? 0ULL : as->pml4_phys;
+                /* Never store as_ptr on full-AS destroy flushes (pages == 0) so a
+                 * late-waking CPU after a timeout can never dereference a freed AS. */
+                mb->as_ptr    = (is_kern || pages == 0u) ? NULL : as;
+                mb->start_va  = start_va;
+                mb->pages     = pages;
+                mb->is_global = is_global;
+            }
             atomic_store_release(&mb->req_seq, seq);
         }
         /* Strictly directed IPIs to target mask — never broadcast shorthand (S0.2). */
@@ -653,9 +809,11 @@ void vmm_tlb_shootdown(VmmAddressSpace *as, uintptr_t start_va, size_t pages, in
         tlb_flush_local_range(start_va, pages, is_global);
     }
 
+    int shootdown_rc = 0;
     if (targets != 0ULL) {
         uint64_t ack_t0 = apic_time_stamp();
         uint32_t ack_spins = 0u;
+        uint32_t ack_retries = 0u;
         uint64_t pending = targets;
         while (pending != 0ULL) {
             vmm_tlb_poll_local();
@@ -670,23 +828,38 @@ void vmm_tlb_shootdown(VmmAddressSpace *as, uintptr_t start_va, size_t pages, in
             if (pending == 0ULL) break;
             cpu_relax();
             if ((++ack_spins & 1023u) == 0u && ack_t0 != 0ULL && !kernel_panic_is_active()) {
-                if (apic_elapsed_us(ack_t0) >= TLB_SHOOTDOWN_TIMEOUT_US) {
+                if (apic_elapsed_us(ack_t0) >= timeout_us) {
 #ifdef DIMON_SELFTEST
-                    kernel_panic("TLB shootdown ack timeout on cpu=%u: seq=%llu pending_mask=0x%llX",
-                                 (unsigned)self_idx, (unsigned long long)seq,
-                                 (unsigned long long)pending);
-#else
-                    serial_printf("[ERROR] TLB shootdown ack timeout on cpu=%u: seq=%llu pending=0x%llX\n",
-                                  (unsigned)self_idx, (unsigned long long)seq,
-                                  (unsigned long long)pending);
-                    break;
+                    if (inject_mode == 0) {
+                        kernel_panic("TLB shootdown ack timeout on cpu=%u: seq=%llu pending_mask=0x%llX",
+                                     (unsigned)self_idx, (unsigned long long)seq,
+                                     (unsigned long long)pending);
+                    }
 #endif
+                    if (ack_retries < TLB_SHOOTDOWN_MAX_RETRIES) {
+                        ack_retries++;
+                        atomic_fetch_add_acq_rel(&g_tlb_ipi_retries, 1ULL);
+                        serial_printf("[WARN] TLB shootdown ack timeout on cpu=%u: seq=%llu pending=0x%llX (retry IPI %u/%u)\n",
+                                      (unsigned)self_idx, (unsigned long long)seq,
+                                      (unsigned long long)pending,
+                                      (unsigned)ack_retries, (unsigned)TLB_SHOOTDOWN_MAX_RETRIES);
+                        (void)smp_send_ipi_mask(pending, APIC_VEC_IPI_TLB);
+                        ack_t0 = apic_time_stamp();
+                    } else {
+                        atomic_fetch_add_acq_rel(&g_tlb_ack_timeouts, 1ULL);
+                        serial_printf("[ERROR] TLB shootdown ack failed on cpu=%u after %u IPI retries: seq=%llu pending=0x%llX; quarantining frames\n",
+                                      (unsigned)self_idx, (unsigned)TLB_SHOOTDOWN_MAX_RETRIES,
+                                      (unsigned long long)seq, (unsigned long long)pending);
+                        shootdown_rc = -1;
+                        break;
+                    }
                 }
             }
         }
     }
 
     spin_unlock_irqrestore(&g_tlb_lock, fl);
+    return shootdown_rc;
 }
 static int             g_pat_supported     = 0;
 static uint64_t        g_pat_msr_val       = 0;
@@ -1112,9 +1285,15 @@ int vmm_unmap_mmio(void *va, size_t size) {
     }
     spin_unlock_irqrestore(&g_vmm_kernel_lock, kirq);
 
-    /* S0.3 / F.4: Shoot down stale MMIO TLB entries across all online CPUs
-     * BEFORE releasing the MMIO virtual window bitmap back to future callers. */
-    vmm_tlb_shootdown(NULL, (uintptr_t)va_base, (size_t)pages, 0);
+    /* S0.3 / F.4 / S0.4: Shoot down stale MMIO TLB entries across all online CPUs
+     * BEFORE releasing the MMIO virtual window bitmap back to future callers.
+     * On shootdown failure, keep the MMIO VA range permanently quarantined. */
+    if (vmm_tlb_shootdown(NULL, (uintptr_t)va_base, (size_t)pages, 0) != 0) {
+        irq = spin_lock_irqsave(&g_mmio_lock);
+        g_mmio_allocs[alloc_idx].in_use = 3u; /* quarantined VA range */
+        spin_unlock_irqrestore(&g_mmio_lock, irq);
+        return -1;
+    }
 
     irq = spin_lock_irqsave(&g_mmio_lock);
     mmio_bmp_clear_range(base_page, alloc_pages);
@@ -1329,11 +1508,16 @@ void vmm_free_thread_stack(int slot) {
     }
     spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
 
-    /* F.4: Complete cross-CPU TLB shootdown BEFORE returning stack frames to PMM. */
-    vmm_tlb_shootdown(NULL, stack_base, pages, 0);
+    /* F.4 / S0.4: Complete cross-CPU TLB shootdown BEFORE returning stack frames
+     * to PMM; on timeout, quarantine frames so they are never reused. */
+    int sd_rc = vmm_tlb_shootdown(NULL, stack_base, pages, 0);
 
     for (size_t i = 0; i < freed_cnt; i++) {
-        pmm_free_frame(freed_pas[i]);
+        if (sd_rc == 0) {
+            pmm_free_frame(freed_pas[i]);
+        } else {
+            pmm_quarantine_frame(freed_pas[i]);
+        }
     }
 
     irq = spin_lock_irqsave(&g_vmm_kernel_lock);
@@ -1465,7 +1649,16 @@ void vmm_napp_unload(void) {
     vmm_napp_unload_locked();
     spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
     if (prev_pages > 0) {
-        vmm_tlb_shootdown(NULL, (uintptr_t)NAPP_VIRT_BASE, prev_pages, 0);
+        if (vmm_tlb_shootdown(NULL, (uintptr_t)NAPP_VIRT_BASE, prev_pages, 0) != 0) {
+            irq = spin_lock_irqsave(&g_vmm_kernel_lock);
+            for (size_t i = 0; i < prev_pages && i < NAPP_MAX_PAGES; i++) {
+                if (g_napp_frames[i]) {
+                    pmm_quarantine_frame(g_napp_frames[i]);
+                    g_napp_frames[i] = 0;
+                }
+            }
+            spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
+        }
     }
 }
 
@@ -1532,8 +1725,10 @@ int vmm_napp_finish_load(size_t code_bytes, size_t image_size) {
     }
     spin_unlock_irqrestore(&g_vmm_kernel_lock, irq);
 
-    /* F.4 / F.5: W^X downgrade (RW+NX -> R-X) must shoot down all online CPUs. */
-    vmm_tlb_shootdown(NULL, (uintptr_t)NAPP_VIRT_BASE, code_pages, 0);
+    /* F.4 / F.5 / S0.4: W^X downgrade (RW+NX -> R-X) must shoot down all online CPUs. */
+    if (vmm_tlb_shootdown(NULL, (uintptr_t)NAPP_VIRT_BASE, code_pages, 0) != 0) {
+        return -1;
+    }
 
     serial_printf("[VMM] NAPP64 W^X armed: code=%lluB (%llu pages R-X), data=%llu pages RW-\n",
                   (unsigned long long)code_bytes,
@@ -1749,7 +1944,9 @@ int vmm_as_protect_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t new_f
     spin_unlock_irqrestore(&as->lock, irq);
 
     if (is_downgrade) {
-        vmm_tlb_shootdown(as, virt, 1u, 0);
+        if (vmm_tlb_shootdown(as, virt, 1u, 0) != 0) {
+            return -1;
+        }
     }
     return 0;
 }
@@ -1784,8 +1981,14 @@ int vmm_as_unmap_user_page(VmmAddressSpace *as, uintptr_t virt, uint64_t *out_ph
     if (as->mapped_pages > 0) as->mapped_pages--;
     spin_unlock_irqrestore(&as->lock, irq);
 
-    /* F.4: Complete cross-CPU TLB shootdown BEFORE returning pa for PMM free/reuse. */
-    vmm_tlb_shootdown(as, virt, 1u, 0);
+    /* F.4 / S0.4: Complete cross-CPU TLB shootdown BEFORE returning pa for PMM
+     * free/reuse. If shootdown fails, quarantine pa immediately and hand back 0
+     * so callers never free it to the PMM. */
+    if (vmm_tlb_shootdown(as, virt, 1u, 0) != 0) {
+        pmm_quarantine_frame(pa);
+        if (out_phys) *out_phys = 0;
+        return 0;
+    }
 
     if (out_phys) *out_phys = pa;
     return 0;
@@ -1802,10 +2005,12 @@ int vmm_as_destroy(VmmAddressSpace *as) {
     uint64_t active = atomic_load_acquire(&as->active_cpus);
     spin_unlock_irqrestore(&as->lock, irq);
 
-    /* F.4: Flush every CPU that ever loaded this AS BEFORE freeing any leaf frames
-     * or user PT/PD/PDPT/PML4 page table pages back to the PMM. */
+    /* F.4 / S0.4: Flush every CPU that ever loaded this AS BEFORE freeing any
+     * leaf frames or user PT/PD/PDPT/PML4 page table pages back to the PMM. If
+     * shootdown fails, quarantine all owned leaf and page-table frames instead. */
+    int sd_ok = 1;
     if (active != 0ULL) {
-        vmm_tlb_shootdown(as, 0, 0, 0);
+        sd_ok = (vmm_tlb_shootdown(as, 0, 0, 0) == 0);
     }
 
     irq = spin_lock_irqsave(&as->lock);
@@ -1838,25 +2043,36 @@ int vmm_as_destroy(VmmAddressSpace *as) {
                         uint64_t leaf_pte = pt[i1];
                         pt[i1] = 0;
                         if (leaf_pte & PTE_OWNED) {
-                            pmm_free_frame(leaf_pte & PTE_ADDR_MASK);
+                            uint64_t lpa = leaf_pte & PTE_ADDR_MASK;
+                            if (sd_ok) pmm_free_frame(lpa);
+                            else       pmm_quarantine_frame(lpa);
                         }
                     }
                 }
                 pd[i2] = 0;
-                pmm_free_frame(pt_pa);
+                if (sd_ok) pmm_free_frame(pt_pa);
+                else       pmm_quarantine_frame(pt_pa);
             }
             pdpt[i3] = 0;
-            pmm_free_frame(pd_pa);
+            if (sd_ok) pmm_free_frame(pd_pa);
+            else       pmm_quarantine_frame(pd_pa);
         }
         pml4[i4] = 0;
-        pmm_free_frame(pdpt_pa);
+        if (sd_ok) pmm_free_frame(pdpt_pa);
+        else       pmm_quarantine_frame(pdpt_pa);
     }
 
-    memset(pml4, 0, PAGE_SIZE);
+    if (sd_ok) {
+        memset(pml4, 0, PAGE_SIZE);
+    } else {
+        /* Preserve shared kernel-half PML4[256..511] in quarantined PML4. */
+        memset(pml4, 0, 256u * sizeof(uint64_t));
+    }
     as->pml4_phys = 0;
     as->mapped_pages = 0;
     atomic_store_release(&as->active_cpus, 0ULL);
-    pmm_free_frame(pml4_pa);
+    if (sd_ok) pmm_free_frame(pml4_pa);
+    else       pmm_quarantine_frame(pml4_pa);
     spin_unlock_irqrestore(&as->lock, irq);
     return 0;
 }

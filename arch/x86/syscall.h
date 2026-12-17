@@ -14,7 +14,7 @@
 #define DIMON_SYS_MEM_UNMAP     5ULL
 #define DIMON_SYS_SPAWN         6ULL
 #define DIMON_SYS_SET_AFFINITY  7ULL /* Narrow own CPU affinity mask (validated; cannot widen) */
-#define DIMON_SYS_GET_AFFINITY  8ULL /* Query current effective CPU affinity bitmask */
+#define DIMON_SYS_GET_AFFINITY  8ULL /* Write current 64-bit CPU affinity mask to user uint64_t *out_mask */
 #define DIMON_SYS_GET_CPU       9ULL /* Query executing logical CPU index */
 #define DIMON_SYS_COUNT         10ULL
 

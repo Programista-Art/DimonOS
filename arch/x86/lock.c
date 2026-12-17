@@ -213,7 +213,20 @@ static void spin_lock_internal(SpinLock *lk, uint64_t rip, int poll_tlb) {
 #endif
 }
 
-static int spin_trylock_internal(SpinLock *lk, uint64_t rip) {
+static inline void lock_maybe_preempt(void) {
+    uint64_t rflags = 0;
+    __asm__ volatile("pushfq; popq %0" : "=r"(rflags));
+    if ((rflags & 0x200ULL) == 0ULL) return;
+    if (kernel_panic_is_active()) return;
+    CpuLocal *cpu = lock_safe_this_cpu();
+    if (!cpu) return;
+    if (cpu->preempt_count != 0 || cpu->irq_depth != 0 || cpu->nmi_depth != 0) return;
+    if (atomic_load_acquire(&cpu->need_resched) == 0) return;
+    sched_preempt_schedule();
+}
+
+static int spin_trylock_internal(SpinLock *lk, uint64_t rip, int *out_dropped_zero) {
+    if (out_dropped_zero) *out_dropped_zero = 0;
     uintptr_t pre_fl = irq_save();
     CpuLocal *cpu = lock_safe_this_cpu();
     if (cpu) {
@@ -227,7 +240,12 @@ static int spin_trylock_internal(SpinLock *lk, uint64_t rip) {
     if (!atomic_cmpxchg_acq_rel(&lk->next_ticket, &expected, serving + 1u)) {
         if (cpu && cpu->preempt_count > 0) {
             __asm__ volatile("" : : : "memory");
-            cpu->preempt_count--;
+            int32_t new_cnt = cpu->preempt_count - 1;
+            cpu->preempt_count = new_cnt;
+            __asm__ volatile("" : : : "memory");
+            if (new_cnt == 0 && out_dropped_zero) {
+                *out_dropped_zero = 1;
+            }
         }
         return 0;
     }
@@ -244,7 +262,7 @@ static int spin_trylock_internal(SpinLock *lk, uint64_t rip) {
     return 1;
 }
 
-static void spin_unlock_internal(SpinLock *lk, uint64_t rip) {
+static int spin_unlock_internal(SpinLock *lk, uint64_t rip) {
     CpuLocal *cpu = lock_safe_this_cpu();
 #ifdef DIMON_SELFTEST
     lockdep_spin_pop(cpu, lk, rip);
@@ -256,10 +274,16 @@ static void spin_unlock_internal(SpinLock *lk, uint64_t rip) {
     uint32_t next_serve = atomic_load_relaxed(&lk->now_serving) + 1u;
     atomic_store_release(&lk->now_serving, next_serve);
 
+    int dropped_zero = 0;
     if (cpu) {
         __asm__ volatile("" : : : "memory");
         if (cpu->preempt_count > 0) {
-            cpu->preempt_count--;
+            int32_t new_cnt = cpu->preempt_count - 1;
+            cpu->preempt_count = new_cnt;
+            __asm__ volatile("" : : : "memory");
+            if (new_cnt == 0) {
+                dropped_zero = 1;
+            }
         }
 #ifdef DIMON_SELFTEST
         else if (!kernel_panic_is_active()) {
@@ -268,6 +292,7 @@ static void spin_unlock_internal(SpinLock *lk, uint64_t rip) {
         }
 #endif
     }
+    return dropped_zero;
 }
 
 void spin_lock(SpinLock *lk) {
@@ -278,7 +303,9 @@ void spin_lock(SpinLock *lk) {
 }
 
 void spin_unlock(SpinLock *lk) {
-    spin_unlock_internal(lk, (uint64_t)(uintptr_t)__builtin_return_address(0));
+    if (spin_unlock_internal(lk, (uint64_t)(uintptr_t)__builtin_return_address(0))) {
+        lock_maybe_preempt();
+    }
 }
 
 uintptr_t spin_lock_irqsave(SpinLock *lk) {
@@ -288,21 +315,33 @@ uintptr_t spin_lock_irqsave(SpinLock *lk) {
 }
 
 void spin_unlock_irqrestore(SpinLock *lk, uintptr_t flags) {
-    spin_unlock_internal(lk, (uint64_t)(uintptr_t)__builtin_return_address(0));
+    int zero = spin_unlock_internal(lk, (uint64_t)(uintptr_t)__builtin_return_address(0));
     irq_restore(flags);
+    if (zero && (flags & 0x200ULL) != 0ULL) {
+        lock_maybe_preempt();
+    }
 }
 
 int spin_trylock(SpinLock *lk) {
-    return spin_trylock_internal(lk, (uint64_t)(uintptr_t)__builtin_return_address(0));
+    int zero = 0;
+    int ok = spin_trylock_internal(lk, (uint64_t)(uintptr_t)__builtin_return_address(0), &zero);
+    if (!ok && zero) {
+        lock_maybe_preempt();
+    }
+    return ok;
 }
 
 int spin_trylock_irqsave(SpinLock *lk, uintptr_t *out_flags) {
     uintptr_t flags = irq_save();
-    if (spin_trylock_internal(lk, (uint64_t)(uintptr_t)__builtin_return_address(0))) {
+    int zero = 0;
+    if (spin_trylock_internal(lk, (uint64_t)(uintptr_t)__builtin_return_address(0), &zero)) {
         if (out_flags) *out_flags = flags;
         return 1;
     }
     irq_restore(flags);
+    if (zero && (flags & 0x200ULL) != 0ULL) {
+        lock_maybe_preempt();
+    }
     return 0;
 }
 
@@ -329,10 +368,16 @@ void preempt_disable(void) {
 
 void preempt_enable(void) {
     CpuLocal *cpu = lock_safe_this_cpu();
+    int zero = 0;
     if (cpu) {
         __asm__ volatile("" : : : "memory");
         if (cpu->preempt_count > 0) {
-            cpu->preempt_count--;
+            int32_t new_cnt = cpu->preempt_count - 1;
+            cpu->preempt_count = new_cnt;
+            __asm__ volatile("" : : : "memory");
+            if (new_cnt == 0) {
+                zero = 1;
+            }
         }
 #ifdef DIMON_SELFTEST
         else if (!kernel_panic_is_active()) {
@@ -340,6 +385,9 @@ void preempt_enable(void) {
                          (unsigned)cpu->cpu_index);
         }
 #endif
+    }
+    if (zero) {
+        lock_maybe_preempt();
     }
 }
 
@@ -440,6 +488,10 @@ void mutex_lock(Mutex *m) {
 #endif
     }
 
+    if (sched_kernel_should_abort_sleep()) {
+        sched_kernel_thread_exit();
+    }
+
 #ifdef DIMON_SELFTEST
     sched_thread_mutex_check_rank(cur, m->rank, m->name, rip);
 #endif
@@ -449,6 +501,7 @@ void mutex_lock(Mutex *m) {
         if (m->owner == NULL) {
             atomic_store_release(&m->owner, cur);
             m->acquires++;
+            sched_thread_mutex_push(cur, m, m->rank, m->name, rip);
             spin_unlock_irqrestore(&m->waitq_lock, fl);
             break;
         }
@@ -457,7 +510,18 @@ void mutex_lock(Mutex *m) {
             break;
         }
 
+        /* Publish wait_mutex (SEQ_CST) before checking kill_pending (SEQ_CST)
+         * to close the Dekker race against thread_kill() cancelling a waiter. */
+        sched_thread_set_wait_mutex(cur, m);
+        if (sched_kernel_should_abort_sleep()) {
+            sched_thread_set_wait_mutex(cur, NULL);
+            spin_unlock_irqrestore(&m->waitq_lock, fl);
+            sched_thread_wait_cancel_barrier(cur);
+            sched_kernel_thread_exit();
+        }
+
         m->contentions++;
+        sched_thread_set_wait_rip(cur, rip);
         sched_thread_set_wait_next(cur, NULL);
         if (m->wait_tail) {
             sched_thread_set_wait_next(m->wait_tail, cur);
@@ -472,17 +536,49 @@ void mutex_lock(Mutex *m) {
          * restores irq flags once woken up. */
         sched_sleep_unlock_waitq(&m->waitq_lock, fl);
 
+        /* Wait until any concurrent thread_kill() waitq removal finishes before
+         * returning ownership or exiting. */
+        sched_thread_wait_cancel_barrier(cur);
+
         if (atomic_load_acquire(&m->owner) == cur) {
+            /* Ownership and held_mutex_depth were transferred atomically by
+             * mutex_unlock() under waitq_lock during direct handoff. */
             break;
+        }
+        if (sched_kernel_should_abort_sleep()) {
+            sched_kernel_thread_exit();
         }
         fl = spin_lock_irqsave(&m->waitq_lock);
     }
+}
 
-#ifdef DIMON_SELFTEST
-    sched_thread_mutex_push(cur, m, m->rank, m->name, rip);
-#else
-    (void)rip;
-#endif
+int mutex_remove_waiter(Mutex *m, void *th) {
+    if (!m || !th) return 0;
+    uintptr_t fl = spin_lock_irqsave(&m->waitq_lock);
+    void *prev = NULL;
+    void *cur = m->wait_head;
+    int removed = 0;
+    while (cur) {
+        void *next = sched_thread_get_wait_next(cur);
+        if (cur == th) {
+            if (prev) {
+                sched_thread_set_wait_next(prev, next);
+            } else {
+                m->wait_head = next;
+            }
+            if (m->wait_tail == cur) {
+                m->wait_tail = prev;
+            }
+            sched_thread_set_wait_next(cur, NULL);
+            sched_thread_set_wait_mutex(cur, NULL);
+            removed = 1;
+            break;
+        }
+        prev = cur;
+        cur = next;
+    }
+    spin_unlock_irqrestore(&m->waitq_lock, fl);
+    return removed;
 }
 
 void mutex_unlock(Mutex *m) {
@@ -508,21 +604,21 @@ void mutex_unlock(Mutex *m) {
 #endif
     }
 
+    sched_thread_mutex_pop(cur, m);
     void *next = m->wait_head;
     if (next) {
         m->wait_head = sched_thread_get_wait_next(next);
         if (!m->wait_head) m->wait_tail = NULL;
         sched_thread_set_wait_next(next, NULL);
+        sched_thread_set_wait_mutex(next, NULL);
         atomic_store_release(&m->owner, next);
         m->acquires++;
+        sched_thread_mutex_push(next, m, m->rank, m->name, sched_thread_get_wait_rip(next));
     } else {
         atomic_store_release(&m->owner, NULL);
     }
     spin_unlock_irqrestore(&m->waitq_lock, fl);
 
-#ifdef DIMON_SELFTEST
-    sched_thread_mutex_pop(cur, m);
-#endif
     if (next) {
         sched_wakeup_thread(next);
     }

@@ -1875,6 +1875,9 @@ typedef struct Thread {
     void    (*entry)(void);
     struct Thread *rq_next;   /* Per-CPU FIFO runqueue link */
     struct Thread *wait_next; /* FIFO wait queue link for sleeping Mutex */
+    Mutex         *wait_mutex;/* Mutex whose wait queue currently links this thread (atomic) */
+    int32_t        wait_cancel_busy; /* 1 while thread_kill() is inspecting/unlinking wait_mutex */
+    uint64_t       wait_rip;  /* Caller RIP captured when blocking on a Mutex */
     VmmAddressSpace *as;     /* active address space (kernel AS for kernel threads, private for user) */
     VmmAddressSpace as_storage;
     uint64_t  user_entry;
@@ -1884,9 +1887,9 @@ typedef struct Thread {
     uint64_t  budget_pages;  /* pages currently reserved in the global user budget */
     uint64_t  fpu_phys;      /* physical frame of 64-byte-aligned FPU/SSE/AVX save area (user only) */
     void     *fpu_state;     /* HHDM pointer to per-process FPU save area (NULL for kernel threads) */
+    uint32_t  held_mutex_depth; /* Tracked in both release and selftest builds (S0.2) */
 #ifdef DIMON_SELFTEST
     HeldLockEntry held_mutexes[8];
-    uint32_t      held_mutex_depth;
 #endif
 } Thread;
 
@@ -1927,11 +1930,68 @@ void *sched_current_thread_opaque(void) {
 }
 
 void sched_thread_set_wait_next(void *th, void *next) {
-    if (th) ((Thread *)th)->wait_next = (Thread *)next;
+    if (th && th != (void *)(uintptr_t)1) ((Thread *)th)->wait_next = (Thread *)next;
 }
 
 void *sched_thread_get_wait_next(void *th) {
-    return th ? (void *)((Thread *)th)->wait_next : NULL;
+    return (th && th != (void *)(uintptr_t)1) ? (void *)((Thread *)th)->wait_next : NULL;
+}
+
+void sched_thread_set_wait_mutex(void *th, Mutex *m) {
+    if (!th || th == (void *)(uintptr_t)1) return;
+    __atomic_store_n(&((Thread *)th)->wait_mutex, m, __ATOMIC_SEQ_CST);
+}
+
+Mutex *sched_thread_get_wait_mutex(void *th) {
+    if (!th || th == (void *)(uintptr_t)1) return NULL;
+    return __atomic_load_n(&((Thread *)th)->wait_mutex, __ATOMIC_SEQ_CST);
+}
+
+void sched_thread_set_wait_rip(void *th, uint64_t rip) {
+    if (th && th != (void *)(uintptr_t)1) ((Thread *)th)->wait_rip = rip;
+}
+
+uint64_t sched_thread_get_wait_rip(void *th) {
+    return (th && th != (void *)(uintptr_t)1) ? ((Thread *)th)->wait_rip : 0ULL;
+}
+
+void sched_thread_wait_cancel_barrier(void *th) {
+    if (!th || th == (void *)(uintptr_t)1) return;
+    Thread *t = (Thread *)th;
+    while (atomic_load_acquire(&t->wait_cancel_busy) != 0) {
+        cpu_relax();
+    }
+}
+
+int sched_kernel_should_abort_sleep(void) {
+    Thread *cur = cur_thread();
+    if (!cur || cur->is_user || cur->is_idle || cur->pid <= 0) return 0;
+    if (__atomic_load_n(&cur->kill_pending, __ATOMIC_SEQ_CST) == 0) return 0;
+    if (atomic_load_acquire(&cur->held_mutex_depth) != 0u) return 0;
+    return 1;
+}
+
+void sched_kernel_thread_exit(void) {
+    cli();
+    Thread *cur = cur_thread();
+    if (!cur || cur->is_user || cur->is_idle || cur->pid <= 0) {
+        kernel_panic("sched_kernel_thread_exit called on invalid thread");
+    }
+    if (atomic_load_acquire(&cur->wait_mutex) != NULL) {
+        kernel_panic("kernel thread pid=%d (%s) exiting while linked in mutex wait queue",
+                     cur->pid, cur->name);
+    }
+    if (atomic_load_acquire(&cur->held_mutex_depth) != 0u) {
+        kernel_panic("kernel thread pid=%d (%s) exiting while holding %u mutex(es)",
+                     cur->pid, cur->name, (unsigned)atomic_load_acquire(&cur->held_mutex_depth));
+    }
+    atomic_store_release(&cur->state, TH_ZOMBIE);
+    atomic_fetch_add_acq_rel(&g_zombie_count, 1);
+    schedule_locked(1);
+    for (;;) {
+        cli();
+        hlt();
+    }
 }
 
 void sched_sleep_unlock_waitq(SpinLock *waitq_lock, uintptr_t irq_flags) {
@@ -1955,12 +2015,55 @@ void sched_wakeup_thread(void *th) {
     }
 }
 
+void sched_thread_mutex_push(void *th, const void *m, uint16_t rank, const char *name, uint64_t rip) {
+    if (!th || th == (void *)(uintptr_t)1) return;
+    Thread *t = (Thread *)th;
+    uint32_t d = atomic_fetch_add_acq_rel(&t->held_mutex_depth, 1u);
+#ifdef DIMON_SELFTEST
+    if (!kernel_panic_is_active() && d < 8u) {
+        t->held_mutexes[d].lock_ptr    = m;
+        t->held_mutexes[d].name        = name ? name : "?";
+        t->held_mutexes[d].rank        = rank;
+        t->held_mutexes[d].sub_rank    = 0u;
+        t->held_mutexes[d].pad         = 0u;
+        t->held_mutexes[d].acquire_rip = rip;
+    }
+#else
+    (void)d; (void)m; (void)rank; (void)name; (void)rip;
+#endif
+}
+
+void sched_thread_mutex_pop(void *th, const void *m) {
+    if (!th || th == (void *)(uintptr_t)1) return;
+    Thread *t = (Thread *)th;
+#ifdef DIMON_SELFTEST
+    if (!kernel_panic_is_active()) {
+        uint32_t d = atomic_load_acquire(&t->held_mutex_depth);
+        uint32_t cap = (d < 8u) ? d : 8u;
+        for (uint32_t i = cap; i > 0u; i--) {
+            if (t->held_mutexes[i - 1u].lock_ptr == m) {
+                for (uint32_t j = i; j < cap; j++) {
+                    t->held_mutexes[j - 1u] = t->held_mutexes[j];
+                }
+                break;
+            }
+        }
+    }
+#else
+    (void)m;
+#endif
+    if (atomic_load_acquire(&t->held_mutex_depth) > 0u) {
+        atomic_fetch_sub_acq_rel(&t->held_mutex_depth, 1u);
+    }
+}
+
 #ifdef DIMON_SELFTEST
 void sched_thread_mutex_check_rank(void *th, uint16_t rank, const char *name, uint64_t rip) {
     if (!th || th == (void *)(uintptr_t)1 || kernel_panic_is_active()) return;
     Thread *t = (Thread *)th;
-    if (t->held_mutex_depth > 0u) {
-        const HeldLockEntry *top = &t->held_mutexes[t->held_mutex_depth - 1u];
+    uint32_t d = atomic_load_acquire(&t->held_mutex_depth);
+    if (d > 0u && d <= 8u) {
+        const HeldLockEntry *top = &t->held_mutexes[d - 1u];
         if (rank <= top->rank) {
             extern void lockdep_mutex_rank_violation(const char *held_name, uint16_t held_rank,
                                                      const char *acq_name, uint16_t acq_rank,
@@ -1970,38 +2073,10 @@ void sched_thread_mutex_check_rank(void *th, uint16_t rank, const char *name, ui
     }
 }
 
-void sched_thread_mutex_push(void *th, const void *m, uint16_t rank, const char *name, uint64_t rip) {
-    if (!th || th == (void *)(uintptr_t)1 || kernel_panic_is_active()) return;
-    Thread *t = (Thread *)th;
-    if (t->held_mutex_depth < 8u) {
-        uint32_t d = t->held_mutex_depth++;
-        t->held_mutexes[d].lock_ptr    = m;
-        t->held_mutexes[d].name        = name ? name : "?";
-        t->held_mutexes[d].rank        = rank;
-        t->held_mutexes[d].sub_rank    = 0u;
-        t->held_mutexes[d].pad         = 0u;
-        t->held_mutexes[d].acquire_rip = rip;
-    }
-}
-
-void sched_thread_mutex_pop(void *th, const void *m) {
-    if (!th || th == (void *)(uintptr_t)1 || kernel_panic_is_active()) return;
-    Thread *t = (Thread *)th;
-    for (uint32_t i = t->held_mutex_depth; i > 0u; i--) {
-        if (t->held_mutexes[i - 1u].lock_ptr == m) {
-            for (uint32_t j = i; j < t->held_mutex_depth; j++) {
-                t->held_mutexes[j - 1u] = t->held_mutexes[j];
-            }
-            t->held_mutex_depth--;
-            return;
-        }
-    }
-}
-
 void sched_thread_mutex_dump_for_panic(void *th) {
     if (!th || th == (void *)(uintptr_t)1) return;
     Thread *t = (Thread *)th;
-    uint32_t d = t->held_mutex_depth;
+    uint32_t d = atomic_load_acquire(&t->held_mutex_depth);
     if (d > 8u) d = 8u;
     for (uint32_t i = 0; i < d; i++) {
         serial_printf("  mutex[%u]: %s (rank=%u rip=0x%llX)\n",
@@ -2083,9 +2158,13 @@ static void reap_zombies_locked(void) {
         uintptr_t fl = spin_lock_irqsave(&g_proc_lock);
         for (int i = 1; i < MAX_THREADS; i++) {
             Thread *t = &g_threads[i];
-            if (atomic_load_acquire(&t->state) == TH_ZOMBIE &&
-                atomic_load_acquire(&t->on_cpu) == 0 &&
-                atomic_load_acquire(&t->on_rq) == 0) {
+            if (__atomic_load_n(&t->state, __ATOMIC_SEQ_CST) == TH_ZOMBIE &&
+                __atomic_load_n(&t->on_rq, __ATOMIC_SEQ_CST) == 0 &&
+                __atomic_load_n(&t->on_cpu, __ATOMIC_SEQ_CST) == 0 &&
+                __atomic_load_n(&t->on_rq, __ATOMIC_SEQ_CST) == 0 &&
+                __atomic_load_n(&t->on_cpu, __ATOMIC_SEQ_CST) == 0 &&
+                atomic_load_acquire(&t->wait_mutex) == NULL &&
+                atomic_load_acquire(&t->held_mutex_depth) == 0u) {
                 atomic_store_release(&t->state, TH_REAPING);
                 atomic_fetch_sub_acq_rel(&g_zombie_count, 1);
                 slot = i;
@@ -2143,16 +2222,18 @@ static void reap_zombies_locked(void) {
     }
 }
 
-static inline void rq_push_tail_locked(CpuRunQueue *rq, uint32_t cpu_idx, Thread *t) {
+static inline void rq_push_tail_locked(CpuRunQueue *rq, uint32_t cpu_idx, Thread *t, int already_pinned) {
 #ifdef DIMON_SELFTEST
-    if (atomic_load_acquire(&t->on_rq) != 0) {
+    if (!already_pinned && atomic_load_acquire(&t->on_rq) != 0) {
         kernel_panic("rq double-enqueue pid=%d (%s) on cpu=%u (already on cpu=%u)",
                      t->pid, t->name, (unsigned)cpu_idx, (unsigned)atomic_load_relaxed(&t->rq_cpu));
     }
+#else
+    (void)already_pinned;
 #endif
     t->rq_next = NULL;
     atomic_store_release(&t->rq_cpu, cpu_idx);
-    atomic_store_release(&t->on_rq, 1);
+    __atomic_store_n(&t->on_rq, 1, __ATOMIC_SEQ_CST);
     if (rq->tail) {
         ((Thread *)rq->tail)->rq_next = t;
         rq->tail = t;
@@ -2163,13 +2244,15 @@ static inline void rq_push_tail_locked(CpuRunQueue *rq, uint32_t cpu_idx, Thread
     atomic_store_release(&rq->count, rq->count + 1u);
 }
 
-static inline Thread *rq_pop_head_locked(CpuRunQueue *rq) {
+/* Pop head of rq while keeping t->on_rq == 1 so the caller retains ownership
+ * against reap_zombies_locked() until the thread is either discarded or its
+ * on_cpu = 1 is published. */
+static inline Thread *rq_pop_head_pinned_locked(CpuRunQueue *rq) {
     Thread *t = (Thread *)rq->head;
     if (!t) return NULL;
     rq->head = t->rq_next;
     if (!rq->head) rq->tail = NULL;
     t->rq_next = NULL;
-    atomic_store_release(&t->on_rq, 0);
     if (rq->count > 0u) atomic_store_release(&rq->count, rq->count - 1u);
     return t;
 }
@@ -2209,20 +2292,28 @@ static uint32_t sched_pick_cpu(uint64_t affinity_mask, uint32_t prefer_cpu) {
     return found ? best : 0u;
 }
 
-static void sched_enqueue_thread(Thread *t, int send_ipi) {
-    if (!t || t->is_idle) return;
+static void sched_enqueue_thread_pinned(Thread *t, int send_ipi, int already_pinned) {
+    if (!t || t->is_idle) {
+        if (t && already_pinned) __atomic_store_n(&t->on_rq, 0, __ATOMIC_SEQ_CST);
+        return;
+    }
     uint64_t aff = atomic_load_acquire(&t->affinity_mask);
     uint32_t prefer = atomic_load_relaxed(&t->last_cpu);
     uint32_t dst_idx = sched_pick_cpu(aff, prefer);
     CpuLocal *dst = &g_cpus[dst_idx];
 
     uintptr_t fl = spin_lock_irqsave(&dst->rq.lock);
-    rq_push_tail_locked(&dst->rq, dst_idx, t);
+    if (already_pinned && atomic_load_acquire(&t->state) != TH_READY) {
+        __atomic_store_n(&t->on_rq, 0, __ATOMIC_SEQ_CST);
+        spin_unlock_irqrestore(&dst->rq.lock, fl);
+        return;
+    }
+    rq_push_tail_locked(&dst->rq, dst_idx, t, already_pinned);
     CpuLocal *self = this_cpu();
     uint32_t self_idx = (self && self->self == self) ? self->cpu_index : dst_idx;
     if (self && self->self == self && dst_idx == self_idx) {
         Thread *cur = (Thread *)self->current_thread;
-        if (cur && cur->is_idle) {
+        if (cur && (cur->is_idle || send_ipi)) {
             atomic_store_release(&self->need_resched, 1);
         }
     }
@@ -2234,6 +2325,10 @@ static void sched_enqueue_thread(Thread *t, int send_ipi) {
     }
 }
 
+static void sched_enqueue_thread(Thread *t, int send_ipi) {
+    sched_enqueue_thread_pinned(t, send_ipi, 0);
+}
+
 static void sched_post_switch_cleanup(void) {
     CpuLocal *cpu = this_cpu();
     if (cpu && cpu->self == cpu) {
@@ -2241,10 +2336,11 @@ static void sched_post_switch_cleanup(void) {
             Thread *mig = (Thread *)cpu->pending_migrate;
             cpu->pending_migrate = mig->rq_next;
             mig->rq_next = NULL;
-            atomic_store_release(&mig->on_rq, 0);
             if (atomic_load_acquire(&mig->state) == TH_READY) {
                 atomic_fetch_add_relaxed(&mig->migrations, 1ULL);
-                sched_enqueue_thread(mig, 1);
+                sched_enqueue_thread_pinned(mig, 1, 1);
+            } else {
+                __atomic_store_n(&mig->on_rq, 0, __ATOMIC_SEQ_CST);
             }
         }
     }
@@ -2471,17 +2567,23 @@ uint64_t thread_get_affinity(int pid) {
     return mask & smp_online_mask();
 }
 
-/* Terminate a thread/process by pid (never the main/idle thread).
- * For user processes, never reap immediately (the process may be suspended
- * mid-syscall on its kernel stack or running on another CPU): set kill_pending
- * and send APIC_VEC_IPI_RESCHED if executing remotely so termination happens
- * safely at the next return-to-user boundary. */
+/* Terminate a thread/process by pid (never the desktop thread pid 0 or idle threads).
+ * - User processes: set kill_pending and terminate at the next Ring 3 return boundary.
+ * - Kernel threads (S0.1 + S0.2): never asynchronously force TH_ZOMBIE from another CPU
+ *   and never turn a thread into a zombie while it holds any mutex (held_mutex_depth > 0).
+ *   Set kill_pending (SEQ_CST), cancel wait-queue sleep only when held_mutex_depth == 0,
+ *   and let the kernel thread exit cleanly at safe points (thread_yield / before sleep). */
 int thread_kill(int pid) {
-    if (pid <= 0 || pid >= MAX_THREADS) return -1;
+    if (pid <= 0) return THREAD_KILL_REFUSED;
+    if (pid >= MAX_THREADS) return THREAD_KILL_NO_PID;
     uintptr_t flags = spin_lock_irqsave(&g_proc_lock);
     Thread *t = &g_threads[pid];
     int st = atomic_load_acquire(&t->state);
-    if (t->pid == pid && st != TH_FREE && st != TH_ZOMBIE && st != TH_REAPING) {
+    if (t->pid == pid && st != TH_FREE && st != TH_ZOMBIE && st != TH_REAPING && st != TH_SPAWNING) {
+        if (t->is_idle) {
+            spin_unlock_irqrestore(&g_proc_lock, flags);
+            return THREAD_KILL_REFUSED;
+        }
         if (t->is_user) {
             atomic_store_release(&t->kill_pending, 1);
             t->kill_code = -9;
@@ -2500,17 +2602,33 @@ int thread_kill(int pid) {
             }
             serial_printf("[USER] Deferred kill queued for pid=%d (%s, in_syscall=%d)\n",
                           pid, nm, in_sys);
-            return 0;
+            return THREAD_KILL_OK;
         }
+
+        __atomic_store_n(&t->kill_pending, 1, __ATOMIC_SEQ_CST);
         if (t == cur_thread()) {
+            if (atomic_load_acquire(&t->held_mutex_depth) != 0u) {
+                spin_unlock_irqrestore(&g_proc_lock, flags);
+                return THREAD_KILL_OK;
+            }
             atomic_store_release(&t->state, TH_ZOMBIE);
             atomic_fetch_add_acq_rel(&g_zombie_count, 1);
             spin_unlock(&g_proc_lock);
             schedule_locked(1);
             for (;;) { cli(); hlt(); }
         }
-        atomic_store_release(&t->state, TH_ZOMBIE);
-        atomic_fetch_add_acq_rel(&g_zombie_count, 1);
+
+        /* S0.1 / S0.2: Never force TH_ZOMBIE remotely; unlink a sleeping kernel
+         * waiter from its mutex ONLY when held_mutex_depth == 0 so an outer held
+         * mutex is never orphaned, then wake it to exit at its safe point. */
+        __atomic_store_n(&t->wait_cancel_busy, 1, __ATOMIC_SEQ_CST);
+        Mutex *wm = __atomic_load_n(&t->wait_mutex, __ATOMIC_SEQ_CST);
+        int unlinked = 0;
+        if (wm != NULL && atomic_load_acquire(&t->held_mutex_depth) == 0u) {
+            unlinked = mutex_remove_waiter(wm, t);
+        }
+        atomic_store_release(&t->wait_cancel_busy, 0);
+
         int on_c = atomic_load_acquire(&t->on_cpu);
         int on_q = atomic_load_acquire(&t->on_rq);
         uint32_t lc = on_c ? atomic_load_acquire(&t->last_cpu)
@@ -2518,15 +2636,17 @@ int thread_kill(int pid) {
         CpuLocal *self = this_cpu();
         uint32_t self_idx = (self && self->self == self) ? self->cpu_index : 0xFFFFFFFFu;
         spin_unlock_irqrestore(&g_proc_lock, flags);
-        if ((on_c || on_q) && lc < cpu_count_total() && lc != self_idx &&
-            apic_is_active() && atomic_load_acquire(&g_cpus[lc].state) == CPU_ONLINE) {
+
+        if (unlinked) {
+            sched_wakeup_thread(t);
+        } else if ((on_c || on_q) && lc < cpu_count_total() && lc != self_idx &&
+                   apic_is_active() && atomic_load_acquire(&g_cpus[lc].state) == CPU_ONLINE) {
             (void)apic_send_ipi(g_cpus[lc].apic_id, APIC_VEC_IPI_RESCHED);
         }
-        reap_zombies_locked();
-        return 0;
+        return THREAD_KILL_OK;
     }
     spin_unlock_irqrestore(&g_proc_lock, flags);
-    return -1;
+    return THREAD_KILL_NO_PID;
 }
 
 /* First frame of a new thread is built by thread_create_affinity(); reached via
@@ -2538,10 +2658,19 @@ static void thread_trampoline(void) {
     Thread *cur = cur_thread();
     void (*fn)(void) = cur ? cur->entry : NULL;
     sti();
+    if (sched_kernel_should_abort_sleep()) {
+        sched_kernel_thread_exit();
+    }
     if (fn) fn();
     cli();
     cur = cur_thread();
     if (cur) {
+#ifdef DIMON_SELFTEST
+        if (atomic_load_acquire(&cur->held_mutex_depth) != 0u) {
+            kernel_panic("kernel thread pid=%d (%s) returned while holding %u mutex(es)",
+                         cur->pid, cur->name, (unsigned)atomic_load_acquire(&cur->held_mutex_depth));
+        }
+#endif
         atomic_store_release(&cur->state, TH_ZOMBIE);
         atomic_fetch_add_acq_rel(&g_zombie_count, 1);
     }
@@ -2658,16 +2787,15 @@ static void sched_try_pull_balance(CpuLocal *dst) {
             if (atomic_load_acquire(&cur->state) == TH_READY &&
                 atomic_load_acquire(&cur->on_cpu) == 0 &&
                 (atomic_load_acquire(&cur->affinity_mask) & (1ULL << dst_idx)) != 0ULL) {
-                /* Unlink cur from src->rq */
+                /* Unlink cur from src->rq while keeping on_rq == 1 across transfer. */
                 if (prev_link) prev_link->rq_next = cur->rq_next;
                 else src->rq.head = cur->rq_next;
                 if (src->rq.tail == cur) src->rq.tail = prev_link;
                 cur->rq_next = NULL;
-                atomic_store_release(&cur->on_rq, 0);
                 if (src->rq.count > 0u) atomic_store_release(&src->rq.count, src->rq.count - 1u);
 
                 /* Enqueue cur onto dst->rq */
-                rq_push_tail_locked(&dst->rq, dst_idx, cur);
+                rq_push_tail_locked(&dst->rq, dst_idx, cur, 1);
                 atomic_fetch_add_relaxed(&cur->migrations, 1ULL);
                 break;
             }
@@ -2701,16 +2829,26 @@ static void schedule_locked(int prev_blocking) {
     spin_lock(&cpu->rq.lock);
     Thread *next = NULL;
     for (;;) {
-        Thread *cand = rq_pop_head_locked(&cpu->rq);
+        Thread *cand = rq_pop_head_pinned_locked(&cpu->rq);
         if (!cand) break;
         /* Drop any stale non-READY entry (e.g. killed while queued). */
-        if (atomic_load_acquire(&cand->state) != TH_READY) continue;
-        /* Respect affinity mask if narrowed while queued. */
+        if (atomic_load_acquire(&cand->state) != TH_READY) {
+            __atomic_store_n(&cand->on_rq, 0, __ATOMIC_SEQ_CST);
+            continue;
+        }
+        /* Respect affinity mask if narrowed while queued (keeps on_rq == 1). */
         if ((atomic_load_acquire(&cand->affinity_mask) & (1ULL << cpu->cpu_index)) == 0ULL) {
             atomic_store_release(&cand->rq_cpu, cpu->cpu_index);
-            atomic_store_release(&cand->on_rq, 1);
             cand->rq_next = (Thread *)cpu->pending_migrate;
             cpu->pending_migrate = cand;
+            continue;
+        }
+        /* S0.3: Atomically claim cand via CAS(TH_READY -> TH_RUNNING) while
+         * cand->on_rq remains 1 so a concurrent transition to TH_ZOMBIE can
+         * neither be resurrected nor reaped out from under us. */
+        int expected_ready = TH_READY;
+        if (!atomic_cmpxchg_acq_rel(&cand->state, &expected_ready, TH_RUNNING)) {
+            __atomic_store_n(&cand->on_rq, 0, __ATOMIC_SEQ_CST);
             continue;
         }
         next = cand;
@@ -2721,7 +2859,7 @@ static void schedule_locked(int prev_blocking) {
      * between releasing waitq_lock and acquiring cpu->rq.lock. Keep running prev
      * directly without touching on_cpu or switching stacks. */
     if (next == prev) {
-        atomic_store_release(&prev->state, TH_RUNNING);
+        __atomic_store_n(&prev->on_rq, 0, __ATOMIC_SEQ_CST);
         cpu->slice = 0;
         atomic_store_release(&cpu->need_resched, 0);
         spin_unlock(&cpu->rq.lock);
@@ -2734,8 +2872,10 @@ static void schedule_locked(int prev_blocking) {
         ((atomic_load_acquire(&prev->affinity_mask) & (1ULL << cpu->cpu_index)) != 0ULL);
 
     if (!next) {
-        if (!prev->is_idle && !prev_blocking && prev_st == TH_RUNNING && prev_allowed_here) {
+        if (!prev->is_idle && !prev_blocking &&
+            atomic_load_acquire(&prev->state) == TH_RUNNING && prev_allowed_here) {
             cpu->slice = 0;
+            atomic_store_release(&cpu->need_resched, 0);
             spin_unlock(&cpu->rq.lock);
             /* Restore kernel CR0.TS guard if non-user (user already has FPU enabled). */
             if (!prev->is_user) fpu_disable_for_kernel();
@@ -2745,6 +2885,7 @@ static void schedule_locked(int prev_blocking) {
         /* Switch to per-CPU idle thread (never on any runqueue). */
         if (prev == idle || !idle) {
             cpu->slice = 0;
+            atomic_store_release(&cpu->need_resched, 0);
             spin_unlock(&cpu->rq.lock);
             if (cpu->pending_migrate) sched_post_switch_cleanup();
             return;
@@ -2752,22 +2893,25 @@ static void schedule_locked(int prev_blocking) {
         next = idle;
     }
 
-    /* Requeue prev ONLY when preempted/yielded (not idle, not blocking, not zombie). */
-    if (!prev->is_idle && !prev_blocking && prev_st == TH_RUNNING) {
-        atomic_store_release(&prev->state, TH_READY);
-        if (prev_allowed_here) {
-            rq_push_tail_locked(&cpu->rq, cpu->cpu_index, prev);
-        } else {
-            /* Affinity narrowed away from this CPU: migrate cleanly after switch completes. */
-            atomic_store_release(&prev->rq_cpu, cpu->cpu_index);
-            atomic_store_release(&prev->on_rq, 1);
-            prev->rq_next = (Thread *)cpu->pending_migrate;
-            cpu->pending_migrate = prev;
+    /* S0.3: Requeue prev ONLY when CAS(TH_RUNNING -> TH_READY) succeeds so a
+     * concurrent TH_ZOMBIE transition can never be overwritten as READY. */
+    if (!prev->is_idle && !prev_blocking) {
+        int expected_running = TH_RUNNING;
+        if (atomic_cmpxchg_acq_rel(&prev->state, &expected_running, TH_READY)) {
+            if (prev_allowed_here) {
+                rq_push_tail_locked(&cpu->rq, cpu->cpu_index, prev, 0);
+            } else {
+                /* Affinity narrowed away from this CPU: migrate cleanly after switch completes. */
+                atomic_store_release(&prev->rq_cpu, cpu->cpu_index);
+                __atomic_store_n(&prev->on_rq, 1, __ATOMIC_SEQ_CST);
+                prev->rq_next = (Thread *)cpu->pending_migrate;
+                cpu->pending_migrate = prev;
+            }
         }
     }
 
     if (!next->is_idle) {
-        atomic_store_release(&next->state, TH_RUNNING);
+        /* next->on_rq is already 1 from rq_pop_head_pinned_locked() until on_cpu = 1 below. */
         atomic_store_release(&next->last_cpu, cpu->cpu_index);
         atomic_fetch_add_relaxed(&cpu->sched_runs, 1ULL);
         if (next->is_user) {
@@ -2784,7 +2928,8 @@ static void schedule_locked(int prev_blocking) {
             vmm_tlb_poll_local();
             cpu_relax();
         }
-        atomic_store_release(&next->on_cpu, 1);
+        __atomic_store_n(&next->on_cpu, 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&next->on_rq, 0, __ATOMIC_SEQ_CST);
     }
 
     cpu->slice = 0;
@@ -2827,11 +2972,21 @@ void thread_tick(void) {
     if (!cpu || cpu->self != cpu) return;
     Thread *cur = (Thread *)cpu->current_thread;
     if (!cur) return;
-    if (preempt_count_get() != 0 || irq_depth_get() != 0) return;
 
     if (!cur->is_idle) {
         cur->ticks++;
         cpu->slice++;
+    }
+
+    int tick_need = (cpu->slice >= TH_TICK_SLICE) ||
+                    (cur->is_idle && atomic_load_acquire(&cpu->rq.count) > 0u) ||
+                    (!cur->is_idle && (atomic_load_acquire(&cur->affinity_mask) & (1ULL << cpu->cpu_index)) == 0ULL);
+
+    if (preempt_count_get() != 0 || irq_depth_get() != 0) {
+        if (tick_need) {
+            atomic_store_release(&cpu->need_resched, 1);
+        }
+        return;
     }
 
     /* Periodic pull balancing every SCHED_BALANCE_PERIOD ms (with hysteresis >= 2). */
@@ -2840,10 +2995,7 @@ void thread_tick(void) {
         sched_try_pull_balance(cpu);
     }
 
-    int need = (cpu->slice >= TH_TICK_SLICE) ||
-               (atomic_load_acquire(&cpu->need_resched) != 0) ||
-               (cur->is_idle && atomic_load_acquire(&cpu->rq.count) > 0u) ||
-               (!cur->is_idle && (atomic_load_acquire(&cur->affinity_mask) & (1ULL << cpu->cpu_index)) == 0ULL);
+    int need = tick_need || (atomic_load_acquire(&cpu->need_resched) != 0);
     if (need) {
         schedule_locked(0);
     }
@@ -2859,9 +3011,37 @@ void sched_resched_from_irq(void) {
     schedule_locked(0);
 }
 
+static uint64_t g_sched_preempt_unlock_count = 0ULL;
+
+/* S0.6: Called from spin_unlock() / spin_unlock_irqrestore() / preempt_enable()
+ * when preempt_count drops to 0 with IF=1, irq_depth == 0, nmi_depth == 0, and
+ * need_resched != 0. Invokes schedule_locked(0) directly (not voluntary exit). */
+void sched_preempt_schedule(void) {
+    if (!atomic_load_acquire(&g_smp_sched_enabled)) return;
+    if (kernel_panic_is_active()) return;
+    uintptr_t fl = irq_save();
+    if ((fl & 0x200ULL) == 0ULL) {
+        irq_restore(fl);
+        return;
+    }
+    for (;;) {
+        CpuLocal *cpu = this_cpu();
+        if (!cpu || cpu->self != cpu || !cpu->current_thread) break;
+        if (cpu->preempt_count != 0 || cpu->irq_depth != 0 || cpu->nmi_depth != 0) break;
+        if (atomic_load_acquire(&cpu->need_resched) == 0) break;
+        atomic_fetch_add_relaxed(&g_sched_preempt_unlock_count, 1ULL);
+        schedule_locked(0);
+    }
+    irq_restore(fl);
+}
+
 /* Cooperative yield (used by workers and mutex/wait loops). */
 void thread_yield(void) {
     assert_can_sleep("thread_yield");
+    /* S0.2: Safe-point kill check for kernel threads (only when no mutex is held). */
+    if (sched_kernel_should_abort_sleep()) {
+        sched_kernel_thread_exit();
+    }
     if (thread_current_pid() == 0) {
         nmi_flush_log();
     }
@@ -3241,10 +3421,19 @@ static int64_t sys_set_affinity(uint64_t new_mask) {
     return (int64_t)thread_set_affinity(cur->pid, new_mask);
 }
 
-static int64_t sys_get_affinity(void) {
+#ifdef DIMON_SELFTEST
+static uint64_t g_selftest_get_aff_or_mask = 0ULL;
+#endif
+
+static int64_t sys_get_affinity(uint64_t user_out_mask) {
     Thread *cur = cur_thread();
     if (!cur || !cur->is_user) return -DIMON_EPERM;
-    return (int64_t)thread_get_affinity(cur->pid);
+    uint64_t mask = thread_get_affinity(cur->pid);
+#ifdef DIMON_SELFTEST
+    mask |= atomic_load_acquire(&g_selftest_get_aff_or_mask);
+#endif
+    int rc = copy_to_user((void *)(uintptr_t)user_out_mask, &mask, sizeof(mask));
+    return (rc == 0) ? 0 : (int64_t)rc;
 }
 
 static int64_t sys_get_cpu(void) {
@@ -3294,7 +3483,7 @@ void syscall_c_dispatch(struct syscall_frame *f) {
         ret = sys_set_affinity(f->rdi);
         break;
     case DIMON_SYS_GET_AFFINITY:
-        ret = sys_get_affinity();
+        ret = sys_get_affinity(f->rdi);
         break;
     case DIMON_SYS_GET_CPU:
         ret = sys_get_cpu();
@@ -7586,6 +7775,704 @@ static void selftest_smp_storm(void) {
                   (unsigned)online, (unsigned long long)total_nmi, (unsigned long long)min_nmi,
                   (unsigned long long)sd_d);
 }
+
+/* ============================================================================
+ * Step 0 (1E-3 Review Fixes) SMP Regression Selftests (S0.1..S0.6)
+ * Strictly #ifdef DIMON_SELFTEST — zero symbols compiled into release ELF.
+ * ============================================================================ */
+
+static Mutex g_s01_bystander_mtx = MUTEX_INIT_RANK(LOCK_RANK_TEST_MUTEX - 1u, "s01_by_mtx");
+static Mutex g_s01_victim_mtx    = MUTEX_INIT_RANK(LOCK_RANK_TEST_MUTEX, "s01_vic_mtx");
+static int   g_s01_victim_entered    = 0;
+static int   g_s01_victim_acquired   = 0;
+static int   g_s01_bystander_entered = 0;
+static int   g_s01_bystander_acq     = 0;
+static int   g_s01_check_done        = 0;
+
+static void selftest_s01_victim_fn(void) {
+    atomic_store_release(&g_s01_victim_entered, 1);
+    mutex_lock(&g_s01_victim_mtx);
+    atomic_store_release(&g_s01_victim_acquired, 1);
+    mutex_unlock(&g_s01_victim_mtx);
+}
+
+static void selftest_s01_bystander_fn(void) {
+    atomic_store_release(&g_s01_bystander_entered, 1);
+    mutex_lock(&g_s01_bystander_mtx);
+    atomic_store_release(&g_s01_bystander_acq, 1);
+    mutex_unlock(&g_s01_bystander_mtx);
+}
+
+static void selftest_s01_relock_fn(void) {
+    mutex_lock(&g_s01_victim_mtx);
+    atomic_store_release(&g_s01_check_done, 1);
+    mutex_unlock(&g_s01_victim_mtx);
+}
+
+static void selftest_s0_1_mutex_kill(void) {
+    atomic_store_release(&g_s01_victim_entered, 0);
+    atomic_store_release(&g_s01_victim_acquired, 0);
+    atomic_store_release(&g_s01_bystander_entered, 0);
+    atomic_store_release(&g_s01_bystander_acq, 0);
+    atomic_store_release(&g_s01_check_done, 0);
+
+    /* Hold bystander_mtx (rank 14) then victim_mtx (rank 15). */
+    mutex_lock(&g_s01_bystander_mtx);
+    mutex_lock(&g_s01_victim_mtx);
+
+    int vpid = thread_create_affinity("s01_vic", selftest_s01_victim_fn, 1ULL << 1);
+    if (vpid <= 0) selftest_fail("smp_s0", "S0.1: failed to spawn victim thread");
+
+    uint32_t t0 = kernel_get_ticks_ms();
+    while (atomic_load_acquire(&g_s01_victim_entered) == 0 ||
+           atomic_load_acquire(&g_threads[vpid].state) != TH_SLEEPING ||
+           atomic_load_acquire(&g_threads[vpid].on_cpu) != 0 ||
+           atomic_load_acquire(&g_threads[vpid].wait_mutex) != &g_s01_victim_mtx) {
+        if (kernel_get_ticks_ms() - t0 > 5000u) {
+            selftest_fail("smp_s0", "S0.1: victim did not block on mutex");
+        }
+        selftest_pause_yield();
+    }
+
+    if (thread_kill(vpid) != 0) {
+        selftest_fail("smp_s0", "S0.1: thread_kill(victim) failed");
+    }
+    selftest_wait_pids_free(&vpid, 1, 5000u, "smp_s0");
+
+    if (atomic_load_acquire(&g_s01_victim_acquired) != 0) {
+        selftest_fail("smp_s0", "S0.1: killed victim unexpectedly acquired mutex");
+    }
+    if (g_s01_victim_mtx.wait_head != NULL || g_s01_victim_mtx.wait_tail != NULL) {
+        selftest_fail("smp_s0", "S0.1: killed victim still linked in mutex wait queue");
+    }
+
+    /* Reuse the exact freed slot with an unrelated thread sleeping on bystander_mtx. */
+    int bpid = thread_create_affinity("s01_by", selftest_s01_bystander_fn, 1ULL << 2);
+    if (bpid != vpid) {
+        serial_printf("[TEST] smp_s0 FAIL: S0.1 slot not reused (vpid=%d bpid=%d)\n", vpid, bpid);
+        selftest_fail("smp_s0", "S0.1: expected next thread_create to reuse victim slot");
+    }
+
+    t0 = kernel_get_ticks_ms();
+    while (atomic_load_acquire(&g_s01_bystander_entered) == 0 ||
+           atomic_load_acquire(&g_threads[bpid].state) != TH_SLEEPING ||
+           atomic_load_acquire(&g_threads[bpid].on_cpu) != 0) {
+        if (kernel_get_ticks_ms() - t0 > 5000u) {
+            selftest_fail("smp_s0", "S0.1: bystander did not block on bystander_mtx");
+        }
+        selftest_pause_yield();
+    }
+    uint64_t cpu2_runs_before = atomic_load_acquire(&g_cpus[2].sched_runs);
+
+    /* Unlock victim_mtx: owner MUST become NULL and bystander slot MUST NOT be woken. */
+    mutex_unlock(&g_s01_victim_mtx);
+    if (atomic_load_acquire(&g_s01_victim_mtx.owner) != NULL) {
+        selftest_fail("smp_s0", "S0.1: mutex owner non-NULL after unlock");
+    }
+    if (g_s01_victim_mtx.wait_head != NULL || g_s01_victim_mtx.wait_tail != NULL) {
+        selftest_fail("smp_s0", "S0.1: mutex wait queue non-empty after unlock");
+    }
+
+    uint32_t wait_t0 = kernel_get_ticks_ms();
+    while (kernel_get_ticks_ms() - wait_t0 < 30u) {
+        selftest_pause_yield();
+    }
+    if (atomic_load_acquire(&g_threads[bpid].state) != TH_SLEEPING ||
+        atomic_load_acquire(&g_s01_bystander_acq) != 0 ||
+        atomic_load_acquire(&g_cpus[2].sched_runs) != cpu2_runs_before) {
+        selftest_fail("smp_s0", "S0.1: reused slot was spuriously woken by mutex_unlock");
+    }
+
+    /* A later mutex_lock by main thread and by CPU 1 must succeed immediately. */
+    mutex_lock(&g_s01_victim_mtx);
+    if (atomic_load_acquire(&g_s01_victim_mtx.owner) != cur_thread()) {
+        selftest_fail("smp_s0", "S0.1: subsequent mutex_lock did not transfer ownership");
+    }
+    mutex_unlock(&g_s01_victim_mtx);
+
+    int cpid = thread_create_affinity("s01_chk", selftest_s01_relock_fn, 1ULL << 1);
+    if (cpid <= 0) selftest_fail("smp_s0", "S0.1: failed to spawn relock checker");
+    selftest_wait_pids_free(&cpid, 1, 5000u, "smp_s0");
+    if (atomic_load_acquire(&g_s01_check_done) != 1 ||
+        atomic_load_acquire(&g_s01_victim_mtx.owner) != NULL) {
+        selftest_fail("smp_s0", "S0.1: remote thread failed to acquire/release victim_mtx");
+    }
+
+    /* Release bystander_mtx so bystander finishes and reaps cleanly. */
+    mutex_unlock(&g_s01_bystander_mtx);
+    selftest_wait_pids_free(&bpid, 1, 5000u, "smp_s0");
+    if (atomic_load_acquire(&g_s01_bystander_acq) != 1 ||
+        atomic_load_acquire(&g_s01_bystander_mtx.owner) != NULL) {
+        selftest_fail("smp_s0", "S0.1: bystander failed to complete after bystander_mtx unlock");
+    }
+}
+
+/* S0.2: Safe-point kill of running/nested-mutex kernel threads + desktop/idle refusal. */
+static Mutex g_s02_outer_mtx = MUTEX_INIT_RANK(LOCK_RANK_TEST_MUTEX - 1u, "s02_outer");
+static Mutex g_s02_inner_mtx = MUTEX_INIT_RANK(LOCK_RANK_TEST_MUTEX, "s02_inner");
+static int   g_s02_holding     = 0;
+static int   g_s02_yields_held = 0;
+static int   g_s02_allow_rel   = 0;
+static int   g_s02_unlocked    = 0;
+static int   g_s02_ran_after   = 0;
+static int   g_s02_nested_in   = 0;
+static int   g_s02_nested_ok   = 0;
+
+static void selftest_s02_holder_fn(void) {
+    mutex_lock(&g_s02_outer_mtx);
+    atomic_store_release(&g_s02_holding, 1);
+    while (!atomic_load_acquire(&g_s02_allow_rel)) {
+        atomic_fetch_add_acq_rel(&g_s02_yields_held, 1);
+        thread_yield();
+    }
+    mutex_unlock(&g_s02_outer_mtx);
+    atomic_store_release(&g_s02_unlocked, 1);
+    thread_yield();
+    /* Must never reach here because kill_pending is set and held_mutex_depth == 0. */
+    atomic_store_release(&g_s02_ran_after, 1);
+}
+
+static void selftest_s02_nested_fn(void) {
+    mutex_lock(&g_s02_outer_mtx);
+    atomic_store_release(&g_s02_nested_in, 1);
+    mutex_lock(&g_s02_inner_mtx);
+    mutex_unlock(&g_s02_inner_mtx);
+    mutex_unlock(&g_s02_outer_mtx);
+    atomic_store_release(&g_s02_nested_ok, 1);
+    thread_yield();
+    atomic_store_release(&g_s02_ran_after, 1);
+}
+
+static void selftest_s0_2_safe_kill(void) {
+    /* Verify desktop (pid 0) and idle threads (pid < 0) are strictly refused. */
+    if (thread_kill(0) != THREAD_KILL_REFUSED ||
+        thread_kill(-1) != THREAD_KILL_REFUSED ||
+        thread_kill(-4) != THREAD_KILL_REFUSED ||
+        atomic_load_acquire(&g_threads[0].kill_pending) != 0) {
+        selftest_fail("smp_s0", "S0.2: desktop/idle kill refusal failed");
+    }
+
+    /* Part A: Killing a running kernel thread while it holds a mutex must NOT
+     * zombie it across thread_yield(); once it unlocks, thread_yield() terminates it. */
+    atomic_store_release(&g_s02_holding, 0);
+    atomic_store_release(&g_s02_yields_held, 0);
+    atomic_store_release(&g_s02_allow_rel, 0);
+    atomic_store_release(&g_s02_unlocked, 0);
+    atomic_store_release(&g_s02_ran_after, 0);
+
+    int hpid = thread_create_affinity("s02_hld", selftest_s02_holder_fn, 1ULL << 1);
+    if (hpid <= 0) selftest_fail("smp_s0", "S0.2: failed to spawn holder thread");
+
+    uint32_t t0 = kernel_get_ticks_ms();
+    while (atomic_load_acquire(&g_s02_holding) == 0) {
+        if (kernel_get_ticks_ms() - t0 > 5000u) selftest_fail("smp_s0", "S0.2: holder did not lock mutex");
+        selftest_pause_yield();
+    }
+
+    if (thread_kill(hpid) != THREAD_KILL_OK) {
+        selftest_fail("smp_s0", "S0.2: thread_kill(holder) failed");
+    }
+    int y0 = atomic_load_acquire(&g_s02_yields_held);
+    t0 = kernel_get_ticks_ms();
+    while (atomic_load_acquire(&g_s02_yields_held) < y0 + 20) {
+        if (kernel_get_ticks_ms() - t0 > 3000u) {
+            selftest_fail("smp_s0", "S0.2: holder died or stalled while holding mutex");
+        }
+        selftest_pause_yield();
+    }
+    int hst = atomic_load_acquire(&g_threads[hpid].state);
+    if (hst == TH_ZOMBIE || hst == TH_REAPING || hst == TH_FREE ||
+        atomic_load_acquire(&g_threads[hpid].held_mutex_depth) != 1u ||
+        atomic_load_acquire(&g_s02_outer_mtx.owner) != &g_threads[hpid]) {
+        selftest_fail("smp_s0", "S0.2: holder became zombie or lost mutex invariant while holding mutex");
+    }
+
+    atomic_store_release(&g_s02_allow_rel, 1);
+    selftest_wait_pids_free(&hpid, 1, 5000u, "smp_s0");
+    if (atomic_load_acquire(&g_s02_unlocked) != 1 ||
+        atomic_load_acquire(&g_s02_ran_after) != 0 ||
+        atomic_load_acquire(&g_s02_outer_mtx.owner) != NULL) {
+        selftest_fail("smp_s0", "S0.2: holder failed safe-point exit after unlock");
+    }
+
+    /* Mutex must remain fully usable by BSP after holder's safe-point exit. */
+    mutex_lock(&g_s02_outer_mtx);
+    mutex_unlock(&g_s02_outer_mtx);
+
+    /* Part B: Thread holding outer mutex while blocked on inner mutex must NOT
+     * abort inner sleep and leak outer mutex when killed. */
+    atomic_store_release(&g_s02_nested_in, 0);
+    atomic_store_release(&g_s02_nested_ok, 0);
+    atomic_store_release(&g_s02_ran_after, 0);
+
+    mutex_lock(&g_s02_inner_mtx);
+    int npid = thread_create_affinity("s02_nst", selftest_s02_nested_fn, 1ULL << 2);
+    if (npid <= 0) selftest_fail("smp_s0", "S0.2: failed to spawn nested mutex thread");
+
+    t0 = kernel_get_ticks_ms();
+    while (atomic_load_acquire(&g_s02_nested_in) == 0 ||
+           atomic_load_acquire(&g_threads[npid].state) != TH_SLEEPING ||
+           atomic_load_acquire(&g_threads[npid].wait_mutex) != &g_s02_inner_mtx) {
+        if (kernel_get_ticks_ms() - t0 > 5000u) selftest_fail("smp_s0", "S0.2: nested thread did not block");
+        selftest_pause_yield();
+    }
+    if (thread_kill(npid) != THREAD_KILL_OK) {
+        selftest_fail("smp_s0", "S0.2: thread_kill(nested) failed");
+    }
+    /* Wait briefly and assert nested thread was NOT aborted while holding outer_mtx. */
+    uint32_t w0 = kernel_get_ticks_ms();
+    while (kernel_get_ticks_ms() - w0 < 25u) selftest_pause_yield();
+    if (atomic_load_acquire(&g_threads[npid].state) != TH_SLEEPING ||
+        atomic_load_acquire(&g_s02_outer_mtx.owner) != &g_threads[npid]) {
+        selftest_fail("smp_s0", "S0.2: nested waiter aborted while holding outer mutex");
+    }
+
+    /* Unlock inner_mtx: nested thread must finish critical section, release BOTH
+     * mutexes, and exit at thread_yield(). */
+    mutex_unlock(&g_s02_inner_mtx);
+    selftest_wait_pids_free(&npid, 1, 5000u, "smp_s0");
+    if (atomic_load_acquire(&g_s02_nested_ok) != 1 ||
+        atomic_load_acquire(&g_s02_ran_after) != 0 ||
+        atomic_load_acquire(&g_s02_outer_mtx.owner) != NULL ||
+        atomic_load_acquire(&g_s02_inner_mtx.owner) != NULL) {
+        selftest_fail("smp_s0", "S0.2: nested mutex thread failed clean safe-point exit");
+    }
+}
+
+/* S0.3: Tight-loop kill of busy kernel threads on remote CPUs + direct
+ * schedule_locked() CAS(TH_RUNNING -> TH_READY) race verification. */
+#define S03_ROUNDS 32
+static uint64_t g_s03_yield_runs[S03_ROUNDS];
+static uint64_t g_s03_yield_snap[S03_ROUNDS];
+static int      g_s03_yield_idx = 0;
+static uint64_t g_s03_cas_runs[S03_ROUNDS];
+static uint64_t g_s03_cas_snap[S03_ROUNDS];
+static int      g_s03_cas_idx = 0;
+static int      g_s03_peer_stop = 0;
+
+static void selftest_s03_busy_yield_fn(void) {
+    int idx = atomic_load_acquire(&g_s03_yield_idx);
+    uint64_t local = 0ULL;
+    for (;;) {
+        atomic_store_release(&g_s03_yield_runs[idx], ++local);
+        for (int k = 0; k < 256; k++) cpu_relax();
+        thread_yield();
+    }
+}
+
+static void selftest_s03_busy_spin_fn(void) {
+    int idx = atomic_load_acquire(&g_s03_cas_idx);
+    uint64_t local = 0ULL;
+    for (;;) {
+        atomic_store_release(&g_s03_cas_runs[idx], ++local);
+        for (int k = 0; k < 64; k++) cpu_relax();
+    }
+}
+
+static void selftest_s03_peer_fn(void) {
+    while (!atomic_load_acquire(&g_s03_peer_stop)) {
+        for (int k = 0; k < 512; k++) cpu_relax();
+        thread_yield();
+    }
+}
+
+/* Selftest-only helper that directly forces TH_RUNNING/TH_READY -> TH_ZOMBIE via
+ * CAS on a lock-free spinner to hammer schedule_locked()'s CAS requeue path. */
+static void selftest_s03_force_zombie(int pid) {
+    uint32_t t0 = kernel_get_ticks_ms();
+    for (;;) {
+        uintptr_t fl = spin_lock_irqsave(&g_proc_lock);
+        Thread *t = &g_threads[pid];
+        int st = atomic_load_acquire(&t->state);
+        if (st == TH_RUNNING || st == TH_READY) {
+            int exp = st;
+            if (atomic_cmpxchg_acq_rel(&t->state, &exp, TH_ZOMBIE)) {
+                atomic_fetch_add_acq_rel(&g_zombie_count, 1);
+                uint32_t lc = atomic_load_acquire(&t->on_cpu)
+                              ? atomic_load_acquire(&t->last_cpu)
+                              : atomic_load_acquire(&t->rq_cpu);
+                spin_unlock_irqrestore(&g_proc_lock, fl);
+                if (lc < cpu_count_total() && lc != 0u && apic_is_active() &&
+                    atomic_load_acquire(&g_cpus[lc].state) == CPU_ONLINE) {
+                    (void)apic_send_ipi(g_cpus[lc].apic_id, APIC_VEC_IPI_RESCHED);
+                }
+                return;
+            }
+        }
+        spin_unlock_irqrestore(&g_proc_lock, fl);
+        if (kernel_get_ticks_ms() - t0 > 3000u) {
+            selftest_fail("smp_s0", "S0.3: timeout forcing CAS zombie state");
+        }
+        selftest_pause_yield();
+    }
+}
+
+static void selftest_s0_3_sched_kill_race(void) {
+    uint32_t online = cpu_count_online();
+    memset(g_s03_yield_runs, 0, sizeof(g_s03_yield_runs));
+    memset(g_s03_yield_snap, 0, sizeof(g_s03_yield_snap));
+    memset(g_s03_cas_runs,   0, sizeof(g_s03_cas_runs));
+    memset(g_s03_cas_snap,   0, sizeof(g_s03_cas_snap));
+
+    /* Part A: Tight-loop thread_kill() of busy yielding kernel threads across remote CPUs. */
+    for (int r = 0; r < S03_ROUNDS; r++) {
+        uint32_t cpu_idx = 1u + (uint32_t)(r % (int)(online - 1u));
+        atomic_store_release(&g_s03_yield_idx, r);
+        int pid = thread_create_affinity("s03_yld", selftest_s03_busy_yield_fn, 1ULL << cpu_idx);
+        if (pid <= 0) selftest_fail("smp_s0", "S0.3: failed to spawn busy yield worker");
+        uint32_t t0 = kernel_get_ticks_ms();
+        while (atomic_load_acquire(&g_s03_yield_runs[r]) == 0ULL) {
+            if (kernel_get_ticks_ms() - t0 > 3000u) selftest_fail("smp_s0", "S0.3: yield worker never ran");
+            selftest_pause_yield();
+        }
+        if (thread_kill(pid) != THREAD_KILL_OK) {
+            selftest_fail("smp_s0", "S0.3: thread_kill(busy_yield) failed");
+        }
+        selftest_wait_pids_free(&pid, 1, 5000u, "smp_s0");
+        g_s03_yield_snap[r] = atomic_load_acquire(&g_s03_yield_runs[r]);
+        if (atomic_load_acquire(&g_zombie_count) != 0) {
+            selftest_fail("smp_s0", "S0.3: g_zombie_count non-zero after yield worker reap");
+        }
+    }
+
+    /* Part B: Tight-loop direct TH_RUNNING/TH_READY -> TH_ZOMBIE race against
+     * schedule_locked() on CPU 1 while a peer thread forces constant context switches. */
+    atomic_store_release(&g_s03_peer_stop, 0);
+    int peer = thread_create_affinity("s03_pr", selftest_s03_peer_fn, 1ULL << 1);
+    if (peer <= 0) selftest_fail("smp_s0", "S0.3: failed to spawn peer thread");
+
+    for (int r = 0; r < S03_ROUNDS; r++) {
+        atomic_store_release(&g_s03_cas_idx, r);
+        int pid = thread_create_affinity("s03_cas", selftest_s03_busy_spin_fn, 1ULL << 1);
+        if (pid <= 0) selftest_fail("smp_s0", "S0.3: failed to spawn busy spin worker");
+        uint32_t t0 = kernel_get_ticks_ms();
+        while (atomic_load_acquire(&g_s03_cas_runs[r]) == 0ULL) {
+            if (kernel_get_ticks_ms() - t0 > 3000u) selftest_fail("smp_s0", "S0.3: spin worker never ran");
+            selftest_pause_yield();
+        }
+        selftest_s03_force_zombie(pid);
+        selftest_wait_pids_free(&pid, 1, 5000u, "smp_s0");
+        g_s03_cas_snap[r] = atomic_load_acquire(&g_s03_cas_runs[r]);
+        if (atomic_load_acquire(&g_zombie_count) != 0) {
+            selftest_fail("smp_s0", "S0.3: g_zombie_count stuck > 0 (zombie resurrected)");
+        }
+    }
+
+    /* Give remote CPUs several ticks and verify no killed thread ever ran again. */
+    uint32_t w0 = kernel_get_ticks_ms();
+    while (kernel_get_ticks_ms() - w0 < 25u) selftest_pause_yield();
+
+    atomic_store_release(&g_s03_peer_stop, 1);
+    selftest_wait_pids_free(&peer, 1, 5000u, "smp_s0");
+
+    for (int r = 0; r < S03_ROUNDS; r++) {
+        if (atomic_load_acquire(&g_s03_yield_runs[r]) != g_s03_yield_snap[r] ||
+            atomic_load_acquire(&g_s03_cas_runs[r]) != g_s03_cas_snap[r]) {
+            selftest_fail("smp_s0", "S0.3: killed thread ran again after reap");
+        }
+    }
+    if (atomic_load_acquire(&g_zombie_count) != 0) {
+        selftest_fail("smp_s0", "S0.3: g_zombie_count non-zero at end of test");
+    }
+}
+
+/* S0.4: Verify TLB shootdown ack-timeout IPI retry + g_tlb_lock timeout retry
+ * and permanent PMM frame quarantine (never freed or reallocated). */
+static void selftest_s0_4_tlb_quarantine(void) {
+    VmmAddressSpace *kas = vmm_kernel_as();
+    VmmAddressSpace as;
+    memset(&as, 0, sizeof(as));
+    if (vmm_as_create(&as) != 0) {
+        selftest_fail("smp_s0", "S0.4: vmm_as_create failed");
+    }
+
+    uint64_t pa1 = pmm_alloc_frame();
+    uint64_t pa2 = pmm_alloc_frame();
+    if (!pa1 || !pa2) {
+        selftest_fail("smp_s0", "S0.4: pmm_alloc_frame failed");
+    }
+    uintptr_t va1 = (uintptr_t)USER_MMAP_BASE;
+    uintptr_t va2 = (uintptr_t)(USER_MMAP_BASE + PAGE_SIZE);
+    if (vmm_as_map_user_page(&as, va1, pa1, PTE_WRITABLE | PTE_NX | PTE_OWNED) != 0 ||
+        vmm_as_map_user_page(&as, va2, pa2, PTE_WRITABLE | PTE_NX | PTE_OWNED) != 0) {
+        selftest_fail("smp_s0", "S0.4: vmm_as_map_user_page failed");
+    }
+    /* Load AS briefly so active_cpus != 0, then return to kernel AS. */
+    if (vmm_as_switch(&as) != 0 || vmm_as_switch(kas) != 0) {
+        selftest_fail("smp_s0", "S0.4: vmm_as_switch failed");
+    }
+
+    uint64_t free0   = pmm_free_frames();
+    uint64_t q0      = pmm_quarantined_frames();
+    uint64_t ack_to0 = vmm_tlb_ack_timeout_count();
+    uint64_t retry0  = vmm_tlb_ipi_retry_count();
+
+    /* Part A: Ack timeout -> IPI retries -> quarantine on unmap and AS destroy. */
+    vmm_tlb_selftest_set_inject(1);
+
+    uint64_t out_pa = 0xDEADBEEFULL;
+    if (vmm_as_unmap_user_page(&as, va1, &out_pa) != 0 || out_pa != 0ULL) {
+        vmm_tlb_selftest_set_inject(0);
+        selftest_fail("smp_s0", "S0.4: failed unmap did not suppress out_phys");
+    }
+    if (pmm_free_frames() != free0 ||
+        pmm_quarantined_frames() != q0 + 1ULL ||
+        !pmm_is_frame_quarantined(pa1) ||
+        vmm_tlb_ipi_retry_count() != retry0 + 3ULL ||
+        vmm_tlb_ack_timeout_count() != ack_to0 + 1ULL) {
+        vmm_tlb_selftest_set_inject(0);
+        selftest_fail("smp_s0", "S0.4: ack timeout did not retry IPIs and quarantine unmapped frame");
+    }
+
+    /* Defensive check: attempting pmm_free_frame on a quarantined frame must be a no-op. */
+    pmm_free_frame(pa1);
+    if (pmm_free_frames() != free0) {
+        vmm_tlb_selftest_set_inject(0);
+        selftest_fail("smp_s0", "S0.4: quarantined frame was freed by pmm_free_frame");
+    }
+
+    /* Destroying the AS under ack timeout must quarantine pa2 + PT + PD + PDPT + PML4 (5 frames). */
+    if (vmm_as_destroy(&as) != 0) {
+        vmm_tlb_selftest_set_inject(0);
+        selftest_fail("smp_s0", "S0.4: vmm_as_destroy failed under ack timeout");
+    }
+    if (pmm_free_frames() != free0 ||
+        pmm_quarantined_frames() != q0 + 6ULL ||
+        !pmm_is_frame_quarantined(pa2) ||
+        vmm_tlb_ipi_retry_count() != retry0 + 6ULL ||
+        vmm_tlb_ack_timeout_count() != ack_to0 + 2ULL) {
+        vmm_tlb_selftest_set_inject(0);
+        selftest_fail("smp_s0", "S0.4: vmm_as_destroy failed to quarantine leaf and page-table frames");
+    }
+
+    /* Part B: g_tlb_lock acquire timeout -> retries -> quarantine on thread stack free.
+     * Reuse slot 2 (whose KSTACK page tables are already allocated from S0.1..S0.3). */
+    vmm_tlb_selftest_set_inject(0);
+    void *stk = vmm_alloc_thread_stack(2, TH_STACK_BYTES);
+    if (!stk) selftest_fail("smp_s0", "S0.4: vmm_alloc_thread_stack(2) failed");
+
+    uint64_t free_stk = pmm_free_frames();
+    uint64_t q1       = pmm_quarantined_frames();
+    uint64_t lk_to0   = vmm_tlb_lock_timeout_count();
+
+    vmm_tlb_selftest_set_inject(2);
+    vmm_free_thread_stack(2);
+    vmm_tlb_selftest_set_inject(0);
+
+    size_t stk_pages = (TH_STACK_BYTES + PAGE_SIZE - 1ULL) / PAGE_SIZE;
+    if (vmm_tlb_lock_timeout_count() != lk_to0 + 1ULL ||
+        pmm_free_frames() != free_stk ||
+        pmm_quarantined_frames() != q1 + (uint64_t)stk_pages) {
+        selftest_fail("smp_s0", "S0.4: g_tlb_lock timeout did not quarantine thread stack frames");
+    }
+
+    /* Part C: Allocate and free 64 fresh frames and confirm none are quarantined. */
+    static uint64_t probe[64];
+    for (int i = 0; i < 64; i++) {
+        probe[i] = pmm_alloc_frame();
+        if (!probe[i] || probe[i] == pa1 || probe[i] == pa2 ||
+            pmm_is_frame_quarantined(probe[i])) {
+            selftest_fail("smp_s0", "S0.4: quarantined frame was reused by pmm_alloc_frame");
+        }
+    }
+    for (int i = 0; i < 64; i++) {
+        pmm_free_frame(probe[i]);
+    }
+}
+
+/* S0.5: Verify DIMON_SYS_GET_AFFINITY returns 0 and writes full 64-bit mask
+ * (including bit 63) through copy_to_user() while rejecting hostile pointers. */
+static void selftest_s0_5_get_affinity(void) {
+    atomic_store_release(&g_selftest_get_aff_or_mask, 1ULL << 63);
+    int pid = process_spawn_elf_fs("/BIN/SMPAFF.ELF", 0);
+    if (pid <= 0) {
+        atomic_store_release(&g_selftest_get_aff_or_mask, 0ULL);
+        selftest_fail("smp_s0", "S0.5: failed to spawn /BIN/SMPAFF.ELF");
+    }
+    selftest_wait_pids_free(&pid, 1, 5000u, "smp_s0");
+    atomic_store_release(&g_selftest_get_aff_or_mask, 0ULL);
+}
+
+/* S0.6: Verify immediate preemption when preempt_count drops to 0 with IF=1
+ * and need_resched set in spin_unlock(), preempt_enable(), and
+ * spin_unlock_irqrestore(), while staying strictly out of IRQ and IF=0 context. */
+static SpinLock g_s06_spin = SPINLOCK_INIT_RANK(LOCK_RANK_TEST_SPIN1, "s06_spin");
+static int      g_s06_stage = 0;
+static int      g_s06_waiter1_ran = 0;
+static int      g_s06_waiter2_ran = 0;
+static int      g_s06_waiter3_ran = 0;
+static int      g_s06_fail_code = 0;
+
+static void selftest_s06_waiter1_fn(void) { atomic_store_release(&g_s06_waiter1_ran, 1); }
+static void selftest_s06_waiter2_fn(void) { atomic_store_release(&g_s06_waiter2_ran, 1); }
+static void selftest_s06_waiter3_fn(void) { atomic_store_release(&g_s06_waiter3_ran, 1); }
+
+static void selftest_s06_holder_fn(void) {
+    CpuLocal *cpu = this_cpu();
+    /* 1. spin_unlock() immediate preemption on remote reschedule IPI. */
+    spin_lock(&g_s06_spin);
+    atomic_store_release(&g_s06_stage, 1);
+    while (atomic_load_acquire(&cpu->need_resched) == 0) {
+        cpu_relax();
+    }
+    if (atomic_load_acquire(&g_s06_waiter1_ran) != 0) {
+        spin_unlock(&g_s06_spin);
+        atomic_store_release(&g_s06_fail_code, 1);
+        return;
+    }
+    spin_unlock(&g_s06_spin);
+    if (atomic_load_acquire(&g_s06_waiter1_ran) != 1) {
+        atomic_store_release(&g_s06_fail_code, 2);
+        return;
+    }
+
+    /* 2. Nested preempt_disable() depth 2 -> inner preempt_enable() must NOT
+     *    preempt; outer preempt_enable() (1 -> 0) MUST preempt immediately. */
+    preempt_disable();
+    preempt_disable();
+    atomic_store_release(&g_s06_stage, 2);
+    while (atomic_load_acquire(&cpu->need_resched) == 0) {
+        cpu_relax();
+    }
+    if (atomic_load_acquire(&g_s06_waiter2_ran) != 0) {
+        preempt_enable();
+        preempt_enable();
+        atomic_store_release(&g_s06_fail_code, 3);
+        return;
+    }
+    preempt_enable(); /* depth 2 -> 1 */
+    if (atomic_load_acquire(&g_s06_waiter2_ran) != 0) {
+        preempt_enable();
+        atomic_store_release(&g_s06_fail_code, 4);
+        return;
+    }
+    preempt_enable(); /* depth 1 -> 0 -> immediate preempt */
+    if (atomic_load_acquire(&g_s06_waiter2_ran) != 1) {
+        atomic_store_release(&g_s06_fail_code, 5);
+        return;
+    }
+
+    /* 3. IRQ context (irq_depth > 0) and IF=0 MUST NOT preempt on unlock/enable;
+     *    subsequent spin_unlock_irqrestore() restoring IF=1 MUST preempt immediately. */
+    irq_enter();
+    spin_lock(&g_s06_spin);
+    atomic_store_release(&g_s06_stage, 3);
+    while (atomic_load_acquire(&cpu->need_resched) == 0) {
+        cpu_relax();
+    }
+    spin_unlock(&g_s06_spin); /* preempt_count 1->0, IF=1, irq_depth=1 -> NO preempt */
+    if (atomic_load_acquire(&g_s06_waiter3_ran) != 0 ||
+        atomic_load_acquire(&cpu->need_resched) == 0) {
+        irq_exit();
+        atomic_store_release(&g_s06_fail_code, 6);
+        return;
+    }
+
+    uintptr_t fl = irq_save(); /* fl has IF=1; now IF=0 */
+    irq_exit();                /* irq_depth 1->0 while IF=0 */
+    preempt_disable();
+    preempt_enable();          /* preempt_count 1->0, irq_depth=0, IF=0 -> NO preempt */
+    if (atomic_load_acquire(&g_s06_waiter3_ran) != 0 ||
+        atomic_load_acquire(&cpu->need_resched) == 0) {
+        irq_restore(fl);
+        atomic_store_release(&g_s06_fail_code, 7);
+        return;
+    }
+
+    spin_lock(&g_s06_spin);
+    spin_unlock_irqrestore(&g_s06_spin, fl); /* preempt_count 1->0 + IF=1 -> immediate preempt */
+    if (atomic_load_acquire(&g_s06_waiter3_ran) != 1) {
+        atomic_store_release(&g_s06_fail_code, 8);
+        return;
+    }
+    atomic_store_release(&g_s06_stage, 4);
+}
+
+static void selftest_s0_6_preempt_latency(void) {
+    uint64_t unlock_resched0 = atomic_load_acquire(&g_sched_preempt_unlock_count);
+
+    for (int iter = 0; iter < 2; iter++) {
+        atomic_store_release(&g_s06_stage, 0);
+        atomic_store_release(&g_s06_waiter1_ran, 0);
+        atomic_store_release(&g_s06_waiter2_ran, 0);
+        atomic_store_release(&g_s06_waiter3_ran, 0);
+        atomic_store_release(&g_s06_fail_code, 0);
+
+        int hpid = thread_create_affinity("s06_hld", selftest_s06_holder_fn, 1ULL << 1);
+        if (hpid <= 0) selftest_fail("smp_s0", "S0.6: failed to spawn holder");
+
+        uint32_t t0 = kernel_get_ticks_ms();
+        while (atomic_load_acquire(&g_s06_stage) < 1) {
+            if (kernel_get_ticks_ms() - t0 > 3000u) selftest_fail("smp_s0", "S0.6: stage 1 timeout");
+            selftest_pause_yield();
+        }
+        int w1 = thread_create_affinity("s06_w1", selftest_s06_waiter1_fn, 1ULL << 1);
+        if (w1 <= 0) selftest_fail("smp_s0", "S0.6: failed to spawn waiter1");
+
+        t0 = kernel_get_ticks_ms();
+        while (atomic_load_acquire(&g_s06_stage) < 2 && atomic_load_acquire(&g_s06_fail_code) == 0) {
+            if (kernel_get_ticks_ms() - t0 > 3000u) selftest_fail("smp_s0", "S0.6: stage 2 timeout");
+            selftest_pause_yield();
+        }
+        if (atomic_load_acquire(&g_s06_fail_code) != 0) {
+            selftest_fail("smp_s0", "S0.6: spin_unlock immediate preemption check failed");
+        }
+        int w2 = thread_create_affinity("s06_w2", selftest_s06_waiter2_fn, 1ULL << 1);
+        if (w2 <= 0) selftest_fail("smp_s0", "S0.6: failed to spawn waiter2");
+
+        t0 = kernel_get_ticks_ms();
+        while (atomic_load_acquire(&g_s06_stage) < 3 && atomic_load_acquire(&g_s06_fail_code) == 0) {
+            if (kernel_get_ticks_ms() - t0 > 3000u) selftest_fail("smp_s0", "S0.6: stage 3 timeout");
+            selftest_pause_yield();
+        }
+        if (atomic_load_acquire(&g_s06_fail_code) != 0) {
+            selftest_fail("smp_s0", "S0.6: preempt_enable immediate preemption check failed");
+        }
+        int w3 = thread_create_affinity("s06_w3", selftest_s06_waiter3_fn, 1ULL << 1);
+        if (w3 <= 0) selftest_fail("smp_s0", "S0.6: failed to spawn waiter3");
+
+        int pids[4] = { hpid, w1, w2, w3 };
+        selftest_wait_pids_free(pids, 4, 5000u, "smp_s0");
+
+        int fc = atomic_load_acquire(&g_s06_fail_code);
+        if (fc != 0 || atomic_load_acquire(&g_s06_stage) != 4) {
+            serial_printf("[TEST] smp_s0 S0.6 FAIL: fail_code=%d stage=%d\n",
+                          fc, atomic_load_acquire(&g_s06_stage));
+            selftest_fail("smp_s0", "S0.6: unlock/IRQ/IF preemption check failed");
+        }
+    }
+
+    uint64_t unlock_delta = atomic_load_acquire(&g_sched_preempt_unlock_count) - unlock_resched0;
+    if (unlock_delta < 4ULL) {
+        serial_printf("[TEST] smp_s0 S0.6 FAIL: unlock_resched_delta=%llu (< 4)\n",
+                      (unsigned long long)unlock_delta);
+        selftest_fail("smp_s0", "S0.6: expected >= 4 synchronous unlock/preempt_enable reschedules");
+    }
+}
+
+static void selftest_smp_s0(void) {
+    uint64_t free_before = pmm_free_frames();
+    uint64_t q_before    = pmm_quarantined_frames();
+    uint32_t online      = cpu_count_online();
+    if (online < 4u) selftest_fail("smp_s0", "expected >= 4 online CPUs for smp_s0");
+
+    selftest_s0_1_mutex_kill();
+    selftest_s0_2_safe_kill();
+    selftest_s0_3_sched_kill_race();
+    selftest_s0_4_tlb_quarantine();
+    selftest_s0_5_get_affinity();
+    selftest_s0_6_preempt_latency();
+
+    if (atomic_load_acquire(&g_zombie_count) != 0) {
+        selftest_fail("smp_s0", "non-zero g_zombie_count after smp_s0");
+    }
+    uint64_t q_delta = pmm_quarantined_frames() - q_before;
+    if (pmm_free_frames() + q_delta != free_before) {
+        selftest_fail("smp_s0", "frame leak after smp_s0");
+    }
+    serial_printf("[TEST] smp_s0 PASS: online=%u s0_1_mutex_kill=OK s0_2_safe_kill=OK s0_3_kill_race=OK s0_4_tlb_quarantine=%llu s0_5_get_aff=OK s0_6_preempt=OK zombies=0 leak=0\n",
+                  (unsigned)online, (unsigned long long)q_delta);
+}
 #endif
 
 /* --- Kernel Main --- */
@@ -7840,6 +8727,9 @@ void kernel_main(uint32_t magic, uintptr_t mb_info) {
     }
     if (cmdline_has_token("test=smp_storm")) {
         selftest_smp_storm();
+    }
+    if (cmdline_has_token("test=smp_s0")) {
+        selftest_smp_s0();
     }
     if (apic_fault_name != NULL) {
         if (apic_is_active()) {

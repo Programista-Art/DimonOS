@@ -59,6 +59,9 @@ void     pmm_init(const PhysMemRegion *regions, uint32_t count,
 uint64_t pmm_alloc_frame(void);
 uint64_t pmm_alloc_frame_range(uint64_t min_phys, uint64_t max_phys);
 void     pmm_free_frame(uint64_t phys_addr);
+void     pmm_quarantine_frame(uint64_t phys_addr);
+uint64_t pmm_quarantined_frames(void);
+int      pmm_is_frame_quarantined(uint64_t phys_addr);
 uint64_t pmm_free_frames(void);
 uint64_t pmm_total_frames(void);
 uint64_t pmm_max_phys(void);
@@ -140,9 +143,15 @@ uint64_t vmm_as_query_pte(const VmmAddressSpace *as, uintptr_t virt);
  * - is_global != 0: uses invlpg (small) or CR4.PGE toggle (full), never bare CR3 reload. */
 #define TLB_SHOOTDOWN_FULL_THRESHOLD 16u
 void     vmm_tlb_init(void);
-void     vmm_tlb_shootdown(VmmAddressSpace *as, uintptr_t start_va, size_t pages, int is_global);
+int      vmm_tlb_shootdown(VmmAddressSpace *as, uintptr_t start_va, size_t pages, int is_global);
 void     vmm_tlb_poll_local(void);
 uint64_t vmm_tlb_shootdown_count(void);
+uint64_t vmm_tlb_ack_timeout_count(void);
+uint64_t vmm_tlb_lock_timeout_count(void);
+uint64_t vmm_tlb_ipi_retry_count(void);
+#ifdef DIMON_SELFTEST
+void     vmm_tlb_selftest_set_inject(int mode);
+#endif
 
 /* Hardware entropy source (RDSEED -> RDRAND -> weak TSC-mixed PRNG fallback). */
 uint64_t arch_random_u64(void);

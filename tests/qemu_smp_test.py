@@ -94,6 +94,10 @@ SMP_STORM_RE = re.compile(
     r"nest_violations=0 locks=OK sd=(\d+) leak=0"
 )
 
+SMP_S0_RE = re.compile(
+    r"\[TEST\] smp_s0 PASS: online=(\d+) s0_1_mutex_kill=OK s0_2_safe_kill=OK s0_3_kill_race=OK s0_4_tlb_quarantine=(\d+) s0_5_get_aff=OK s0_6_preempt=OK zombies=0 leak=0"
+)
+
 
 def qemu_debug_args(out):
     if os.environ.get("DIMON_QEMU_DEBUG") == "1" or os.environ.get("CI", "").lower() in ("1", "true", "yes"):
@@ -658,7 +662,7 @@ def run_smp_sched_case(root, kernel_elf, grub_cfg, out):
         raise
 
     serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
-    assert "[USER] smp_aff PASS (narrow=OK cpu_check=OK widen_eperm=OK)" in serial_text, serial_text
+    assert "[USER] smp_aff PASS (narrow=OK cpu_check=OK widen_eperm=OK efault=OK)" in serial_text, serial_text
     assert re.search(r"\[USER\] Process pid=\d+ \(SMPAFF\.ELF\) exited \(code=0\)", serial_text), serial_text
     m = SMP_SCHED_RE.search(serial_text)
     assert m, f"[{label}] Missing [TEST] smp_sched PASS marker:\n{serial_text}"
@@ -786,6 +790,37 @@ def run_smp_storm_case(root, kernel_elf, grub_cfg, out):
     )
 
 
+def run_smp_s0_case(root, kernel_elf, grub_cfg, out):
+    """Step 0 (1E-3 review fixes): sleeping-mutex kill safety and SMP hardening checks."""
+    label = "smp_s0_q35_4cpu"
+    iso = make_test_iso(kernel_elf, grub_cfg, out / "iso_build", "test=smp_s0")
+    proc, log_f, serial, monitor, qemu_log = launch_qemu(
+        root, iso, out, machine="q35", cpu="qemu64,+smep,+smap", smp="4", ovmf=False
+    )
+    hmp = HMP(monitor)
+    try:
+        verify_desktop_responsive(hmp, out, label)
+    except Exception:
+        hmp.close()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+        log_f.close()
+        stop_watchdog(proc)
+        raise
+
+    serial_text, _ = shutdown_and_collect(proc, log_f, hmp, serial, qemu_log, label)
+    assert "[USER] smp_aff PASS (bit63=OK efault=OK)" in serial_text, serial_text
+    assert "[USER] smp_aff FAIL" not in serial_text, serial_text
+    assert re.search(r"\[USER\] Process pid=\d+ \(SMPAFF\.ELF\) exited \(code=0\)", serial_text), serial_text
+    m = SMP_S0_RE.search(serial_text)
+    assert m, f"[{label}] Missing [TEST] smp_s0 PASS marker:\n{serial_text}"
+    online = int(m.group(1))
+    q_delta = int(m.group(2))
+    assert online == 4 and q_delta == 10, (online, q_delta, m.groups())
+    print(f"PASS {label} ({m.group(0)} desktop=OK)")
+
+
 def run_release_smp_checks(root, grub_cfg, out):
     rel_elf = root / "dimon-kernel.elf"
     assert rel_elf.exists(), f"missing release kernel {rel_elf}"
@@ -793,6 +828,11 @@ def run_release_smp_checks(root, grub_cfg, out):
     for forbidden in ("selftest_smp", "selftest_smp_nmi", "selftest_panic_smp",
                       "selftest_smp_1e3a", "selftest_smp_locks", "selftest_smp_sched",
                       "selftest_smp_fpu", "selftest_smp_tlb", "selftest_smp_storm",
+                      "selftest_smp_s0", "selftest_s0_1_mutex_kill", "selftest_s0_2_safe_kill",
+                      "selftest_s0_3_sched_kill_race", "selftest_s03_force_zombie",
+                      "selftest_s0_4_tlb_quarantine", "vmm_tlb_selftest_set_inject",
+                      "selftest_s0_5_get_affinity", "g_selftest_get_aff_or_mask",
+                      "selftest_s0_6_preempt_latency",
                       "lockdep_expect_violation",
                       "smp_test_unresponsive_ap", "smp_set_selftest_fail_ap",
                       "smp_trigger_selftest_panic"):
@@ -902,6 +942,7 @@ def main():
     run_smp_fpu_case(root, kernel_elf, grub_cfg, out_base / "smp_fpu")
     run_smp_tlb_case(root, kernel_elf, grub_cfg, out_base / "smp_tlb")
     run_smp_storm_case(root, kernel_elf, grub_cfg, out_base / "smp_storm")
+    run_smp_s0_case(root, kernel_elf, grub_cfg, out_base / "smp_s0")
 
     # 6. x2APIC SMP (-smp 4 +x2apic) on q35 BIOS and q35 OVMF.
     for ovmf in (False, True):

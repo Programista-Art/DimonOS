@@ -40,8 +40,8 @@ int64_t dimon_set_affinity(uint64_t cpu_mask) {
     return dimon_syscall1(DIMON_SYS_SET_AFFINITY, cpu_mask);
 }
 
-int64_t dimon_get_affinity(void) {
-    return dimon_syscall0(DIMON_SYS_GET_AFFINITY);
+int64_t dimon_get_affinity(uint64_t *out_mask) {
+    return dimon_syscall1(DIMON_SYS_GET_AFFINITY, (uint64_t)(uintptr_t)out_mask);
 }
 
 int64_t dimon_get_cpu(void) {

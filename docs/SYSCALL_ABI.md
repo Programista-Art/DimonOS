@@ -60,7 +60,7 @@ Errors are returned in `rax` as negative 64-bit integers (`-ERRNO`):
 | `5` | v1 | `DIMON_SYS_MEM_UNMAP` | `int64_t mem_unmap(uint64_t addr, size_t len)` | Unmap and free anonymous pages |
 | `6` | v2/v3 | `DIMON_SYS_SPAWN` | `int64_t spawn(const char *path, uint64_t max_pages)` | Load and start a static PIE / static ELF64 program from `/BIN/` with bounded page quota |
 | `7` | v4 | `DIMON_SYS_SET_AFFINITY` | `int64_t set_affinity(uint64_t cpu_mask)` | Narrow the calling process's allowed CPU affinity mask (validated; cannot widen) |
-| `8` | v4 | `DIMON_SYS_GET_AFFINITY` | `int64_t get_affinity(void)` | Query the calling process's current effective online CPU affinity mask |
+| `8` | v4 | `DIMON_SYS_GET_AFFINITY` | `int64_t get_affinity(uint64_t *out_mask)` | Write the calling process's current 64-bit effective CPU affinity mask to `*out_mask` |
 | `9` | v4 | `DIMON_SYS_GET_CPU` | `int64_t get_cpu(void)` | Query the logical CPU index currently executing the calling process |
 
 Any syscall number `>= 10` returns `-DIMON_ENOSYS` (`-38`).
@@ -132,3 +132,26 @@ Any syscall number `>= 10` returns `-DIMON_ENOSYS` (`-38`).
   - Full hostile ELF64 validation runs with hardware interrupts enabled (`IF=1`), holding interrupts disabled only around short metadata critical sections; failures return `-DIMON_ENOEXEC`, `-DIMON_EACCES`, `-DIMON_EINVAL`, `-DIMON_EAGAIN`, or `-DIMON_ENOMEM` with zero leaked physical frames.
   - When `require_smep_smap=1` (or `-DDIMON_REQUIRE_SMEP_SMAP`) is active on a CPU lacking SMEP or SMAP: returns `-DIMON_EPERM`.
 - **Return:** Positive child process identifier (`pid >= 1`) on success, or negative errno.
+
+### `7` — `DIMON_SYS_SET_AFFINITY(uint64_t cpu_mask)` *(ABI v4)*
+- Narrows the calling process's allowed logical CPU affinity bitmask to `cpu_mask` (up to `SMP_MAX_CPUS = 64`, bits `0..63`).
+- **Validation:**
+  - `cpu_mask == 0`: returns `-DIMON_EINVAL`.
+  - Widening attempt (`(cpu_mask & ~current_mask) != 0`): returns `-DIMON_EPERM` (a user process may only narrow its own affinity mask, never widen it).
+  - No online CPUs selected (`(cpu_mask & online_mask) == 0`): returns `-DIMON_EINVAL`.
+- If the calling process is currently executing on a CPU excluded by `cpu_mask`, the kernel yields and migrates it onto an allowed online CPU before returning.
+- **Return:** `0` on success, or negative errno.
+
+### `8` — `DIMON_SYS_GET_AFFINITY(uint64_t *out_mask)` *(ABI v4)*
+- Writes the calling process's current effective 64-bit online CPU affinity bitmask (`uint64_t`, covering all `SMP_MAX_CPUS = 64` logical CPUs `0..63`) to user memory at `out_mask`.
+- **ABI Design Choice (64-bit Mask vs. Signed `rax` Return):**
+  - Because Dimon OS supports `SMP_MAX_CPUS = 64`, returning the affinity bitmask directly in `rax` as `int64_t` makes bit 63 (`CPU 63`) indistinguishable from a negative `-ERRNO` error code.
+  - Rather than capping `SMP_MAX_CPUS` at 63, `DIMON_SYS_GET_AFFINITY` takes a user output pointer `uint64_t *out_mask` in `rdi`, writes the full 64-bit mask through `copy_to_user()`, and returns `0` on success or a negative errno on error.
+- **Validation:**
+  - `out_mask` is validated via `copy_to_user()` (`out_mask >= 0x1000`, `out_mask + 8 <= 0x0000800000000000` without overflow, writable mapped user memory with exception fixup recovery).
+  - `NULL`, kernel, non-canonical, unmapped, boundary-straddling, or read-only user pointers return `-DIMON_EFAULT` without modifying memory.
+- **Return:** `0` on success, or negative errno (`-DIMON_EFAULT`, `-DIMON_EPERM`).
+
+### `9` — `DIMON_SYS_GET_CPU(void)` *(ABI v4)*
+- Returns the logical CPU index (`0..SMP_MAX_CPUS-1`) currently executing the calling process.
+- **Return:** Non-negative CPU index (`0..63`).
